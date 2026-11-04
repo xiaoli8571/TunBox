@@ -14,7 +14,6 @@ import { AppLogger } from '../commons/utils/AppLogger';
 import { ConnectionOrchestrator } from '../commons/services/ConnectionOrchestrator';
 import { SubscriptionService } from '../commons/services/SubscriptionService';
 import { ConnectionEntry } from '../commons/services/ClashApiService';
-import { ArrayDataSource } from '../commons/utils/ArrayDataSource';
 
 const TAG = 'ConnectionsPage';
 /** 轮询周期与主页流量采样一致（TRAFFIC_POLL_INTERVAL_MS 语义） */
@@ -23,15 +22,10 @@ const POLL_INTERVAL_MS = 2000;
 @Entry
 @Component
 struct ConnectionsPage {
-  @StorageLink('theme_revision') @Watch('syncEntriesSource') themeRevision: number = 0;
-  @State @Watch('syncEntriesSource') entries: ConnectionEntry[] = [];
+  @StorageLink('theme_revision') themeRevision: number = 0;
+  @State entries: ConnectionEntry[] = [];
   @State reachable: boolean = true;
   @State refreshing: boolean = false;
-  private entriesSource: ArrayDataSource<ConnectionEntry> = new ArrayDataSource<ConnectionEntry>();
-
-  private syncEntriesSource(): void {
-    this.entriesSource.replaceAll(this.entries);
-  }
   /** 已知节点名（用于把 chains 还原成真实出口节点名；空数组 = 不做交集过滤） */
   private knownNames: string[] = [];
   private orchestrator: ConnectionOrchestrator = ConnectionOrchestrator.instance();
@@ -190,8 +184,7 @@ struct ConnectionsPage {
   build() {
     Stack() {
       Column().width('100%').height('100%')
-        // 与其余页面同一条背景渐变：原来这页是平色，从设置页推进来时底部颜色会跳一下
-        .linearGradient({ angle: 180, colors: [[TunBoxColors.bgGradientStart(this.themeRevision), 0.0], [TunBoxColors.bgGradientEnd(this.themeRevision), 1.0]] })
+        .backgroundColor(TunBoxColors.background(this.themeRevision))
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       Column() {
         // ── 顶栏（文档 §2.1 TopNavBar，右侧保留既有「关闭全部 / 刷新」入口）──
@@ -200,26 +193,26 @@ struct ConnectionsPage {
             Text('关闭全部')
               .fontSize(13)
               .fontWeight(FontWeight.Bold)
-              .fontColor(this.entries.length > 0 ? Ui.error : Ui.textTertiaryFor(this.themeRevision))
+              .fontColor(this.entries.length > 0 ? Ui.error : Ui.textTertiary)
               .onClick(() => {
                 if (this.entries.length > 0) {
                   this.closeAll();
                 }
               })
             Text(this.refreshing ? '刷新中' : '刷新')
-              .fontSize(13).fontWeight(FontWeight.Medium).fontColor(Ui.primaryFor(this.themeRevision))
+              .fontSize(13).fontWeight(FontWeight.Medium).fontColor(Ui.primary)
               .onClick(() => this.refreshOnce())
           }
         }
 
         Text(`活动连接 ${this.entries.length} 条`)
-          .fontSize(12).fontColor(Ui.textTertiaryFor(this.themeRevision)).width('100%').padding({ left: 18, right: 18 })
+          .fontSize(12).fontColor(Ui.textTertiary).width('100%').padding({ left: 18, right: 18 })
 
         if (!this.reachable) {
           Column({ space: 8 }) {
-            Text('内核连接接口不可达').fontSize(15).fontWeight(FontWeight.Bold).fontColor(Ui.textPrimaryFor(this.themeRevision))
+            Text('内核连接接口不可达').fontSize(15).fontWeight(FontWeight.Bold).fontColor(Ui.textPrimary)
             Text('未连接 VPN 或内核 controller 未就绪。连接成功后回到本页即可查看实时连接。')
-              .fontSize(12).fontColor(Ui.textSecondaryFor(this.themeRevision))
+              .fontSize(12).fontColor(Ui.textSecondary)
           }
           .width('100%').padding(18).margin({ left: 18, right: 18, top: 14 })
           .borderRadius(22).backgroundColor(Ui.surface(this.themeRevision))
@@ -228,9 +221,9 @@ struct ConnectionsPage {
           Blank().layoutWeight(1)
         } else if (this.entries.length === 0) {
           Column({ space: 6 }) {
-            Text('当前没有活动连接').fontSize(14).fontColor(Ui.textSecondaryFor(this.themeRevision))
+            Text('当前没有活动连接').fontSize(14).fontColor(Ui.textSecondary)
             Text('产生流量后此处会实时列出每条连接的目标、规则链与出口节点')
-              .fontSize(11).fontColor(Ui.textTertiaryFor(this.themeRevision))
+              .fontSize(11).fontColor(Ui.textTertiary)
           }
           .width('100%').padding(24).margin({ left: 18, right: 18, top: 14 })
           .borderRadius(22).backgroundColor(Ui.surface(this.themeRevision))
@@ -238,37 +231,37 @@ struct ConnectionsPage {
           Blank().layoutWeight(1)
         } else {
           List({ space: 8 }) {
-            LazyForEach(this.entriesSource, (entry: ConnectionEntry) => {
+            ForEach(this.entries, (entry: ConnectionEntry) => {
               ListItem() {
                 Column({ space: 4 }) {
                   Row({ space: 8 }) {
                     Text(entry.network.toUpperCase())
                       .fontSize(10).fontWeight(FontWeight.Bold)
-                      .fontColor(entry.network === 'udp' ? Ui.warning : Ui.textBlueFor(this.themeRevision))
+                      .fontColor(entry.network === 'udp' ? Ui.warning : Ui.textBlue)
                       .padding({ left: 6, right: 6, top: 2, bottom: 2 })
                       .borderRadius(6)
                       .backgroundColor(Ui.surfaceMuted(this.themeRevision))
                     Text(this.titleOf(entry))
-                      .fontSize(13).fontWeight(FontWeight.Bold).fontColor(Ui.textPrimaryFor(this.themeRevision))
+                      .fontSize(13).fontWeight(FontWeight.Bold).fontColor(Ui.textPrimary)
                       .layoutWeight(1).maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                     Text(this.formatBytes(entry.upload + entry.download))
-                      .fontSize(11).fontColor(Ui.textSecondaryFor(this.themeRevision)).fontFamily('monospace')
+                      .fontSize(11).fontColor(Ui.textSecondary).fontFamily('monospace')
                   }.width('100%')
                   if (this.chainOf(entry).length > 0) {
                     Text(this.chainOf(entry))
-                      .fontSize(11).fontColor(Ui.textSecondaryFor(this.themeRevision)).width('100%').maxLines(1)
+                      .fontSize(11).fontColor(Ui.textSecondary).width('100%').maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                   }
                   Row({ space: 8 }) {
                     Text(entry.rule.length > 0 ? entry.rule : '无规则')
-                      .fontSize(10).fontColor(Ui.textTertiaryFor(this.themeRevision)).layoutWeight(1).maxLines(1)
+                      .fontSize(10).fontColor(Ui.textTertiary).layoutWeight(1).maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                     Text(`↑${this.formatBytes(entry.upload)} ↓${this.formatBytes(entry.download)}`)
-                      .fontSize(10).fontColor(Ui.textTertiaryFor(this.themeRevision)).fontFamily('monospace')
+                      .fontSize(10).fontColor(Ui.textTertiary).fontFamily('monospace')
                     if (this.formatAge(entry.startMs).length > 0) {
                       Text(this.formatAge(entry.startMs))
-                        .fontSize(10).fontColor(Ui.textTertiaryFor(this.themeRevision)).fontFamily('monospace')
+                        .fontSize(10).fontColor(Ui.textTertiary).fontFamily('monospace')
                     }
                     Text('断开')
                       .fontSize(11).fontWeight(FontWeight.Bold).fontColor(Ui.error)
@@ -284,9 +277,8 @@ struct ConnectionsPage {
                 .borderWidth(1)
                 .borderColor(Ui.glassEdge(this.themeRevision))
               }
-            }, (entry: ConnectionEntry): string =>
-              `${entry.id}#${entry.upload}#${entry.download}#${this.themeRevision}`)
-          }.cachedCount(6).edgeEffect(EdgeEffect.Spring)
+            }, (entry: ConnectionEntry) => entry.id)
+          }.edgeEffect(EdgeEffect.Spring)
         .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(TunBoxGeometry.scrollFadeEdge) })
           .width('100%').layoutWeight(1)
           .padding({ left: 18, right: 18, top: 10, bottom: 20 })

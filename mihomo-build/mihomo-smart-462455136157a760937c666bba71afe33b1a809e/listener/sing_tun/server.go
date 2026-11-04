@@ -329,13 +329,12 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 		handler: handler,
 		tunName: tunName,
 	}
-	// Keep the allocated owner even when an explicit return sets l to nil.
-	defer func(owned *Listener) {
+	defer func() {
 		if err != nil {
-			owned.Close()
+			l.Close()
 			l = nil
 		}
-	}(l)
+	}()
 
 	interfaceFinder := DefaultInterfaceFinder
 

@@ -8,8 +8,6 @@
     "pages/AppRoutingPage",
     "pages/SiteRoutingPage",
     "pages/ConnectionsPage",
-    "pages/BackupPage",
-    "pages/ProfileEditorPage",
-    "pages/DnsQueryPage"
+    "pages/BackupPage"
   ]
 }

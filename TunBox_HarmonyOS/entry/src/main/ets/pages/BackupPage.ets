@@ -1,14 +1,14 @@
 /**
- * BackupPage —— 备份与恢复（2026-10-27 从主页右上角「备份」迁出）
+ * BackupPage —— 配置备份与恢复（2026-10-27 从主页右上角「备份」迁出）
  *
  * 功能与迁移前等价：导出订阅/节点/规则/设置的 .json（可选 AES-256-GCM 加密）、
  * 系统文件选择器导入、加密备份密码重试（最多 3 次）、恢复后重载设置。
- * 入口在「设置 → 关于 → 备份与恢复」。
+ * 入口在「设置 → 关于与隐私 → 配置备份与恢复」。
  */
 import { promptAction , LengthMetrics} from '@kit.ArkUI';
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
-import { TunBoxColors, TunBoxGeometry, TunBoxMotion } from '../theme/TunBoxTokens';
+import { TunBoxColors, TunBoxGeometry } from '../theme/TunBoxTokens';
 import { TopNavBar } from '../components/TopNavBar';
 import { SettingsService } from '../commons/services/SettingsService';
 import { AppSettings } from '../commons/models/AppSettings';
@@ -37,16 +37,16 @@ struct BackupPasswordDialog {
   build() {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
-        Image($r('app.media.ic_lock')).width(18).height(18).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+        Image($r('app.media.ic_lock')).width(18).height(18).fillColor(TunBoxColors.primary)
         Text(this.mode === 'export' ? '设置备份密码' : '输入备份密码')
-          .fontSize(16).fontWeight(FontWeight.Bold).fontColor(TunBoxColors.textPrimaryFor(this.themeRevision)).layoutWeight(1)
+          .fontSize(16).fontWeight(FontWeight.Bold).fontColor(TunBoxColors.textPrimary).layoutWeight(1)
       }.width('100%')
       if (this.mode === 'export') {
-        Text(this.attemptHint.length > 0 ? this.attemptHint : '使用 AES-256-GCM 加密备份。留空则导出明文；密码至少 4 个字符，遗忘后无法恢复。')
-          .fontSize(11.5).fontColor(TunBoxColors.textMutedFor(this.themeRevision)).width('100%')
+        Text('使用 AES-256-GCM 加密备份。留空则导出明文；密码至少 4 个字符，遗忘后无法恢复。')
+          .fontSize(11.5).fontColor(TunBoxColors.textMuted).width('100%')
       } else {
         Text(this.attemptHint.length > 0 ? this.attemptHint : '此备份已加密，请输入导出时设置的密码。')
-          .fontSize(11.5).fontColor(TunBoxColors.textMutedFor(this.themeRevision)).width('100%')
+          .fontSize(11.5).fontColor(TunBoxColors.textMuted).width('100%')
       }
       TextInput({ placeholder: this.mode === 'export' ? '密码（留空=明文备份）' : '备份密码', text: this.password })
         .type(InputType.Password)
@@ -58,7 +58,7 @@ struct BackupPasswordDialog {
       Row({ space: 10 }) {
         Button('取消')
           .layoutWeight(1).height(38).borderRadius(8)
-          .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision)).fontColor(TunBoxColors.textMutedFor(this.themeRevision)).fontSize(13)
+          .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision)).fontColor(TunBoxColors.textMuted).fontSize(13)
           .borderWidth(1).borderColor(TunBoxColors.cardBorder(this.themeRevision))
           .onClick(() => {
             if (this.controller !== undefined) {
@@ -68,9 +68,9 @@ struct BackupPasswordDialog {
           })
         Button(this.mode === 'export' ? '确认导出' : '解密恢复')
           .layoutWeight(1).height(38).borderRadius(8)
-          .backgroundColor(TunBoxColors.primaryFor(this.themeRevision)).fontColor(Color.White).fontSize(13)
+          .backgroundColor(TunBoxColors.primary).fontColor(Color.White).fontSize(13)
           .onClick(() => {
-            if ((this.mode === 'import' || this.password.length > 0) && this.password.length < 4) {
+            if (this.mode === 'import' && this.password.length < 4) {
               this.attemptHint = '密码至少 4 个字符，请重新输入。';
               return;
             }
@@ -147,10 +147,6 @@ struct BackupPage {
   private async doExport(): Promise<void> {
     try {
       const password = this.exportPassword;
-      if (password.length > 0 && password.length < 4) {
-        promptAction.showToast({ message: '密码至少 4 个字符，请重新输入。' });
-        return;
-      }
       const docPicker = new picker.DocumentViewPicker(getContext(this) as Context);
       const opts = new picker.DocumentSaveOptions();
       opts.newFileNames = [BackupRestoreService.defaultFileName()];
@@ -161,7 +157,7 @@ struct BackupPage {
       }
       let json = await BackupRestoreService.exportJsonWithSettings(this.settings);
       if (password.length >= 4) {
-        const enc = await BackupCrypto.encryptAsync(json, password);
+        const enc = BackupCrypto.encrypt(json, password);
         if (!enc.ok) {
           promptAction.showToast({ message: enc.message });
           return;
@@ -215,7 +211,7 @@ struct BackupPage {
         const buf = new ArrayBuffer(Number(stat.size));
         let readLen = 0;
         while (readLen < Number(stat.size)) {
-          const chunk = await fs.read(file.fd, buf, { offset: readLen, length: Number(stat.size) - readLen });
+          const chunk = fs.readSync(file.fd, buf, { offset: readLen, length: Number(stat.size) - readLen });
           if (chunk <= 0) {
             break;
           }
@@ -239,8 +235,8 @@ struct BackupPage {
   }
 
   /** 对导入文本尝试解密：成功→继续导入；失败→重开密码弹窗（最多 3 次） */
-  private async decryptImportedBackup(text: string, password: string): Promise<void> {
-    const dec = await BackupCrypto.decryptAsync(text, password);
+  private decryptImportedBackup(text: string, password: string): void {
+    const dec = BackupCrypto.decrypt(text, password);
     if (dec.ok) {
       this.importPendingText = '';
       this.importAttempt = 0;
@@ -295,12 +291,12 @@ struct BackupPage {
   @Builder
   BackupCard(title: string, desc: string, buttonLabel: string, primary: boolean, action: () => void) {
     Column({ space: 6 }) {
-      Text(title).fontSize(13).fontWeight(FontWeight.Bold).fontColor(TunBoxColors.textPrimaryFor(this.themeRevision)).width('100%')
-      Text(desc).fontSize(11).fontColor(TunBoxColors.textMutedFor(this.themeRevision)).width('100%')
+      Text(title).fontSize(13).fontWeight(FontWeight.Bold).fontColor(TunBoxColors.textPrimary).width('100%')
+      Text(desc).fontSize(11).fontColor(TunBoxColors.textMuted).width('100%')
       Button(buttonLabel)
         .width('100%').borderRadius(8).fontSize(12.5)
-        .backgroundColor(primary ? TunBoxColors.primaryFor(this.themeRevision) : TunBoxColors.surfaceCard(this.themeRevision))
-        .fontColor(primary ? Color.White : TunBoxColors.textPrimaryFor(this.themeRevision))
+        .backgroundColor(primary ? TunBoxColors.primary : TunBoxColors.surfaceCard(this.themeRevision))
+        .fontColor(primary ? Color.White : TunBoxColors.textPrimary)
         .borderWidth(primary ? 0 : 1.5)
         .borderColor(TunBoxColors.cardBorder(this.themeRevision))
         .onClick(action)
@@ -310,14 +306,6 @@ struct BackupPage {
     .borderWidth(1).borderColor(TunBoxColors.cardBorder(this.themeRevision))
   }
 
-  /** 路由推入式子页统一转场：水平滑动 + 淡入淡出（与页签切换同规格，见 TunBoxMotion） */
-  pageTransition() {
-    PageTransitionEnter({ duration: TunBoxMotion.ms, curve: TunBoxMotion.curve })
-      .translate({ x: TunBoxMotion.slidePercent, y: 0 }).opacity(0)
-    PageTransitionExit({ duration: TunBoxMotion.ms, curve: TunBoxMotion.curve })
-      .translate({ x: `-${TunBoxMotion.slidePercent}`, y: 0 }).opacity(0)
-  }
-
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
       Column().width('100%').height('100%')
@@ -325,17 +313,17 @@ struct BackupPage {
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
 
       Column() {
-        TopNavBar({ title: '备份与恢复', hasBack: true })
+        TopNavBar({ title: '配置备份与恢复', hasBack: true })
         Scroll() {
           Column({ space: 14 }) {
             Column({ space: 8 }) {
               Row({ space: 8 }) {
-                Image($r('app.media.ic_doc')).width(20).height(20).fillColor(TunBoxColors.primaryFor(this.themeRevision))
-                Text('备份与恢复').fontSize(16).fontWeight(FontWeight.Bold)
-                  .fontColor(TunBoxColors.textPrimaryFor(this.themeRevision)).layoutWeight(1)
+                Image($r('app.media.ic_doc')).width(20).height(20).fillColor(TunBoxColors.primary)
+                Text('配置备份与恢复').fontSize(16).fontWeight(FontWeight.Bold)
+                  .fontColor(TunBoxColors.textPrimary).layoutWeight(1)
               }.width('100%')
               Text('备份范围包括当前全部已导入的订阅、节点以及自定义规则配置。')
-                .fontSize(12).fontColor(TunBoxColors.textMutedFor(this.themeRevision)).width('100%')
+                .fontSize(12).fontColor(TunBoxColors.textMuted).width('100%')
             }
             .width('100%').padding(TunBoxGeometry.cardPadding)
             .borderRadius(TunBoxGeometry.cardRadius)
@@ -359,7 +347,6 @@ struct BackupPage {
                 .padding({ left: 12, right: 12, top: 6, bottom: 6 })
                 .borderRadius(9999).backgroundColor(TunBoxColors.success)
                 .width('100%').textAlign(TextAlign.Center)
-                .transition(TunBoxMotion.revealDown())
             }
             Blank().height(TunBoxGeometry.dockClearance())
           }

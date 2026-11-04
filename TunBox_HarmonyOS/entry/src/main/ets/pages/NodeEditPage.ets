@@ -114,8 +114,7 @@ struct NodeEditPage {
     Stack() {
       Column()
         .width('100%').height('100%')
-        // 与其余页面同一条背景渐变（原来是平色，转场时与渐变页之间底部颜色会跳）
-        .linearGradient({ angle: 180, colors: [[TunBoxColors.bgGradientStart(this.themeRevision), 0.0], [TunBoxColors.bgGradientEnd(this.themeRevision), 1.0]] })
+        .backgroundColor(TunBoxColors.background(this.themeRevision))
         // 背景延伸到状态栏/底部导航条之下, 消除底部白条
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
 
@@ -124,7 +123,7 @@ struct NodeEditPage {
           Row() {
             Image($r('app.media.ic_arrow_left'))
               .width(20).height(20)
-              .fillColor(Ui.textPrimaryFor(this.themeRevision))
+              .fillColor(Ui.textPrimary)
           }
           .width(36).height(36)
           .justifyContent(FlexAlign.Center)
@@ -134,10 +133,10 @@ struct NodeEditPage {
             .onClick(() => router.back())
           Blank()
           Text('编辑节点')
-            .fontSize(17).fontWeight(FontWeight.Bold).fontColor(Ui.textPrimaryFor(this.themeRevision))
+            .fontSize(17).fontWeight(FontWeight.Bold).fontColor(Ui.textPrimary)
           Blank()
           Text('保存')
-            .fontSize(15).fontColor(Ui.textBlueFor(this.themeRevision))
+            .fontSize(15).fontColor(Ui.textBlue)
             .onClick(() => this.save())
         }
         .width('100%')
@@ -147,7 +146,7 @@ struct NodeEditPage {
           Column({ space: 12 }) {
             Column({ space: 12 }) {
               Column({ space: 12 }) {
-                Text('从链接导入').fontSize(13).fontColor(Ui.textTertiaryFor(this.themeRevision))
+                Text('从链接导入').fontSize(13).fontColor(Ui.textTertiary)
                 TextInput({ placeholder: '粘贴 ssr:// 或 ss:// 链接', text: this.rawImport })
                   .onChange((v: string) => { this.rawImport = v; })
                   .height(88)
@@ -156,8 +155,8 @@ struct NodeEditPage {
                   .borderWidth(1)
                   .borderWidth(1)
                   .borderColor(Ui.glassEdge(this.themeRevision))
-                  .fontColor(Ui.textPrimaryFor(this.themeRevision))
-                  .placeholderColor(Ui.textTertiaryFor(this.themeRevision))
+                  .fontColor(Ui.textPrimary)
+                  .placeholderColor(Ui.textTertiary)
                 Button('解析并填充')
                   .width('100%')
                   .height(44)
@@ -180,47 +179,47 @@ struct NodeEditPage {
 
             Column({ space: 12 }) {
               Column({ space: 12 }) {
-                Text('节点信息').fontSize(13).fontColor(Ui.textTertiaryFor(this.themeRevision))
+                Text('节点信息').fontSize(13).fontColor(Ui.textTertiary)
                 TextInput({ placeholder: '节点名称', text: this.name })
                   .onChange((v: string) => { this.name = v; })
                   .height(46).borderRadius(12).backgroundColor(Ui.inputBackground(this.themeRevision))
                   .borderWidth(1)
-                  .borderWidth(1).borderColor(Ui.glassEdge(this.themeRevision)).fontColor(Ui.textPrimaryFor(this.themeRevision)).placeholderColor(Ui.textTertiaryFor(this.themeRevision))
+                  .borderWidth(1).borderColor(Ui.glassEdge(this.themeRevision)).fontColor(Ui.textPrimary).placeholderColor(Ui.textTertiary)
                 TextInput({ placeholder: '服务器地址', text: this.server })
                   .onChange((v: string) => { this.server = v; })
                   .height(46).borderRadius(12).backgroundColor(Ui.inputBackground(this.themeRevision))
                   .borderWidth(1)
-                  .borderWidth(1).borderColor(Ui.glassEdge(this.themeRevision)).fontColor(Ui.textPrimaryFor(this.themeRevision)).placeholderColor(Ui.textTertiaryFor(this.themeRevision))
+                  .borderWidth(1).borderColor(Ui.glassEdge(this.themeRevision)).fontColor(Ui.textPrimary).placeholderColor(Ui.textTertiary)
                 TextInput({ placeholder: '端口', text: this.port })
                   .onChange((v: string) => { this.port = v; })
                   .height(46).borderRadius(12).backgroundColor(Ui.inputBackground(this.themeRevision))
                   .borderWidth(1)
-                  .borderWidth(1).borderColor(Ui.glassEdge(this.themeRevision)).fontColor(Ui.textPrimaryFor(this.themeRevision)).placeholderColor(Ui.textTertiaryFor(this.themeRevision))
+                  .borderWidth(1).borderColor(Ui.glassEdge(this.themeRevision)).fontColor(Ui.textPrimary).placeholderColor(Ui.textTertiary)
                 TextInput({ placeholder: '密码', text: this.password })
                   .onChange((v: string) => { this.password = v; })
                   .type(InputType.Password)
                   .height(46).borderRadius(12).backgroundColor(Ui.inputBackground(this.themeRevision))
                   .borderWidth(1)
-                  .borderWidth(1).borderColor(Ui.glassEdge(this.themeRevision)).fontColor(Ui.textPrimaryFor(this.themeRevision)).placeholderColor(Ui.textTertiaryFor(this.themeRevision))
+                  .borderWidth(1).borderColor(Ui.glassEdge(this.themeRevision)).fontColor(Ui.textPrimary).placeholderColor(Ui.textTertiary)
                 Row({ space: 8 }) {
                   TextInput({ placeholder: '加密方法', text: this.method })
                     .onChange((v: string) => { this.method = v; })
                     .height(46).borderRadius(12).backgroundColor(Ui.inputBackground(this.themeRevision))
                     .borderWidth(1)
                     .borderWidth(1).borderColor(Ui.glassEdge(this.themeRevision))
-                    .fontColor(Ui.textPrimaryFor(this.themeRevision)).placeholderColor(Ui.textTertiaryFor(this.themeRevision)).layoutWeight(1)
+                    .fontColor(Ui.textPrimary).placeholderColor(Ui.textTertiary).layoutWeight(1)
                   TextInput({ placeholder: '协议', text: this.protocol })
                     .onChange((v: string) => { this.protocol = v; })
                     .height(46).borderRadius(12).backgroundColor(Ui.inputBackground(this.themeRevision))
                     .borderWidth(1)
                     .borderWidth(1).borderColor(Ui.glassEdge(this.themeRevision))
-                    .fontColor(Ui.textPrimaryFor(this.themeRevision)).placeholderColor(Ui.textTertiaryFor(this.themeRevision)).layoutWeight(1)
+                    .fontColor(Ui.textPrimary).placeholderColor(Ui.textTertiary).layoutWeight(1)
                   TextInput({ placeholder: '混淆', text: this.obfs })
                     .onChange((v: string) => { this.obfs = v; })
                     .height(46).borderRadius(12).backgroundColor(Ui.inputBackground(this.themeRevision))
                     .borderWidth(1)
                     .borderWidth(1).borderColor(Ui.glassEdge(this.themeRevision))
-                    .fontColor(Ui.textPrimaryFor(this.themeRevision)).placeholderColor(Ui.textTertiaryFor(this.themeRevision)).layoutWeight(1)
+                    .fontColor(Ui.textPrimary).placeholderColor(Ui.textTertiary).layoutWeight(1)
                 }
                 .width('100%')
               }
@@ -229,7 +228,7 @@ struct NodeEditPage {
                 .height(46).borderRadius(12).backgroundColor(Ui.inputBackground(this.themeRevision))
                 .borderWidth(1)
                 .borderWidth(1).borderColor(Ui.glassEdge(this.themeRevision))
-                .fontColor(Ui.textPrimaryFor(this.themeRevision)).placeholderColor(Ui.textTertiaryFor(this.themeRevision)).width('100%')
+                .fontColor(Ui.textPrimary).placeholderColor(Ui.textTertiary).width('100%')
               .width('100%')
               .padding(18)
               .borderRadius(22)

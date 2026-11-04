@@ -27,7 +27,6 @@
  * 重复点击/在途请求：单航班 + 末次意图合并，绝不吞点击，也不重复拉起。
  */
 import { UIAbility, AbilityConstant, Want } from '@kit.AbilityKit';
-import { StageSessionRecovery } from '../commons/services/StageSessionRecovery';
 import { UnifiedScheduler } from '../commons/services/UnifiedScheduler';
 import { window } from '@kit.ArkUI';
 import backgroundTaskManager from '@ohos.resourceschedule.backgroundTaskManager';
@@ -41,7 +40,6 @@ import {
   ContinuousTaskVerdict
 } from '../commons/services/BackgroundTaskWatch';
 import { ConnectionOrchestrator } from '../commons/services/ConnectionOrchestrator';
-import { CORE_READY_WAIT_MS } from '../commons/services/VpnRecoveryPolicy';
 import { FormStateSync } from '../commons/services/FormStateSync';
 import { ShortcutOutcomeLog, ShortcutOutcomeRecord } from '../commons/services/ShortcutOutcomeLog';
 import { AppLogger } from '../commons/utils/AppLogger';
@@ -57,12 +55,8 @@ const COLOR_TRANSPARENT = '#00000000';
 /**
  * 兜底寿命守护：无页面能力一旦悬留就是一块黑屏，任何异常路径都不允许它常驻。
  * 覆盖最慢建连路径（扩展拉起 + 就绪 + DNS 可达上限），守护模式接管后撤销。
- *
- * 就绪窗口取 CORE_READY_WAIT_MS（从内核原生时限派生），其余环节沿用原有 30s 余量
- * —— 不能再写死 60s：订阅自带规则集时内核启动期要联网加载，就绪可能超过 30s，
- * 写死的守护会在连接进行到一半时把宿主能力连同连接一起终止。
  */
-const MAX_LIFETIME_MS = CORE_READY_WAIT_MS + 30000;
+const MAX_LIFETIME_MS = 60000;
 /** 自毁前等待 windowStage 就绪的上限（极快的「已连接」短路会早于窗口创建） */
 const WINDOW_STAGE_GRACE_MS = 1500;
 /** 轮询 windowStage 就绪的步长 */
@@ -71,6 +65,13 @@ const WINDOW_STAGE_POLL_MS = 100;
 const GUARDIAN_POLL_MS = 15000;
 /** 连续缺失多少次才判定会话终结（≈30s，容忍扩展重启窗口与文件读写抖动） */
 const GUARDIAN_MISS_THRESHOLD = 2;
+/**
+ * 租约丢失后的自愈预算：最多重连 GUARDIAN_MAX_HEAL_ATTEMPTS 次，间隔线性退避。
+ * 用尽才交还系统处理 —— 守护者存在的意义是"被杀之后自己爬起来"，
+ * 仅仅放弃守护等于把隧道直接丢给用户的下一次手动操作。
+ */
+const GUARDIAN_MAX_HEAL_ATTEMPTS = 3;
+const GUARDIAN_HEAL_BACKOFF_MS = 5000;
 
 export default class QuickToggleAbility extends UIAbility implements ContinuousTaskCancelListener {
   private running: boolean = false;
@@ -87,6 +88,8 @@ export default class QuickToggleAbility extends UIAbility implements ContinuousT
   private guardianChecking: boolean = false;
   /** 自愈单航班：重连在途时不再叠加新的尝试 */
   private healing: boolean = false;
+  /** 已消耗的自愈次数（退避后重试，耗尽才释放守护） */
+  private healAttempts: number = 0;
   /**
    * 长时任务取消后的重挂定时器。
    * 2026-10-20 起时长不再固定：取 BackgroundTaskWatch 分类结论里的退避时长
@@ -97,7 +100,6 @@ export default class QuickToggleAbility extends UIAbility implements ContinuousT
   private mainWindow: window.Window | null = null;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    StageSessionRecovery.noteUiLaunch();
     PersistentLogStore.init(this.context, 'quick');
     this.armLifetimeGuard();
     AppLogger.info(TAG, 'headless host created (no page loaded by design)');
@@ -108,11 +110,6 @@ export default class QuickToggleAbility extends UIAbility implements ContinuousT
     // 卡片/快捷方式拉起本宿主 = 显式用户操作：清除"用户主动停止后台任务"的抑制态
     UiGuardian.clearExternalCancelSuppression();
     this.enqueue(this.resolveMode(want));
-  }
-
-  onSaveState(reason: AbilityConstant.StateType, wantParam: Record<string, Object>): AbilityConstant.OnSaveResult {
-    wantParam['tunbox_recovery'] = true;
-    return AbilityConstant.OnSaveResult.RECOVERY_AGREE;
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
@@ -471,20 +468,53 @@ export default class QuickToggleAbility extends UIAbility implements ContinuousT
     });
   }
 
-  /** 与前台/冷启动共用恢复链，禁止用快捷启动重放用户意图或另起一组重试。 */
+  /**
+   * 守护者自愈：租约丢失但用户意图仍为"连接"时，重新走一遍标准连接流程。
+   *
+   * 走 VpnQuickStart('start') 而不是自己拼连接：它自带进程级单航班、节点选择、
+   * 卡片/通知同步与失败后的状态回写，自愈与用户手动点「启动代理」因此完全同款，
+   * 不会出现"自愈路径连上了、卡片却还显示断开"的分裂状态。
+   * 退避重试有上限，耗尽才 releaseGuardian 交还系统，避免无限重连风暴。
+   */
   private selfHeal(): void {
-    if (this.destroyed || !this.guardianActive || this.healing) { return; }
+    if (this.destroyed || !this.guardianActive || this.healing) {
+      return;
+    }
     this.healing = true;
     this.guardianMisses = 0;
-    ConnectionOrchestrator.instance().restoreKilledSession(this.context).then((reason: string): void => {
-      if (this.destroyed || !this.guardianActive) { return; }
-      AppLogger.info(TAG, `guardian self-heal: ${reason}`);
-      if (reason === 'no-intent' || reason.startsWith('phase-') || reason === 'no-recovery-target') {
-        this.releaseGuardian(`recovery-ended:${reason}`);
+    VpnQuickStart.run(MODE_START, this.context).then((result: string): void => {
+      this.healing = false;
+      if (this.destroyed || !this.guardianActive) {
+        return;
       }
+      AppLogger.info(TAG, `guardian self-heal attempt #${this.healAttempts + 1} => ${result}`);
+      if (result === 'on' || result === 'already') {
+        this.healAttempts = 0; // 隧道回来了，复位计数继续守护
+        this.guardianMisses = 0;
+        return;
+      }
+      this.scheduleHealRetry('self-heal-failed');
     }).catch((error: Error): void => {
-      AppLogger.warn(TAG, `guardian self-heal failed: ${error.message}`);
-    }).finally((): void => { this.healing = false; });
+      this.healing = false;
+      if (this.destroyed || !this.guardianActive) {
+        return;
+      }
+      AppLogger.warn(TAG, `guardian self-heal threw: ${error.message}`);
+      this.scheduleHealRetry('self-heal-error');
+    });
+  }
+
+  /** 自愈失败退避重试；预算耗尽才释放守护（原因串用于落盘排障）。 */
+  private scheduleHealRetry(reason: string): void {
+    this.healAttempts = this.healAttempts + 1;
+    if (this.healAttempts < GUARDIAN_MAX_HEAL_ATTEMPTS) {
+      setTimeout((): void => {
+        this.selfHeal();
+      }, GUARDIAN_HEAL_BACKOFF_MS * this.healAttempts);
+      return;
+    }
+    AppLogger.error(TAG, `guardian self-heal exhausted after ${this.healAttempts} attempt(s); releasing`);
+    this.releaseGuardian(reason + '-exhausted');
   }
 
   /** 释放守护：注销连续任务 → 尽力把真实状态刷到卡片 → 自毁。 */

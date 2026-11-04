@@ -58,7 +58,6 @@ export class CustomRuleSet {
 /** 持久化 JSON 形状（显式类，满足 arkts-no-untyped-obj-literals） */
 export class AppSettingsJson {
   themeMode: number = 0;
-  floatingQuickLaunchEnabled: boolean = false;
   autoConnectOnBoot: boolean = true;
   bypassDomesticApps: boolean = true;
   excludedApps: string[] = [];
@@ -100,10 +99,6 @@ export class AppSettingsJson {
   subscriptionUpdateIntervalMinutes: number = 360;
   selectedSubscriptionId: string = '';
   testLatencyUrl: string = LatencyTestUrl.DEFAULT_URL;
-  /**
-   * 单节点测速固定 5000ms；保留字段用于兼容旧备份。
-   */
-  delayTestTimeout: number = 5000;
   proxyMode: string = 'rule';
   /** 节点列表排序模式: 'default' 订阅默认顺序 / 'auto' 按最近测速结果 / 'manual' 用户手动固定顺序 */
   nodeSortMode: string = 'default';
@@ -196,7 +191,7 @@ export class AppSettingsJson {
   /** 内核日志级别（log-level）：debug/info/warning/error/silent；默认 warning（现状）。 */
   coreLogLevel: string = 'warning';
   /**
-   * IPv6 双栈开关（默认 **false**）。
+   * IPv6 双栈开关（默认 **true**）。
    *
    * true  ⇒ 生成 ipv6: true + dns.ipv6: true + fake-ip-range6: fdfe:dcba:9876::/64
    *         （假 v6 池落在 TUN 自己的 /64 内）⇒ AAAA 返回隧道内地址，v6 与 v4 一样走代理；
@@ -207,16 +202,16 @@ export class AppSettingsJson {
    * 派生 on-link 路由（/126 只有 /126，/64 就有 fdfe:dcba:9876::/64）⇒ 假 v6 有路可达、进隧道、
    * 由代理出口解析真实 v6；设备侧不存在直连 v6 的路径。
    *
-   * 缺字段或非法值默认 false，显式 true 才开启。
+   * 缺字段取 true（升级上来的老配置也默认开），显式 false 才关闭。
    */
-  ipv6Enabled: boolean = false;
+  ipv6Enabled: boolean = true;
   /**
-   * DNS 配置覆写开关（默认 false），只控制 DNS 配置来源，不关闭 TUN DNS 接管。
+   * DNS 配置覆写开关（默认 true），只控制 DNS 配置来源，不关闭 TUN DNS 接管。
    * true：采用应用生成的默认 DNS；false：优先采用显式启用的订阅 DNS。
    * 订阅 DNS 缺失或禁用时仍回退应用默认配置。最终 dns.enable、tun.dns-hijack
    * 与扩展下发的 TUN sentinel 始终保持同步，确保全设备 DNS 经内核处理。
    */
-  dnsOverrideEnabled: boolean = false;
+  dnsOverrideEnabled: boolean = true;
   /**
    * 订阅配额提醒（流量不足/即将到期发系统通知）。默认开启。
    * 阈值常量见 SubscriptionQuotaService：流量剩 <10% 或 3 天内到期。
@@ -256,15 +251,8 @@ export class AppSettings {
   static readonly LEGACY_TEST_URL_GSTATIC: string = LatencyTestUrl.LEGACY_GSTATIC_HTTP;
   static readonly LEGACY_TEST_URL_CLOUDFLARE: string = LatencyTestUrl.LEGACY_CLOUDFLARE_HTTP;
 
-  /** 产品固定值；旧设置和备份导入均归一到 5000ms。 */
-  static readonly DELAY_TEST_TIMEOUT_OPTIONS: number[] = [5000];
-  /** 测速超时默认（FlClash `defaultDelayTestTimeout`，constant.dart:61）。 */
-  static readonly DEFAULT_DELAY_TEST_TIMEOUT: number = 5000;
-
   /** 跟随系统 / 暗色 / 亮色 */
   themeMode: number = 0; // 0=system, 1=dark, 2=light
-  /** 是否在主页面底栏右侧显示快捷连接按钮 */
-  floatingQuickLaunchEnabled: boolean = false;
   autoConnectOnBoot: boolean = true;
   bypassDomesticApps: boolean = true;
   excludedApps: string[] = [];
@@ -312,10 +300,6 @@ export class AppSettings {
   preferredNodeNamesBySubscription: string = '';
   selectedSubscriptionId: string = '';
   testLatencyUrl: string = LatencyTestUrl.DEFAULT_URL;
-  /**
-   * 单节点测速固定 5000ms；fromJson 同步迁移旧设置。
-   */
-  delayTestTimeout: number = 5000;
   /** 代理模式：rule = 规则 / global = 全局 / direct = 直连（对应 upstream settings.proxyMode） */
   proxyMode: string = 'rule';
   /** 节点列表排序模式: 'default'=订阅默认顺序, 'auto'=按最近测速结果, 'manual'=手动固定顺序 */
@@ -392,10 +376,10 @@ export class AppSettings {
   sniffingEnabled: boolean = true;
   /** 内核日志级别：debug/info/warning/error/silent（默认 warning = 现状行为） */
   coreLogLevel: string = 'warning';
-  /** IPv6 双栈开关（默认 false；语义见 AppSettingsJson.ipv6Enabled 注释） */
-  ipv6Enabled: boolean = false;
-  /** DNS 覆写开关（默认 false；语义见 AppSettingsJson.dnsOverrideEnabled 注释） */
-  dnsOverrideEnabled: boolean = false;
+  /** IPv6 双栈开关（默认 true；语义见 AppSettingsJson.ipv6Enabled 注释） */
+  ipv6Enabled: boolean = true;
+  /** DNS 接管开关（默认 true；语义见 AppSettingsJson.dnsOverrideEnabled 注释） */
+  dnsOverrideEnabled: boolean = true;
   /** 订阅配额提醒开关（默认 true；阈值见 SubscriptionQuotaService） */
   quotaNotifyEnabled: boolean = true;
   /** geo 资产下载源偏好：auto/jsdelivr/ghproxy/github（非法回落 auto） */
@@ -409,7 +393,6 @@ export class AppSettings {
   toJson(): AppSettingsJson {
     const j = new AppSettingsJson();
     j.themeMode = this.themeMode;
-    j.floatingQuickLaunchEnabled = this.floatingQuickLaunchEnabled;
     j.autoConnectOnBoot = this.autoConnectOnBoot;
     j.bypassDomesticApps = this.bypassDomesticApps;
     j.excludedApps = this.excludedApps;
@@ -429,7 +412,6 @@ export class AppSettings {
     j.subscriptionUpdateIntervalMinutes = this.subscriptionUpdateIntervalMinutes;
     j.selectedSubscriptionId = this.selectedSubscriptionId;
     j.testLatencyUrl = this.testLatencyUrl;
-    j.delayTestTimeout = AppSettings.DEFAULT_DELAY_TEST_TIMEOUT;
     j.proxyMode = this.proxyMode;
     j.nodeSortMode = this.nodeSortMode;
     j.nodeListSortMode = this.nodeListSortMode;
@@ -573,17 +555,9 @@ export class AppSettings {
     return raw;
   }
 
-  /**
-   * 兼容旧设置和备份：所有输入均归一为产品固定的 5000ms。
-   */
-  static normalizeDelayTestTimeout(value: number | undefined): number {
-    return AppSettings.DEFAULT_DELAY_TEST_TIMEOUT;
-  }
-
   static fromJson(j: AppSettingsJson): AppSettings {
     const s = new AppSettings();
     s.themeMode = j.themeMode === 1 || j.themeMode === 2 ? j.themeMode : 0;
-    s.floatingQuickLaunchEnabled = j.floatingQuickLaunchEnabled === true;
     s.autoConnectOnBoot = typeof j.autoConnectOnBoot === 'boolean' ? j.autoConnectOnBoot : true;
     s.bypassDomesticApps = typeof j.bypassDomesticApps === 'boolean' ? j.bypassDomesticApps : true;
     // 不能 filter 无效项：丢掉仅代理名单会扩大接管，丢掉绕过名单会改变用户边界。
@@ -639,8 +613,6 @@ export class AppSettings {
     // 用户明确填 https 也会被悄悄改掉。现在不再有任何降级路径。
     s.testLatencyUrl = AppSettings.upgradeLegacyTestUrl(
       typeof j.testLatencyUrl === 'string' ? j.testLatencyUrl : '');
-    // 旧设置、备份恢复统一迁移为固定 5000ms。
-    s.delayTestTimeout = AppSettings.normalizeDelayTestTimeout(j.delayTestTimeout);
     // ── 代理模式恢复：`direct` **不跨重启持久化**（2026-10-19 稳定性裁定）──
     //
     // `direct` 是 0.4.0 新增的第三态（首页「直连」按钮）。它的语义是「所有流量
@@ -704,11 +676,12 @@ export class AppSettings {
     const level = typeof j.coreLogLevel === 'string' ? j.coreLogLevel.trim().toLowerCase() : '';
     s.coreLogLevel = (level === 'debug' || level === 'info' || level === 'warning'
       || level === 'error' || level === 'silent') ? level : 'warning';
-    // IPv6 双栈：默认 false（缺字段/非法值关闭），保留显式保存的 true/false。
-    s.ipv6Enabled = typeof j.ipv6Enabled === 'boolean' ? j.ipv6Enabled : false;
-    // DNS 配置覆写：默认 false（缺字段/非法值优先使用已启用的订阅 DNS），
-    // 保留显式保存的 true/false；两种来源都保留 DNS 与 TUN 劫持，订阅 DNS 不可用时回退应用默认块。
-    s.dnsOverrideEnabled = typeof j.dnsOverrideEnabled === 'boolean' ? j.dnsOverrideEnabled : false;
+    // IPv6 双栈：缺字段取默认 true（升级上来的老配置默认开启），
+    // 只有显式 false 才关闭 —— 与「默认开」的产品口径一致。
+    s.ipv6Enabled = j.ipv6Enabled === false ? false : true;
+    // DNS 配置覆写缺字段默认开启；显式 false 优先使用已启用的订阅 DNS。
+    // 两种来源都保留 DNS 与 TUN 劫持，订阅 DNS 不可用时回退应用默认块。
+    s.dnsOverrideEnabled = j.dnsOverrideEnabled === false ? false : true;
     // 2026-10-23 用户口径：配额提醒恒开（设置页已去掉这个开关，默认就是开）。
     // 旧配置里存过 false 的也一律置 true —— 否则升级后「开关没了却也不提醒」，
     // 等于悄悄把功能弄丢。

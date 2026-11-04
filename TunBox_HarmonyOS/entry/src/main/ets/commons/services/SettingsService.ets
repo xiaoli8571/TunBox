@@ -6,7 +6,6 @@
  */
 import { preferences } from '@kit.ArkData';
 import { asset } from '@kit.AssetStoreKit';
-import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { AppSettings, AppSettingsJson } from '../models/AppSettings';
 import { AppLogger } from '../utils/AppLogger';
@@ -30,8 +29,6 @@ const KEY_NODE_SORT_STATS = 'node_sort_stats_json';
 const ASSET_SERVICE = 'tunbox_service';
 const ASSET_SECRET_KEY = 'api_secret';
 const KEY_SNAPSHOT = 'connection_snapshot_json';
-/** 跨进程原子镜像：避免 ArkData Preferences 进程内缓存导致主进程读不到 :vpn / QuickToggle 更新的连接快照。 */
-const SNAPSHOT_MIRROR_FILE = 'tunbox_connection_snapshot.json';
 const KEY_DOH_PINS = 'doh_pins_json';
 const KEY_ROUTING_SNAPSHOT = 'app_routing_snapshot_json';
 // 2026-10-27：悬浮菜单启用。旧键（subscription_fab_x/y）是历史实验残留，
@@ -132,7 +129,6 @@ class NodeSortShards {
 
 export class SettingsService {
   private static store: preferences.Preferences | null = null;
-  private static filesDir: string = '';
   /**
    * 进程内设置缓存（2026-10-27 写放大整治）：
    * 读走缓存、写走「内存 → 合并 → 防抖落盘」，避免"每个动作都读盘 + 每个动作都 flush"。
@@ -143,13 +139,11 @@ export class SettingsService {
   private static flushTimer: number = -1;
   /** 防抖窗口：UI 连点/批量开关只落一次盘；进后台/退出前由 flushNow 强制刷。 */
   private static readonly FLUSH_DELAY_MS: number = 300;
+  /** 本进程内「双轨 provider」开关的上一次生效值：用于识别开关变化并同步落盘仓闸门 */
+  private static lastRawProviderFlag: boolean = false;
 
   static async init(context: Context): Promise<void> {
     SettingsService.store = await preferences.getPreferences(context, PREF_NAME);
-    if (context !== null && context !== undefined
-      && typeof context.filesDir === 'string' && context.filesDir.length > 0) {
-      SettingsService.filesDir = context.filesDir;
-    }
   }
 
   /** 同步读缓存（仅 UI 展示用；未经 init 时返回 null，调用方必须回退）。 */
@@ -601,8 +595,8 @@ export class SettingsService {
    * 要清磁盘只有两个显式入口：删除订阅（remove + drop）与诊断面板的 purgeRawProviders()。
    */
   private static syncRawProviderGate(enabled: boolean): void {
-    // 「是否变化」由 RawSubscriptionStore.setEnabled 自己判断（只在变化时记日志）。
     RawSubscriptionStore.setEnabled(enabled, false);
+    SettingsService.lastRawProviderFlag = enabled;
   }
 
   /** apiSecret 只允许存入系统加密 AssetStore，禁止降级到明文 Preferences。 */
@@ -684,19 +678,28 @@ export class SettingsService {
     return task;
   }
 
-  private static parseConnectionSnapshot(raw: string): ConnectionSnapshot | null {
+  private static async writeSnapshot(snap: ConnectionSnapshot): Promise<void> {
+    if (SettingsService.store === null) {
+      return;
+    }
+    await SettingsService.store.put(KEY_SNAPSHOT, JSON.stringify(snap));
+    await SettingsService.store.flush();
+  }
+
+  static async loadSnapshot(): Promise<ConnectionSnapshot> {
+    const snap = new ConnectionSnapshot();
+    if (SettingsService.store === null) {
+      return snap;
+    }
+    const raw = await SettingsService.store.get(KEY_SNAPSHOT, '') as string;
     if (raw.length === 0) {
-      return null;
+      return snap;
     }
     try {
       const j = JSON.parse(raw) as ConnectionSnapshot;
-      if (j === null || typeof j !== 'object') {
-        return null;
-      }
-      const snap = new ConnectionSnapshot();
-      snap.desiredConnected = j.desiredConnected === true;
-      snap.nodeName = typeof j.nodeName === 'string' ? j.nodeName : '';
-      snap.savedAt = typeof j.savedAt === 'number' && j.savedAt > 0 ? j.savedAt : 0;
+      snap.desiredConnected = j.desiredConnected;
+      snap.nodeName = j.nodeName;
+      snap.savedAt = j.savedAt;
       snap.startedAt = typeof j.startedAt === 'number' && j.startedAt > 0 ? j.startedAt : 0;
       // 兼容旧快照：没有 phase 时由 desiredConnected 推导等价相位。
       snap.phase = typeof j.phase === 'string' && j.phase.length > 0
@@ -705,88 +708,10 @@ export class SettingsService {
       // 利用异常 generation 绕过用户主动停止门禁。
       snap.sessionGeneration = typeof j.sessionGeneration === 'number' && j.sessionGeneration >= 0
         ? Math.floor(j.sessionGeneration) : 0;
-      return snap;
     } catch (e) {
-      return null;
+      // 快照损坏则视为空
     }
-  }
-
-  private static writeSnapshotMirror(raw: string): void {
-    if (SettingsService.filesDir.length === 0) {
-      return;
-    }
-    try {
-      const target = `${SettingsService.filesDir}/${SNAPSHOT_MIRROR_FILE}`;
-      const tmp = `${target}.tmp`;
-      const bytes = util.TextEncoder.create('utf-8').encode(raw);
-      const file = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      try {
-        if (bytes.byteLength > 0) {
-          fs.writeSync(file.fd, bytes.slice().buffer as ArrayBuffer);
-        }
-      } finally {
-        fs.closeSync(file);
-      }
-      fs.renameSync(tmp, target);
-    } catch (e) {
-      // 镜像落盘失败不阻断 Preferences 主写路径
-    }
-  }
-
-  private static readSnapshotMirror(): ConnectionSnapshot | null {
-    if (SettingsService.filesDir.length === 0) {
-      return null;
-    }
-    let file: fs.File | null = null;
-    try {
-      const target = `${SettingsService.filesDir}/${SNAPSHOT_MIRROR_FILE}`;
-      file = fs.openSync(target, fs.OpenMode.READ_ONLY);
-      const buf = new ArrayBuffer(4096);
-      const len = fs.readSync(file.fd, buf);
-      if (len <= 0) {
-        return null;
-      }
-      const text = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf, 0, len));
-      return SettingsService.parseConnectionSnapshot(text);
-    } catch (e) {
-      return null;
-    } finally {
-      if (file !== null) {
-        try { fs.closeSync(file); } catch (_closeErr) {}
-      }
-    }
-  }
-
-  private static async writeSnapshot(snap: ConnectionSnapshot): Promise<void> {
-    const raw = JSON.stringify(snap);
-    if (SettingsService.store !== null) {
-      await SettingsService.store.put(KEY_SNAPSHOT, raw);
-      await SettingsService.store.flush();
-    }
-    SettingsService.writeSnapshotMirror(raw);
-  }
-
-  static async loadSnapshot(): Promise<ConnectionSnapshot> {
-    let prefSnap: ConnectionSnapshot | null = null;
-    if (SettingsService.store !== null) {
-      const raw = await SettingsService.store.get(KEY_SNAPSHOT, '') as string;
-      prefSnap = SettingsService.parseConnectionSnapshot(raw);
-    }
-    const fileSnap: ConnectionSnapshot | null = SettingsService.readSnapshotMirror();
-    if (prefSnap !== null && fileSnap !== null) {
-      if (fileSnap.sessionGeneration > prefSnap.sessionGeneration
-        || (fileSnap.sessionGeneration === prefSnap.sessionGeneration && fileSnap.savedAt > prefSnap.savedAt)) {
-        return fileSnap;
-      }
-      return prefSnap;
-    }
-    if (fileSnap !== null) {
-      return fileSnap;
-    }
-    if (prefSnap !== null) {
-      return prefSnap;
-    }
-    return new ConnectionSnapshot();
+    return snap;
   }
 
   /**

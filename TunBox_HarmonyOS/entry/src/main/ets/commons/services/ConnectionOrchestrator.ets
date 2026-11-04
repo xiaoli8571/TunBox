@@ -11,10 +11,7 @@ import { LatencyTestUrl } from '../latency/LatencyTestUrl';
  *   → VpnExtensionAbility：create() 得到 TUN fd → coreBridge.attachTun + startCore
  *   → 本编排器轮询 Clash API 就绪 → selectNode → CONNECTED
  */
-import { vpnExtension, webSocket } from '@kit.NetworkKit';
-import { isNonRetryableStartupError, CORE_READY_WAIT_MS } from './VpnRecoveryPolicy';
-import { GeoAssetManager, GeoAssetStatus, AssetMirror, AssetDownloadFn } from './GeoAssetManager';
-import { OrchestratorNetChecks, RuntimePorts } from './OrchestratorNetChecks';
+import { vpnExtension, http, webSocket, socket, connection } from '@kit.NetworkKit';
 import { UnifiedScheduler } from './UnifiedScheduler';
 import type Want from '@ohos.app.ability.Want';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -27,9 +24,8 @@ import { ClashApiService, KernelGroupSelection, TrafficSnapshot } from './ClashA
 import { KernelSelectionManager } from './KernelSelectionManager';
 import { ConnectionEvents, ConnEvent, ConnListener, ReconnectReason } from './ConnectionEvents';
 import { ConnectionTarget, ConnectionTargetSource, RuntimeConfigBuilder, RuntimeConfigMode, RuntimeConfigProfile } from '../config/RuntimeConfigBuilder';
-import { ProfileOverrideStore } from './ProfileOverrideStore';
 import { ClashConfigGenerator } from './ClashConfigGenerator';
-import { ProxyPanelMembers } from '../tunbox/ProxyPanelMembers';
+import { ProxyPanelMembers } from '../flclash/ProxyPanelMembers';
 import { ProxyGroup } from '../models/ProxyGroup';
 import { ConfigValidator } from './ConfigValidator';
 import { DoHResolver } from './DoHResolver';
@@ -41,10 +37,10 @@ import { TunBoxNotifier } from './TunBoxNotifier';
 import { TaskProgressUpdater } from './TaskProgressUpdater';
 import { TunnelAuthorityState, resolveAuthority, parseExtensionStatus, ExtensionStatusView, deriveUiPhase } from './TunnelAuthority';
 import {
-  MAX_STATE_FILE_BYTES,
-  SyncReadResult, clearPrivateArtifacts, heartbeatAgeFromText, parseHeartbeatTimestamp, testConfigFileName
+  MAX_STATE_FILE_BYTES, PRIVATE_TEST_CONFIG_FILE,
+  SyncReadResult, clearPrivateArtifacts, heartbeatAgeFromText
 } from './RuntimeFilePolicy';
-import { chmodPrivate, ensurePrivateDir, privateFs, removeTestConfigs } from './PrivateFileStore';
+import { chmodPrivate, ensurePrivateDir, privateFs } from './PrivateFileStore';
 import { ConnState } from './connection/ConnState';
 import { ConnectionStateMachine } from './connection/ConnectionStateMachine';
 import { ConnectionAttempt, ConnectionAttemptClock } from './connection/ConnectionAttempt';
@@ -52,7 +48,7 @@ import {
   ReconnectAttemptOutcome, ReconnectHost, ReconnectManager, ReconnectRuntimeState, ReconnectTelemetry
 } from './connection/ReconnectManager';
 
-import { SingleFlightTestCore } from './TestCoreFlight';
+import { SingleFlightTestCore, TestCoreStatus } from './TestCoreFlight';
 import { NetworkStateWatcher, NetworkStateListener, NetTypes } from './NetworkStateWatcher';
 import {
   LinkHealthReport, LinkHealthSummary, runLinkHealthCheck, summarize, repairSteps, RepairActions
@@ -69,14 +65,13 @@ import { AppDiagnostics } from '../models/PublicIpInfo';
 import { AppProxyRoute } from './AppProxyRoute';
 import { AppLogger } from '../utils/AppLogger';
 // FlClash 同构：当前 Profile 原文（配置基底）
-import { ProfileRepository } from '../tunbox/ProfileRepository';
-import { TunBoxProfileBuilder } from '../tunbox/TunBoxProfileBuilder';
-import { CoreCatalogService } from '../tunbox/CoreCatalogService';
-import { CoreNodeBridge } from '../tunbox/CoreNodeBridge';
+import { ProfileRepository } from '../flclash/ProfileRepository';
+import { CoreCatalogService } from '../flclash/CoreCatalogService';
+import { CoreNodeBridge } from '../flclash/CoreNodeBridge';
 
 // 状态枚举已抽到零依赖叶子模块（避免 stateMachine ↔ orchestrator 循环依赖）；
 // 这里再导出，保持既有 `import { ConnState } from '.../ConnectionOrchestrator'` 不变。
-export { ConnState, GeoAssetStatus, RuntimePorts };
+export { ConnState };
 // 重连运行态快照已随 ReconnectManager 迁到 connection/（Phase 3）；同样再导出，
 // 保证 `import { ReconnectRuntimeState } from '.../ConnectionOrchestrator'` 的调用点不改。
 export { ReconnectRuntimeState, ReconnectTelemetry };
@@ -98,6 +93,16 @@ const TAG = 'ConnectionOrchestrator';
 const MIXED_PORT = 7890;
 const API_PORT = 9090;
 const DNS_LISTEN_PORT = 1053;
+/**
+ * 端口候选组（用户真机实证 2026-09-18）：NekoBox/v2rayNG 等 mihomo 系 VPN 默认
+ * 同样占用 9090/7890/1053，任一被占都会导致内核 controller bind 失败 → 看似"无法启动"。
+ * 三组候选依次 TCP 探测，全部空闲才采用；组间错开 10000，避免与常见服务冲突。
+ */
+const PORT_CANDIDATE_SETS: number[][] = [
+  [9090, 7890, 1053],
+  [19090, 17890, 11053],
+  [29090, 27890, 21053]
+];
 const CONFIG_FILE = 'mihomo_config.yaml';
 /**
  * 最后一份「内核真的连上过」的配置快照。
@@ -108,6 +113,93 @@ const CONFIG_FILE = 'mihomo_config.yaml';
  * 效果与 FlClash 的「校验通过才替换」一致：坏配置永不永久顶掉能用的配置。
  */
 const LAST_GOOD_CONFIG_FILE = 'mihomo_config.lastgood.yaml';
+/** 内核 home 下的规则集子目录（config 里写作 ./ruleset/xxx.mrs） */
+const RULESET_SUBDIR = 'ruleset';
+/** 去广告规则集（rule-providers: hyper-adrules, type: http） */
+const HYPER_AD_RULES_FILE = 'hyper_adrules_ads.mrs';
+/**
+ * 去广告 MRS 体积下限（byte）。真源数 MB；这里只兜「空文件/半截下载」，
+ * 真正的格式判据是下面的 zstd 魔数（错误页也常大于 1KB，只查体积挡不住）。
+ */
+const RULE_SET_MIN_BYTES = 1024;
+/**
+ * MRS 的落盘形态是 **zstd frame**（内层才是 `MRS\x01 | behavior | count …`，
+ * 见 mihomo `rules/provider/mrs_converter.go`），所以合法 .mrs 的前 4 字节必为
+ * zstd 魔数 0x28 0xB5 0x2F 0xFD。用它把 GitHub 加速代理返回的 HTML/JSON 错误页挡住。
+ */
+const ZSTD_MAGIC: number[] = [0x28, 0xB5, 0x2F, 0xFD];
+/**
+ * 「上一次连接成功时那份规则集」的副本后缀：内核能成功加载 = 文件与当前配置的
+ * behavior/format 匹配。之后更新到坏文件导致启动失败时，用它回滚（见 healRuleSet）。
+ */
+const RULE_SET_GOOD_SUFFIX = '.good';
+/**
+ * 随包内置的去广告规则集（`entry/src/main/resources/rawfile/` 下的名字）。
+ *
+ * 2026-10-23 用户口径：规则集不再作为「数据」页里的可更新资产暴露，安装包自带一份，
+ * 去广告开关打开即可用；需要更新时后台自动拉取覆盖（见 downloadRuleProviderInBackground）。
+ */
+const BUNDLED_RULE_SET_RAWFILE = 'hyper_adrules_ads.mrs';
+/**
+ * geo 资产候选镜像。tag 标记来源类型，供按用户偏好（assetSource）重排：
+ * jsdelivr=CDN / ghproxy=加速前缀 / github=官方直链。auto 偏好 = 保持实测可达性排序。
+ */
+class AssetMirror {
+  url: string = '';
+  tag: string = 'auto';
+
+  constructor(url: string, tag: string) {
+    this.url = url;
+    this.tag = tag;
+  }
+}
+
+/** geoip.metadb 候选源（jsdelivr 取仓库 release 分支直链可用；release asset 才走前缀代理） */
+const GEOIP_MIRRORS: AssetMirror[] = [
+  new AssetMirror('https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb', 'jsdelivr'),
+  new AssetMirror('https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb', 'jsdelivr'),
+  new AssetMirror('https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb', 'jsdelivr'),
+  new AssetMirror('https://gh-proxy.com/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geoip.metadb', 'ghproxy'),
+  new AssetMirror('https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geoip.metadb', 'github')
+];
+/** LightGBM Model.bin（release asset：jsdelivr 不可用，实测仅前缀代理可达但限速） */
+const MODEL_MIRRORS: AssetMirror[] = [
+  new AssetMirror('https://gh-proxy.com/https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin', 'ghproxy'),
+  new AssetMirror('https://ghproxy.net/https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin', 'ghproxy'),
+  new AssetMirror('https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin', 'github')
+];
+/**
+ * 去广告规则集下载源。注意：这是 GitHub **release 资产**，jsdelivr 的 gh 通道
+ * 不覆盖 release asset，因此官方直链 + 通用 GitHub 加速前置代理依次回退。
+ */
+const HYPER_AD_RULES_MIRRORS: AssetMirror[] = [
+  new AssetMirror('https://github.com/Lynricsy/HyperADRules/releases/latest/download/hyper_adrules_ads.mrs', 'github'),
+  new AssetMirror('https://gh-proxy.com/https://github.com/Lynricsy/HyperADRules/releases/latest/download/hyper_adrules_ads.mrs', 'ghproxy'),
+  new AssetMirror('https://ghfast.top/https://github.com/Lynricsy/HyperADRules/releases/latest/download/hyper_adrules_ads.mrs', 'ghproxy')
+];
+
+/** geo 资产状态（设置页「数据与规则」展示用） */
+export class GeoAssetStatus {
+  /** geoip | model | ruleset */
+  id: string = '';
+  /** 展示名 */
+  label: string = '';
+  /** 用途说明 */
+  detail: string = '';
+  ready: boolean = false;
+  sizeBytes: number = 0;
+  mtimeMs: number = 0;
+}
+
+/** 按用户偏好重排镜像：偏好 tag 提前（保持相对顺序），auto/未知 = 原序 */
+function reorderAssetMirrors(mirrors: AssetMirror[], source: string): AssetMirror[] {
+  if (source !== 'jsdelivr' && source !== 'ghproxy' && source !== 'github') {
+    return mirrors.slice();
+  }
+  const preferred = mirrors.filter((m: AssetMirror): boolean => m.tag === source);
+  const rest = mirrors.filter((m: AssetMirror): boolean => m.tag !== source);
+  return preferred.concat(rest);
+}
 const START_ERROR_FILE = 'vpn_start_error.txt';
 const START_OK_FILE = 'vpn_start_ok.txt';
 /** 本次拉起的路由参数快照（扩展进程在 want 被系统丢弃时回退读取，见 VpnExtensionAbility） */
@@ -179,40 +271,25 @@ const READINESS_INITIAL_DELAY_MS = 40;
 const READINESS_MAX_DELAY_MS = 300;
 /** Two-second traffic sampling reduces /connections allocations and UI redraws. */
 const TRAFFIC_POLL_INTERVAL_MS = 2000;
-/** 应用退到后台后的流量轮询间隔（ms）：降低 /connections 与通知 IPC 唤醒频率，回前台立即恢复 2s */
-const BG_TRAFFIC_POLL_INTERVAL_MS = 15000;
-/** 运行时配置文件最大读取字节数（与扩展侧 readConfigText 8MB 上限一致，覆盖大型 JSON/YAML 配置） */
-const MAX_CONFIG_READ_BYTES = 8 * 1024 * 1024;
-
-/** 从运行配置（JSON 或 YAML）解析出的本地控制器与端口元数据（ArkTS 显式类型类） */
-class RuntimeEndpoint {
-  public apiPort: number = 0;
-  public mixedPort: number = 0;
-  public dnsPort: number = 0;
-  public mode: string = '';
-}
 /** 测速内核停扩展的重试次数与间隔：停失败必须重试，或至少让下次启动能正确重建 */
 const TEST_CORE_STOP_ATTEMPTS = 2;
 const TEST_CORE_STOP_RETRY_DELAY_MS = 300;
-/** 测速内核启动失败后的负缓存冷却：只拦自动预热，避免后台反复白等一次启动窗口 */
+/** 测速内核启动失败后的负缓存冷却：避免每次测速都白等一次 15~20s 启动超时 */
 const TEST_CORE_NEGATIVE_COOLDOWN_MS = 45000;
 /**
- * 测速核「拉起前准备」的预算：DoH 预解析（RuntimeConfigBuilder.DOH_BUDGET_MS = 6s）
- * + 生成/校验配置 + 停旧扩展（600ms 宽限）+ 拉起扩展进程。真机实测合计 1~3s。
- * 这是旧的 15s 外层超时原本要覆盖的那一段（它没算内核自己的启动时间）。
- */
-const TEST_CORE_LAUNCH_PREP_MS = 15000;
-/**
- * 单航班外层超时 = 准备预算 + 等内核就绪的窗口。
+ * 测速内核「预热」时长（毫秒）。
  *
- * 2026-11-11 真机定案：旧值写死 15000，比内核单个规则集的原生下载上限（20s）还短。
- * 订阅自带 rule-providers 且本地还没缓存时，内核在合法等待，外层先到点把扩展连同
- * 内核一起销毁 → 永远「测速通道未就绪」，重试也一样。外层必须**晚于**里面的就绪
- * 窗口（CORE_READY_WAIT_MS，从内核常量派生），它只兜「准备阶段卡死」这一种情况。
+ * 背景（真机取证 2026-10-17）：headless 内核 ready 后 controller API 仍是冷的
+ * （首批连接/凭证初始化未完成），立刻放行整批并发会把 API 打到
+ * Operation timeout（code=2300028，整批中止）。
+ *
+ * 口径（2026-10-20 整改）：这个窗口是**内核的属性**，不是调用方的固定等待。
+ * 旧实现在 ensureLatencyApi 里无条件睡 1500ms —— **复用路径**（内核已经在服务）
+ * 也要白等这 1.5s，这正是「点了测速，等几秒钟才开始测速」的直接来源之一。
+ * 现在内核就绪时登记「预计变热时刻」（testCoreWarmAt），调用方只等到那一刻：
+ * 复用路径窗口早已过去 → 一句都不等 → 秒开。
  */
-const TEST_CORE_FLIGHT_TIMEOUT_MS = TEST_CORE_LAUNCH_PREP_MS + CORE_READY_WAIT_MS;
-/** 等内核启动超过这么久，才向界面透出「内核在加载订阅规则集」（正常启动 < 150ms） */
-const CORE_START_HINT_AFTER_MS = 3000;
+const TEST_CORE_WARMUP_MS = 1000;
 /**
  * 预热/测速内核的空闲回收窗口（毫秒）。
  *
@@ -260,6 +337,18 @@ const RECONNECT_BASE_MS: number = 1000;
 const RECONNECT_MAX_MS: number = 8000;
 /** 网络切换触发的最大重连尝试次数 */
 const RECONNECT_MAX_ATTEMPTS: number = 3;
+
+/**
+ * 一次内核会话的端口三元组。
+ *
+ * 刻意做成**不可变输入**而不是共享可变字段：测速核与隧道核各自持有一份，
+ * 互不写回（审计 F1：旧实现里测速核的端口探测会改写隧道核正在用的端口）。
+ */
+export class RuntimePorts {
+  apiPort: number = 0;
+  mixedPort: number = 0;
+  dnsPort: number = 0;
+}
 
 /**
  * DoH 快照（节点域名 → 固定 IP + 本次尝试解析过的域名名单）。
@@ -335,16 +424,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private trafficTimer: number = -1;
   /** Prevent overlapping requests when a traffic poll is slow. */
   private trafficPollRunning: boolean = false;
-  /** 应用处于后台时降频轮询流量，避免 2s 一次的 /connections 与实况窗 IPC 持续唤醒。 */
-  private appInBackground: boolean = false;
-  private lastBgTrafficPollAt: number = 0;
-
-  setAppBackground(inBackground: boolean): void {
-    this.appInBackground = inBackground;
-    if (!inBackground) {
-      this.lastBgTrafficPollAt = 0;
-    }
-  }
   private connectSeq: number = 0; // 进程内启动序列，仅用于取消同进程旧连接流程
   /**
    * 持久化 VPN 会话代次。每次用户连接或主动停止前递增并写入 ConnectionSnapshot；
@@ -438,14 +517,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private pendingProfileId: string = '';
   private pendingProfileRevision: string = '';
   private appliedProfileRevision: string = '';
-  /**
-   * 「内核接受了一份配置」的序号：隧道起核 / 热重载 / 测速核就绪 / 热重载回滚各 +1。
-   *
-   * 供界面判断「内核节点目录是否可能已变」。只看 profile id 与出口名不够：同一份订阅
-   * 刷新后热重载、或只改规则的热重载，id 与出口名都不变，但内核里的节点与各组的当前
-   * 选择已经换了一批。
-   */
-  private kernelConfigSeqValue: number = 0;
   private recoveryAttempts: number = 0; // 内核恢复退避计数（对应 core_recovery_policy）
   private lastNodeName: string = '';
 
@@ -472,9 +543,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private healthRepairCache: string[] = [];
   private healthRunning: boolean = false;
   private coreLossHandling: boolean = false;
-  private restoreTask: Promise<string> | null = null;
-  /** 异常退出后的恢复链；失败回滚只清运行资源，保留持久连接意图。 */
-  private automaticRecoveryActive: boolean = false;
   /** 连续「非存活」观测票数（累计到 CORE_DEATH_CONFIRMATIONS 才升级为内核死亡）。 */
   private coreDeathStrikes: number = 0;
   private coreDeathFirstAt: number = 0;
@@ -521,26 +589,15 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
   }
 
-  /**
-   * 节点集变化监听（**稳定引用**，只注册一次）。
-   *
-   * 2026-11-11 修：`init()` 原来每次调用都新建一个箭头函数去注册，而
-   * `SubscriptionService.onNodeSetChanged` 按**引用**去重 —— 新闭包永远不相等，
-   * 于是 init() 被调几次就挂上几个监听（页面进入、每次测速、卡片刷新都会调 init）。
-   * 后果：一次订阅变化触发 N 次「作废测速核 + 预热」，真机日志里同一毫秒出现
-   * 4 条 `latency channel: headless test core ready`、8 条 `negative cache cooling down`。
-   */
-  private readonly nodeSetListener: (reason: string) => void = (reason: string): void => {
-    this.onSubscriptionNodeSetChanged(reason);
-  };
-
   init(context: Context): void {
     this.context = context;
     this.invalidateStateProbeCache();
     // 第二阶段集成点①：进程级启动网络状态监听（幂等，失败静默降级）
     this.startNetworkWatch();
     // 节点集变化 → 作废测速核（幂等注册：同一回调只入队一次）
-    SubscriptionService.onNodeSetChanged(this.nodeSetListener);
+    SubscriptionService.onNodeSetChanged((reason: string): void => {
+      this.onSubscriptionNodeSetChanged(reason);
+    });
   }
 
   /**
@@ -569,7 +626,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   }
 
   requestDisconnect(preserveRestart: boolean = false): void {
-    this.automaticRecoveryActive = false;
     if (!preserveRestart) {
       this.restartRevision++;
       this.restarting = false;
@@ -668,49 +724,40 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   /**
    * 进程被杀 / 回前台时的状态自愈入口。
    *
-   * 先接管仍存活的会话；无租约且认证接口失联时，恢复上次未结束的连接。
-   * 冷启动/前台/快捷宿主共用单航班与同一退避预算。失败/手动断开的快照不复活。
+   * 只接管现有会话，不自动拉起 VPN。租约过期时先检查认证 controller；证据不足
+   * 也不改写用户意图。真正失联交给已有监控的有限确认/修复，或用户主动连接。
+   *
+   * 判定链（任一命中即不动）：
+   *  1. 磁盘上没有"用户想连"的意图 → 用户从未连过，或已明确断开
+   *  2. 意图相位是 failed/disconnecting/disconnected → 上次确实没连成/已结束
+   *  3. 隧道其实还活着（心跳新鲜）→ 不打断正常会话，仅复用真实状态
+   *  4. 本进程已有连接在途（CONNECTING/RECOVERING）→ 让在途流程自己走完
+   *  5. 以上都不是 → 运行态尚未确认，保留意图，等待监控复核或用户操作。
+   *     打开页面本身不应清除会话意图，更不应启动/拆除隧道。
+   *
+   * 返回判定原因字符串供日志观察；页面可 await 以同步完成状态接管。
    */
   async restoreKilledSession(context: Context): Promise<string> {
-    if (this.restoreTask !== null) { return this.restoreTask; }
-    const task = this.restoreKilledSessionExclusive(context);
-    this.restoreTask = task;
-    try { return await task; } finally {
-      if (this.restoreTask === task) { this.restoreTask = null; }
-    }
-  }
-
-  private async restoreKilledSessionExclusive(context: Context): Promise<string> {
-    const seq = this.connectSeq;
     try {
       await SettingsService.init(context);
       this.init(context);
       const snap = await SettingsService.loadSnapshot();
       if (!snap.desiredConnected) {
-        if (this.state === ConnState.CONNECTED || this.state === ConnState.RECOVERING) {
-          const view = this.extensionStatus();
-          this.reconcileExternalStop('restore-no-intent',
-            view.ok && view.phase === 'failed' ? view.detail : '');
-        }
         return 'no-intent';
       }
       if (snap.phase !== 'connecting' && snap.phase !== 'connected' && snap.phase !== 'recovering') {
-        if (this.state === ConnState.CONNECTED || this.state === ConnState.RECOVERING) {
-          const view = this.extensionStatus();
-          this.reconcileExternalStop(`restore-phase-${snap.phase}`,
-            view.ok && view.phase === 'failed' ? view.detail : '');
-        }
         AppLogger.info(TAG, `restore skipped: snapshot phase=${snap.phase}`);
         return `phase-${snap.phase}`;
       }
-      if (seq !== this.connectSeq || this.disconnectRequested) { return 'session-changed'; }
+      const seq = this.connectSeq;
       if (this.state === ConnState.CONNECTING || this.state === ConnState.RECOVERING
         || this.state === ConnState.DISCONNECTING) {
         return 'operation-in-flight';
       }
       const authority = await this.authorityState();
-      if (authority.connected && await this.restoreTunnelController(snap, true)) {
+      if (authority.connected) {
         // UI 进程重建只接管仍在运行的会话，不调用 connect()，不刷新 startedAt。
+        await this.restoreTunnelController(snap, false);
         if (seq !== this.connectSeq || this.disconnectRequested
           || !await this.isCurrentSession(snap.sessionGeneration)) {
           return 'session-changed';
@@ -718,52 +765,17 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         const changedSession = this.sessionGeneration !== snap.sessionGeneration;
         this.sessionGeneration = snap.sessionGeneration;
         if (changedSession || this.startedAt <= 0) { this.startedAt = snap.startedAt; }
-        this.lastError = '';
         this.lastNodeName = snap.nodeName;
         this.lastSubs = SubscriptionService.instance();
         this.lastNode = this.lastSubs.nodes.find((node: ProxyNode): boolean => node.name === snap.nodeName) ?? null;
-        TaskProgressUpdater.setSessionStartedAt(this.startedAt);
-        if (this.state === ConnState.DISCONNECTED || this.state === ConnState.ERROR) {
-          this.setState(ConnState.RECOVERING);
-        }
         this.setState(ConnState.CONNECTED);
         if (changedSession || this.monitorTimer < 0) { this.startMonitors(); }
         this.notify();
         return 'already-connected';
       }
-      if (seq !== this.connectSeq || this.disconnectRequested
-        || !await this.isCurrentSession(snap.sessionGeneration)) { return 'session-changed'; }
-      // 已有监控必须先完成间隔确认，避免唤醒后瞬时探测失败就拆正常隧道；
-      // 但若扩展已明确写下 failed/stopped 终态（且上面 authority+controller 均已确认失联），
-      // 不再白等 6~9s 展示假“已连接”；否则立即触发一轮存活探测以缩短首轮等待。
-      if (this.state === ConnState.CONNECTED && this.monitorTimer >= 0) {
-        const extView = this.extensionStatus();
-        const terminalExtDead = extView.ok && !extView.coreAlive
-          && (extView.phase === 'failed' || extView.phase === 'stopped');
-        if (!terminalExtDead) {
-          this.pollRuntimeLiveness(this.monitorGeneration).catch((e: Error): void => {
-            AppLogger.warn(TAG, `foreground liveness probe failed: ${AppLogger.errText(e)}`);
-          });
-          return 'runtime-unconfirmed';
-        }
-      }
-      const subs = SubscriptionService.instance();
-      await subs.init(context);
-      await this.restoreTunnelController(snap, false, false);
-      if (seq !== this.connectSeq || this.disconnectRequested
-        || !await this.isCurrentSession(snap.sessionGeneration)) { return 'session-changed'; }
-      this.lastSubs = subs;
-      this.lastNodeName = snap.nodeName;
-      this.lastNode = this.findNodeByName(subs, snap.nodeName);
-      if (this.lastNode === null) { return 'no-recovery-target'; }
-      this.sessionGeneration = snap.sessionGeneration;
-      this.startedAt = snap.startedAt;
-      this.automaticRecoveryActive = true;
-      this.setState(ConnState.RECOVERING);
-      this.notify();
-      await this.reconnectManager().requestAsync(ReconnectReason.CORE_KILLED_BY_SYSTEM);
-      AppLogger.info(TAG, 'lost runtime with active intent; bounded recovery scheduled');
-      return 'recovery-scheduled';
+      AppLogger.warn(TAG, `foreground inspection: runtime unconfirmed (${authority.reason}); `
+        + 'preserve session intent; no connect/disconnect from opening the app');
+      return 'runtime-unconfirmed';
     } catch (e) {
       AppLogger.warn(TAG, `self-heal error: ${AppLogger.errText(e)}`);
       return 'error';
@@ -838,97 +850,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return ready;
   }
 
-  /**
-   * 仅接纳绑定在 127.0.0.1 回环地址上的合法端口（1..65535）；任何非回环地址一律返回 0。
-   */
-  private static parseLoopbackPort(raw: string): number {
-    const trimmed = raw.trim().replace(/^['"]|['"]$/g, '').trim();
-    const m = /^127\.0\.0\.1:(\d{1,5})$/.exec(trimmed);
-    if (m === null) {
-      return 0;
-    }
-    const port = Number(m[1]);
-    return Number.isFinite(port) && port > 0 && port <= 65535 ? port : 0;
-  }
-
-  /**
-   * 从运行配置文件（支持 TunBoxProfileBuilder 的单行 JSON 与历史多行 YAML）提取控制器与端口。
-   *
-   * 2026-11-19 修复：TunBoxProfileBuilder 输出的是单行压缩 JSON，`external-controller` 常位于
-   * 4KB 之后，且原多行 YAML 正则对 JSON 恒不匹配 —— 导致 UI 重启或回前台时 `restoreTunnelController`
-   * 恒返回 false，误判存活隧道已死或无法接管。
-   */
-  private static parseRuntimeEndpointFromConfig(text: string): RuntimeEndpoint | null {
-    const trimmed = text.trimStart();
-    if (trimmed.length === 0) {
-      return null;
-    }
-    if (trimmed.startsWith('{')) {
-      try {
-        const parsed = JSON.parse(trimmed) as Object;
-        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          const map = parsed as Record<string, Object>;
-          const extRaw = map['external-controller'];
-          const apiPort = typeof extRaw === 'string'
-            ? ConnectionOrchestrator.parseLoopbackPort(extRaw) : 0;
-          if (apiPort <= 0) {
-            return null;
-          }
-          const out = new RuntimeEndpoint();
-          out.apiPort = apiPort;
-          const modeRaw = map['mode'];
-          if (modeRaw === 'rule' || modeRaw === 'global' || modeRaw === 'direct') {
-            out.mode = modeRaw as string;
-          }
-          const mixedRaw = map['mixed-port'];
-          const mixedNum = typeof mixedRaw === 'number' ? mixedRaw
-            : (typeof mixedRaw === 'string' ? Number(mixedRaw) : 0);
-          if (Number.isFinite(mixedNum) && mixedNum > 0 && mixedNum <= 65535) {
-            out.mixedPort = Math.floor(mixedNum);
-          }
-          const dnsObj = map['dns'];
-          if (dnsObj !== null && dnsObj !== undefined && typeof dnsObj === 'object' && !Array.isArray(dnsObj)) {
-            const dnsMap = dnsObj as Record<string, Object>;
-            const listenRaw = dnsMap['listen'];
-            const dnsPort = typeof listenRaw === 'string'
-              ? ConnectionOrchestrator.parseLoopbackPort(listenRaw) : 0;
-            if (dnsPort > 0) {
-              out.dnsPort = dnsPort;
-            }
-          }
-          return out;
-        }
-      } catch (_jsonErr) {
-        // JSON 解析失败（如半截文本）不回落伪造端口
-        return null;
-      }
-      return null;
-    }
-    const match = /^external-controller:[ \t]*['"]?127\.0\.0\.1:(\d{1,5})['"]?[ \t]*\r?$/m.exec(text);
-    const port = match === null ? 0 : Number(match[1]);
-    if (port <= 0 || port > 65535) {
-      return null;
-    }
-    const out = new RuntimeEndpoint();
-    out.apiPort = port;
-    const mode = /^mode:[ \t]*['"]?(rule|global|direct)['"]?[ \t]*\r?$/m.exec(text);
-    if (mode !== null) {
-      out.mode = mode[1];
-    }
-    const mixed = /^mixed-port:[ \t]*(\d{1,5})[ \t]*\r?$/m.exec(text);
-    if (mixed !== null && Number(mixed[1]) > 0 && Number(mixed[1]) <= 65535) {
-      out.mixedPort = Number(mixed[1]);
-    }
-    const dns = /^  listen:[ \t]*['"]?127\.0\.0\.1:(\d{1,5})['"]?[ \t]*\r?$/m.exec(text);
-    if (dns !== null && Number(dns[1]) > 0 && Number(dns[1]) <= 65535) {
-      out.dnsPort = Number(dns[1]);
-    }
-    return out;
-  }
-
-  /** 恢复真实隧道的 controller；支持 YAML 头部快速读取与 JSON 完整配置解析，凭据只从 AssetStore 获取。 */
-  private async restoreTunnelController(snapshot: ConnectionSnapshot, verifyResponse: boolean,
-    applyRoute: boolean = true): Promise<boolean> {
+  /** 恢复真实隧道的 controller；只读本机配置头，凭据仍只从 AssetStore 获取。 */
+  private async restoreTunnelController(snapshot: ConnectionSnapshot, verifyResponse: boolean): Promise<boolean> {
     if (this.context === null || !snapshot.desiredConnected
       || (snapshot.phase !== 'connected' && snapshot.phase !== 'recovering')
       || this.state === ConnState.CONNECTING || this.state === ConnState.DISCONNECTING
@@ -937,22 +860,12 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
     const seq = this.connectSeq;
     try {
-      const configFile = `${this.context.cacheDir}/${CONFIG_FILE}`;
-      let raw = await privateFs.readCappedAsync(configFile, 4096);
-      if (!raw.ok) {
-        return false;
-      }
-      let endpoint = ConnectionOrchestrator.parseRuntimeEndpointFromConfig(raw.text);
-      if (endpoint === null && raw.truncated) {
-        const full = await privateFs.readCappedAsync(configFile, MAX_CONFIG_READ_BYTES);
-        if (full.ok && !full.truncated) {
-          endpoint = ConnectionOrchestrator.parseRuntimeEndpointFromConfig(full.text);
-        }
-      }
-      if (endpoint === null || endpoint.apiPort <= 0 || endpoint.apiPort > 65535) {
-        return false;
-      }
-      const port = endpoint.apiPort;
+      // 生成器把 external-controller 放在第二行；只取 4 KiB，不扫描/记录整份订阅配置。
+      const header = await privateFs.readCappedAsync(`${this.context.cacheDir}/${CONFIG_FILE}`, 4096);
+      const match = header.ok
+        ? /^external-controller:[ \t]*127\.0\.0\.1:(\d{1,5})[ \t]*\r?$/m.exec(header.text) : null;
+      const port = match === null ? 0 : Number(match[1]);
+      if (port <= 0 || port > 65535) { return false; }
       const secret = await SettingsService.getApiSecret();
       if (secret.length === 0) { return false; }
       const probe = new ClashApiService();
@@ -963,12 +876,19 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         return false;
       }
       this.apiPort = port;
-      if (endpoint.mode.length > 0) { this.runtimeProxyMode = endpoint.mode; }
-      if (endpoint.mixedPort > 0) { this.mixedPort = endpoint.mixedPort; }
-      if (endpoint.dnsPort > 0) { this.dnsPort = endpoint.dnsPort; }
+      const mode = /^mode:[ \t]*(rule|global|direct)[ \t]*\r?$/m.exec(header.text);
+      if (mode !== null) { this.runtimeProxyMode = mode[1]; }
+      const mixed = /^mixed-port:[ \t]*(\d{1,5})[ \t]*\r?$/m.exec(header.text);
+      const dns = /^  listen:[ \t]*127\.0\.0\.1:(\d{1,5})[ \t]*\r?$/m.exec(header.text);
+      if (mixed !== null && Number(mixed[1]) > 0 && Number(mixed[1]) <= 65535) {
+        this.mixedPort = Number(mixed[1]);
+      }
+      if (dns !== null && Number(dns[1]) > 0 && Number(dns[1]) <= 65535) {
+        this.dnsPort = Number(dns[1]);
+      }
       this.apiSecret = secret;
       this.api.setEndpoint(port, secret);
-      if (applyRoute) { await this.activateAppHttpProxy('restore'); }
+      await this.activateAppHttpProxy('restore');
       if (seq !== this.connectSeq || this.disconnectRequested
         || !await this.isCurrentSession(snapshot.sessionGeneration)) {
         return false;
@@ -1027,53 +947,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return this.restartWithSelection(node, subs, reason);
   }
 
-  private smartAvailability: Map<string, boolean> = new Map<string, boolean>();
-
-  async smartAvailableFor(subId: string, subs: SubscriptionService): Promise<boolean> {
-    if (!this.isSmartModelAvailable() || subId.length === 0) { return false; }
-    if (ProfileRepository.exists(subId)) {
-      const key = subId + ':' + ProfileRepository.revisionOf(subId);
-      const cached = this.smartAvailability.get(key);
-      if (cached !== undefined) { return cached; }
-      try {
-        const base = await coreBridge.getProfileBase(ProfileRepository.pathOf(subId));
-        const available = TunBoxProfileBuilder.smartAvailable(base.config);
-        if (this.smartAvailability.size > 30) { this.smartAvailability.clear(); }
-        this.smartAvailability.set(key, available);
-        return available;
-      } catch (e) { return false; }
-    }
-    return subs.nodesOf(subId).filter((node: ProxyNode): boolean =>
-      node.name !== 'DIRECT' && node.name !== 'REJECT').length >= 2;
-  }
-
-  async selectSmartSubscription(subId: string, subs: SubscriptionService): Promise<boolean> {
-    if (!await this.smartAvailableFor(subId, subs)) { throw new Error('请先更新 Smart 模型，并确认本订阅有可用节点'); }
-    if (ProfileRepository.currentId() !== subId) { await ProfileRepository.setCurrent(subId); }
-    const target = subs.nodesOf(subId).find((node: ProxyNode): boolean =>
-      node.name !== 'DIRECT' && node.name !== 'REJECT') ?? new ProxyNode();
-    if (target.id.length === 0) {
-      target.id = `profile:${subId}`;
-      target.name = '订阅默认出口';
-      target.subscriptionId = subId;
-    }
-    await SettingsService.patchSettings((settings: AppSettings): void => {
-      settings.autoSelectMode = AutoSelectModes.AUTO;
-      settings.preferredNodeSubscriptionId = subId;
-      settings.selectedSubscriptionId = subId;
-      settings.preferredNodeId = target.id.startsWith('profile:') ? '' : target.id;
-      settings.preferredNodeName = target.id.startsWith('profile:') ? '' : target.name;
-    });
-    const revision = AppStorage.get<number>('node_switch_revision') ?? 0;
-    AppStorage.setOrCreate('node_switch_revision', revision + 1);
-    const restarted = await this.reconnectWithNode(target, subs, 'smart-subscription');
-    if (restarted) {
-      const ipRevision = AppStorage.get<number>('public_ip_revision') ?? 0;
-      AppStorage.setOrCreate('public_ip_revision', ipRevision + 1);
-    }
-    return restarted;
-  }
-
   /** Settings restarts preserve the saved strategy intent, including provider-only groups. */
   async restartIfConnected(reason: string, modeOverride: string = ''): Promise<boolean> {
     const subs: SubscriptionService = this.lastSubs !== null ? this.lastSubs : SubscriptionService.instance();
@@ -1110,16 +983,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       AppRoutingPolicy.runtime(settings.appRoutingMode, settings.includedApps,
         settings.excludedApps, settings.appRoutingNeedsReview);
       let target = node;
-      if (target === null && settings.autoSelectMode !== AutoSelectModes.AUTO) {
-        target = await subs.resolvePreferenceHint();
-      }
-      if (target === null && settings.autoSelectMode === AutoSelectModes.AUTO) {
-        // Auto mode must not replay the last manual node; the Smart group chooses.
-        target = new ProxyNode();
-        target.id = `profile:${profileId}`;
-        target.subscriptionId = profileId;
-        target.name = '';
-      }
+      if (target === null) { target = await subs.resolvePreferenceHint(); }
       if (!current() || seq !== this.connectSeq) { return false; }
       if (target === null) {
         target = this.lastNode !== null ? this.lastNode : this.findNodeByName(subs, this.lastNodeName);
@@ -1199,19 +1063,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     } catch (e) {
       throw new Error(`配置校验未通过：最终配置未通过内核检查（${AppLogger.errText(e)}）。已保留原配置`);
     }
-    // 检查最终合并后的策略（包括 profile override），三种执行面共用。
-    // Smart 的 LightGBM 是可选项；不根据旧 App AUTO 或模型存在来改写策略。
-    const config = await coreBridge.decodeYaml(candidate);
-    const groups = config['proxy-groups'] as Record<string, Object>[];
-    if (Array.isArray(groups) && groups.some((group: Record<string, Object>): boolean => {
-      const enabled = group['uselightgbm'];
-      // 原生 group decoder 也接受非零整数布尔；字符串由上面的内核校验拒绝。
-      return group['type'] === 'smart' && (enabled === true || (typeof enabled === 'number' && enabled !== 0));
-    })) {
-      if (!this.isSmartModelAvailable()) {
-        throw new Error('Smart 分组需要模型，请先到设置手动更新 Smart 选点模型；下载失败时请先使用普通节点启动代理，再次更新。已保留原配置');
-      }
-    }
     return candidate;
   }
 
@@ -1269,25 +1120,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 代价只是「下次冷启动的基准配置」仍是旧的一份（并且 last-good 会照常更新）。
       AppLogger.warn(TAG, `staged config promote failed: ${AppLogger.errText(e)}`);
     }
-  }
-
-  /**
-   * 暂存配置（`.next`）提升为正式 `mihomo_config.yaml` 后，把启动参数回退文件与
-   * Preferences 里的分流快照路径同步为正式路径：避免系统在无 want 参数下重启扩展时，
-   * 扩展按 mtime 选出 `mihomo_config.yaml` 却与快照里的 `.next` 路径不匹配而被拒。
-   */
-  private syncPromotedStartParams(configPath: string, mode: string, needsReview: boolean,
-    packagesJson: string): void {
-    this.writeStartParamsFile(configPath, mode, needsReview, packagesJson);
-    const routingSnap = new AppRoutingSnapshot();
-    routingSnap.appRoutingMode = mode;
-    routingSnap.appRoutingPackagesJson = packagesJson;
-    routingSnap.appRoutingNeedsReview = needsReview;
-    routingSnap.configPath = configPath;
-    routingSnap.ts = Date.now();
-    SettingsService.saveAppRoutingSnapshot(routingSnap).catch((e: Error): void => {
-      AppLogger.warn(TAG, `promoted app routing snapshot persist failed: ${AppLogger.errText(e)}`);
-    });
   }
 
   /**
@@ -1420,14 +1252,12 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       }
       // 热重载会重置 select 组；选点确认前不能提交新的 Profile 身份或磁盘基准。
       const pinned = (hotEffectiveName === target.name && target.id.startsWith('profile:'))
-        || await this.api.selectNode(hotEffectiveName, this.kernelSelection.groupName());
+        || await this.api.selectNode(hotEffectiveName);
       if (!this.isRuleSessionCurrent(seq, generation)) { return false; }
       if (!pinned) {
         const restored = await this.api.reloadFromPath(rollbackPath);
-        // 回滚成功同样是「内核换了一份配置」（暂存配置已被它加载过，各组选择已重置）。
-        if (restored) { this.kernelConfigSeqValue++; }
         if (!this.isRuleSessionCurrent(seq, generation)) { return false; }
-        if (restored) { await this.api.selectNode(this.lastNodeName, this.kernelSelection.groupName()); }
+        if (restored) { await this.api.selectNode(this.lastNodeName); }
         AppLogger.warn(TAG, `[hot-reload] selection failed; rollback accepted=${restored}`);
         return false;
       }
@@ -1500,6 +1330,11 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return task;
   }
 
+  /** 热重载后尽力把运行时模式对齐持久化设置，忽略单次失败（不影响隧道连续性）。 */
+  private applyProxyModeSilent(mode: string): void {
+    this.api.setMode(mode).catch((): void => {});
+  }
+
   /**
    * 规则变更统一入口：优先热重载，失败回退完整重连（保证最终生效）。
    * 应用排除/白名单（包名级）变更仍需重建 TUN，不走此路径。
@@ -1517,11 +1352,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return this.appliedProfileId;
   }
 
-  /** 内核接受配置的序号（见 `kernelConfigSeqValue`）；只增不减，变了说明节点目录可能已变。 */
-  kernelConfigSeq(): number {
-    return this.kernelConfigSeqValue;
-  }
-
   /**
    * 内核确认配置生效时调用（connect readiness / reloadFromPath 成功 / 测速核 ready）。
    *
@@ -1530,8 +1360,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    * （用户实锤：来回切订阅后节点串到别的订阅下面）。
    */
   private confirmProfileApplied(stage: string): void {
-    // 先记序号再判空：内核已经换了配置这件事，不取决于我们手里有没有待确认的 profile id。
-    this.kernelConfigSeqValue++;
     if (this.pendingProfileId.length === 0) {
       return;
     }
@@ -1611,6 +1439,29 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     // 这里统一要求 profile 发生切换时执行完整 reconnect，
     // 让当前出口、内核选择、主页显示、订阅页状态始终收敛到同一事实来源。
     return true;
+  }
+
+  /**
+   * 当前出口节点是否属于指定 profile。
+   *
+   * 名字是跨数据源唯一稳定的节点标识（内核影子节点 id 是 `core:<name>`，与解析节点 id
+   * 不同），因此按名字 + 订阅作用域判定，而不是比 id。
+   */
+  private exitBelongsToProfile(profileId: string): boolean {
+    if (profileId.length === 0) {
+      return false;
+    }
+    const target: ConnectionTarget | null = this.kernelSelection.current();
+    const name: string = target !== null && target.nodeName.length > 0
+      ? target.nodeName : this.lastNodeName;
+    if (name.length === 0) {
+      // 没有可靠出口记录：按「不属于」处理，重连一次把事实落定，别让显示层继续挂旧值。
+      return false;
+    }
+    const subs: SubscriptionService = this.lastSubs !== null
+      ? this.lastSubs : SubscriptionService.instance();
+    return subs.nodes.some((n: ProxyNode): boolean =>
+      n.subscriptionId === profileId && n.name === name);
   }
 
   /**
@@ -1742,10 +1593,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         AppLogger.info(TAG, '[reconnect] network lost; wait for recovery (no reconnect)');
         return;
       }
-      if (this.automaticRecoveryActive && !this.disconnectRequested && this.isPhysicalNetType(netType)) {
-        this.reconnectManager().request(ReconnectReason.NETWORK_RESTORED);
-        return;
-      }
       if (!this.isPhysicalNetType(netType) || !this.isPhysicalNetType(prev)) {
         AppLogger.info(TAG, `[reconnect] ignore non-physical transition ${prev} -> ${netType}`);
         return;
@@ -1800,12 +1647,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         this.notify();
       };
       host.onGiveUp = (message: string): void => {
-        const generation = this.sessionGeneration;
-        this.automaticRecoveryActive = false;
-        this.setState(ConnState.DISCONNECTED);
-        this.lastError = this.lastError.length > 0 ? `自动恢复失败，已停止重试：${this.lastError}` : message;
-        this.updateSessionSnapshot(generation, true, 'failed', this.lastNodeName, 0)
-          .catch((e: Object): void => AppLogger.warn(TAG, `recovery stop snapshot failed: ${AppLogger.errText(e)}`));
+        this.lastError = message;
         this.notify();
       };
       manager = new ReconnectManager(host, RECONNECT_BASE_MS, RECONNECT_MAX_MS,
@@ -1822,24 +1664,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    * （`connectSeq` 变了 ⇒ 本次尝试已被新事务取代，旧链路必须停，绝不排重试）。
    */
   private async runReconnectAttempt(reason: string): Promise<ReconnectAttemptOutcome> {
-    const seq = this.connectSeq;
-    const snapshot = await SettingsService.loadSnapshot();
-    if (seq !== this.connectSeq || this.disconnectRequested || !snapshot.desiredConnected
-      || snapshot.sessionGeneration !== this.sessionGeneration) { return ReconnectAttemptOutcome.SUPERSEDED; }
-    // 退避期间扩展可能已恢复。再认证一次，避免重复启动把活隧道拆掉。
-    const authority = await this.authorityState();
-    const responsive = await this.api.healthProbe();
-    if (seq !== this.connectSeq || this.disconnectRequested
-      || !await this.isCurrentSession(snapshot.sessionGeneration)) { return ReconnectAttemptOutcome.SUPERSEDED; }
-    if (responsive && authority.connected) {
-      this.automaticRecoveryActive = false;
-      this.lastError = '';
-      TaskProgressUpdater.setSessionStartedAt(this.startedAt);
-      this.setState(ConnState.CONNECTED);
-      this.startMonitors();
-      this.notify();
-      return ReconnectAttemptOutcome.SUCCESS;
-    }
     const subs = this.lastSubs;
     if (subs === null || this.lastNodeName.length === 0) {
       AppLogger.warn(TAG, '[reconnect] no previous endpoint; abort');
@@ -1851,7 +1675,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       return ReconnectAttemptOutcome.FAILED;
     }
     const attemptSeq = this.connectSeq + 1;
-    this.automaticRecoveryActive = true;
     const ok = await this.connect(node, subs);
     if (attemptSeq !== this.connectSeq) {
       // 期间又开了新事务（用户手动连接 / 切订阅）⇒ 本次尝试的结论无效。
@@ -1860,22 +1683,22 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     if (ok) {
       return ReconnectAttemptOutcome.SUCCESS;
     }
-    if (!this.disconnectRequested && isNonRetryableStartupError(this.lastError)) {
-      return ReconnectAttemptOutcome.STOPPED;
-    }
     return this.disconnectRequested ? ReconnectAttemptOutcome.SUPERSEDED
       : ReconnectAttemptOutcome.FAILED;
   }
 
-  /** 始终读持久化意图，避免另一 Ability 已停止后仍凭进程内 RECOVERING 复活。 */
+  /** 用户连接意图（进程内状态优先，否则读持久化快照） */
   private async isUserIntentConnected(): Promise<boolean> {
     if (this.disconnectRequested) {
       return false;
     }
+    if (this.state === ConnState.CONNECTED || this.state === ConnState.CONNECTING
+      || this.state === ConnState.RECOVERING) {
+      return true;
+    }
     try {
       const snap = await SettingsService.loadSnapshot();
-      return snap.desiredConnected && (snap.phase === 'connecting'
-        || snap.phase === 'connected' || snap.phase === 'recovering');
+      return snap.desiredConnected;
     } catch (e) {
       return false;
     }
@@ -1934,8 +1757,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    * @returns 最终是否恢复为已连接
    */
   private async runHealthSelfCheckAndRepair(reason: string): Promise<boolean> {
-    const seq = this.connectSeq;
-    const primaryError = this.lastError;
     if (this.healthRunning) {
       AppLogger.info(TAG, `[health] already running; skip (${reason})`);
       return this.state === ConnState.CONNECTED;
@@ -1950,12 +1771,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       AppLogger.info(TAG, `[health] disabled by settings; skip (${reason})`);
       return false;
     }
-    if (seq !== this.connectSeq || this.disconnectRequested) { return false; }
     this.healthRunning = true;
     try {
       AppLogger.info(TAG, `[health] self-check start (reason=${reason})`);
       const report = await runLinkHealthCheck(new OrchestratorHealthProbes(this));
-      if (seq !== this.connectSeq || this.disconnectRequested) { return false; }
       this.healthReport = report;
       const summary = summarize(report);
       this.healthSummaryCache = summary;
@@ -1972,9 +1791,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
           break;
         }
         const r = await this.executeRepair(step, reconnectUsed);
-        if (seq !== this.connectSeq || this.disconnectRequested) {
-          return this.state === ConnState.CONNECTED && !this.disconnectRequested;
-        }
         if (r.usedReconnect) {
           reconnectUsed = true;
         }
@@ -1987,22 +1803,21 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
       // 修复后重新自检一次
       const report2 = await runLinkHealthCheck(new OrchestratorHealthProbes(this));
-      if (seq !== this.connectSeq || this.disconnectRequested) { return false; }
       this.healthReport = report2;
       const summary2 = summarize(report2);
       this.healthSummaryCache = summary2;
       AppLogger.info(TAG, `[health] recheck overall=${summary2.overall} pass=${summary2.passCount} fail=${summary2.failCount} skip=${summary2.skipCount}`);
       this.notify();
+      if (summary2.isOk()) {
+        return true;
+      }
       if (this.state === ConnState.CONNECTED) {
         AppLogger.info(TAG, '[health] degraded but connected; treat as recovered');
         return true;
       }
-      const diagnosticError = summary2.failCount > 0
+      this.lastError = summary2.failCount > 0
         ? `链路自检未通过（${summary2.firstFailLabel}：${summary2.firstFailDetail}）`
         : '链路自检未通过（存在无法判定项），已停止自动重试';
-      // 诊断是补充证据，不能用心跳/下游失败覆盖最早的配置、授权或启动错误。
-      this.lastError = primaryError.length > 0 ? primaryError : diagnosticError;
-      AppLogger.warn(TAG, `[health] diagnostic: ${diagnosticError}; primary=${primaryError}`);
       AppLogger.warn(TAG, `[health] still broken after repair: ${this.lastError}`);
       return false;
     } catch (e) {
@@ -2114,8 +1929,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
     this.inRepairConnect = true;
     try {
-      // connectExclusive 已负责停旧扩展；不要把修复当成用户断开，更不能在
-      // disconnect→sleep 之间忽略用户的新停止操作。
+      await this.disconnect();
+      await new Promise<void>((resolve) => setTimeout(() => resolve(), 600));
       return await this.connect(node, subs);
     } catch (e) {
       AppLogger.warn(TAG, `[health] repairReconnect failed: ${AppLogger.errText(e)}`);
@@ -2131,22 +1946,62 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   }
 
   private async handleCoreLossAsync(): Promise<void> {
-    if (this.coreLossHandling || this.disconnectRequested) { return; }
+    if (this.coreLossHandling) {
+      return;
+    }
     this.coreLossHandling = true;
-    const seq = this.connectSeq;
     try {
-      const snapshot = await SettingsService.loadSnapshot();
-      if (seq !== this.connectSeq || this.disconnectRequested || !snapshot.desiredConnected
-        || snapshot.sessionGeneration !== this.sessionGeneration) { return; }
-      // 监控已用心跳、认证 API 和间隔投票确认失联。直接进入统一恢复预算，
-      // 无需先跑 DNS/出口等依赖已退出内核的探针，也不以健康检查开关控制自愈。
-      this.automaticRecoveryActive = true;
-      this.setState(ConnState.RECOVERING);
-      this.lastError = '代理进程无响应，正在自动恢复';
+      let healthEnabled = true;
+      try {
+        const s = await SettingsService.load();
+        healthEnabled = s.healthCheckEnabled;
+      } catch (e) {
+        healthEnabled = true;
+      }
+      if (healthEnabled) {
+        // 集成点②：内核已死 → 先自检 → 有限修复 → 复核
+        const recovered = await this.runHealthSelfCheckAndRepair('core-death');
+        if (recovered) {
+          AppLogger.info(TAG, '[health] core restored');
+          return;
+        }
+        // 2026-10-19 保活整改：进程被系统 LowMemoryKill 回收是**外部事件**，
+        // 不是用户意图。原实现自愈失败后直接落 DISCONNECTED 并放弃，导致
+        // 被杀一次就永久断线、必须用户手动重进 App（真机取证：11 分钟内被杀
+        // 3 次，每次都要手动恢复）。这里改为交给既有退避重连：用户意图仍为
+        // "连接"时按指数退避重试，只有 intent=disconnected 或重试耗尽才放弃。
+        if (this.disconnectRequested) {
+          this.setState(ConnState.DISCONNECTED);
+          if (this.lastError.length === 0) {
+            this.lastError = '内核已死，链路自检与有限修复未能恢复，已停止自动重试';
+          }
+          this.notify();
+          return;
+        }
+        AppLogger.warn(TAG, '[health] repair failed after core-death; '
+          + 'escalating to bounded backoff reconnect (external kill is not user intent)');
+        // 保留 lastError 供 UI 提示，但状态保持 RECOVERING，避免 UI 闪成"已断开"
+        if (this.lastError.length === 0) {
+          this.lastError = '内核已被系统回收，正在自动重连…';
+        }
+        this.setState(ConnState.RECOVERING);
+        this.notify();
+        this.reconnectManager().request(ReconnectReason.CORE_KILLED_BY_SYSTEM);
+        return;
+      }
+      // 自检被关闭：退回既有有界恢复策略（最多 2 次）
+      AppLogger.info(TAG, '[health] disabled; fallback to legacy bounded recovery');
+      if (this.recoveryAttempts < 2 && this.lastSubs !== null) {
+        this.recoveryAttempts = this.recoveryAttempts + 1;
+        const node = this.findNodeByName(this.lastSubs, this.lastNodeName);
+        if (node !== null) {
+          await this.connect(node, this.lastSubs);
+          return;
+        }
+      }
+      this.setState(ConnState.DISCONNECTED);
+      this.lastError = '内核异常退出，自动恢复失败，请手动重连';
       this.notify();
-      await this.reconnectManager().requestAsync(ReconnectReason.CORE_KILLED_BY_SYSTEM);
-    } catch (e) {
-      AppLogger.warn(TAG, `core loss recovery failed: ${AppLogger.errText(e)}`);
     } finally {
       this.coreLossHandling = false;
     }
@@ -2320,11 +2175,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       AppLogger.info(TAG, `[failover] disabled by settings; skip (${trigger})`);
       return false;
     }
-    if (settings.autoSelectMode !== AutoSelectModes.AUTO || !this.isSmartModelAvailable()) {
+    if (settings.autoSelectMode !== AutoSelectModes.AUTO) {
       AppLogger.info(TAG, `[failover] autoSelectMode=manual (用户固定节点); skip (${trigger})`);
-      return false;
-    }
-    if (this.isSmartModelAvailable() && settings.preferredNodeSubscriptionId === this.appliedProfile()) {
       return false;
     }
     if (this.state === ConnState.CONNECTING) {
@@ -2404,9 +2256,17 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    * 展示用「当前连接节点」名称 —— **主页启动按钮与订阅页顶部概览卡共用这一个方法**，
    * 两处显示必然是同一节点（2026-10-25 用户要求：接口完全一致，不许各写一套）。
    *
-   * 在线时以当前 profile 的内核出口为准；未取得在线出口时读当前订阅保存的选择意图。
-   * Smart 意图显示「♻️ 自动选择」，其启动候选不作为手动选择展示。
-   * 手动意图依次查已保存组/节点、provider 目录和本地偏好，最后取可用节点兜底。
+   * 取值顺序（2026-10-27 架构收口：**内核真源优先**）：
+   *   ① 自动模式且 smart 模型就位 → 「♻️ 自动选择」（出口由内核挑，名字不固定）
+   *   ② `KernelSelectionManager` 记录的当前出口（本次/上次真实出口，连接期间由 refreshExitFromKernel
+   *      持续与内核对齐）→ 用它。**这是唯一有资格代表"当前节点"的来源。**
+   *   ③ preferredNodeId 在当前订阅内命中 → 该节点名（偏好缓存：仅未连接且无出口时）
+   *   ④ fallbackConnectionNode() → 当前订阅第一个可用真实节点
+   *   ⑤ '' → 当前订阅确实没有可用节点，由调用方给可行动文案
+   *
+   * 为什么 ② 不再限定 `state === CONNECTED`：用户在内核里换了出口（通知栏/组内自动
+   * 切换/另一个入口），而偏好没同步时，只有内核真源能反映事实。旧实现以连接状态分叉
+   * 或只读偏好，才会出现「UI 香港、实际新加坡」。
    */
   /** 订阅连接事件（状态/流量/出口）。返回 token，页面 aboutToDisappear 时退订。 */
   subscribeConnEvents(listener: ConnListener): number {
@@ -2473,6 +2333,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
   /** @deprecated 用 getCurrentNodeName()；保留只为兼容既有调用点。 */
   displayNodeName(preferredNodeId: string, autoSelectMode: string): string {
+    if (autoSelectMode === AutoSelectModes.AUTO && this.ensureSmartModelReady()) {
+      return ClashConfigGenerator.SMART_GROUP_NAME;
+    }
     // ① 已连接：**只认内核真源**（连接期间由 refreshExitFromKernel 与 /proxies 对齐）。
     //    「界面显示香港、实际走新加坡」从显示层消失的关键一步（2026-10-27 架构收口）：
     //    已连接时 preferredNode* 无权决定「当前是什么节点」。
@@ -2489,12 +2352,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       return liveName;
     }
     const peeked = SettingsService.peek();
-    // Smart 保存的 preferredNode 只是启动候选，不能把它显示成用户的手动选择。
-    // 未取得当前配置的在线出口时先展示已保存的选择意图；在线真出口仍由上面的分支优先返回。
-    if (autoSelectMode === AutoSelectModes.AUTO && this.isSmartModelAvailable() && peeked !== null
-      && peeked.preferredNodeSubscriptionId === ProfileRepository.currentId()) {
-      return ClashConfigGenerator.SMART_GROUP_NAME;
-    }
     const preferredName: string = peeked !== null ? peeked.preferredNodeName : '';
     if (this.state !== ConnState.CONNECTED && peeked !== null
       && peeked.preferredNodeSubscriptionId === ProfileRepository.currentId()
@@ -2577,14 +2434,15 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       const parsed = JSON.parse(json) as Record<string, Object>;
       const table = parsed['proxies'] as Record<string, Object>;
       if (table === undefined || table === null) { return ''; }
-      // 入口优先级：PROXY → GLOBAL（smart 组兜底已删除，R6/§5.4）。
+      // 入口优先级：PROXY → GLOBAL → smart 组直连（2026-10-25 真机：自动模式下
+      // 订阅页拿不到内核真相，兜底直接读 smart 组自身的 now）。
       const hasProxy = table['PROXY'] !== undefined;
       const hasGlobal = table['GLOBAL'] !== undefined;
-      if (!hasProxy && !hasGlobal) {
-        AppLogger.info(TAG, 'resolveLiveNodeName: no PROXY/GLOBAL group in table');
+      if (!hasProxy && !hasGlobal && table[ClashConfigGenerator.SMART_GROUP_NAME] === undefined) {
+        AppLogger.info(TAG, 'resolveLiveNodeName: no PROXY/GLOBAL/smart group in table');
         return '';
       }
-      const name = hasProxy ? 'PROXY' : 'GLOBAL';
+      const name = hasProxy ? 'PROXY' : (hasGlobal ? 'GLOBAL' : ClashConfigGenerator.SMART_GROUP_NAME);
       let cursor = name;
       for (let depth = 0; depth < 3; depth++) {
         const entry = table[cursor] as Record<string, Object>;
@@ -2631,12 +2489,12 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
   async isIntentConsistent(): Promise<boolean> {
     const desired = await this.isDesiredConnected();
-    const alive = this.isCoreAliveByHeartbeat() || (desired && await this.checkClashApiReachable());
+    const alive = this.isCoreAliveByHeartbeat() || this.readStartOk();
     return desired === alive;
   }
 
   startErrorText(): string {
-    return this.lastError.length > 0 ? this.lastError : this.readStartError();
+    return this.readStartError();
   }
 
   isIpv6Enabled(): boolean {
@@ -2651,16 +2509,80 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
   }
 
+  /**
+   * DNS 自检：**问系统解析器**，而不是自己再去 doh.pub 问一遍。
+   *
+   * 旧实现拿 www.gstatic.com 去 doh.pub/alidns 做一次 DoH，判据是"第三方端点通不通"：
+   *  - 通了只能证明公网 HTTPS 通，证明不了内核 DNS 是否正常；
+   *  - 不通则报 fix-dns，而那个修复动作本来就是空操作，用户被误导。
+   * 另外它还会把用户的探测域名再泄露一次给两家第三方解析商。
+   *
+   * 改用系统解析器后：隧道在时该查询走 VpnConfig.dnsAddresses（TUN sentinel 172.19.0.2）
+   * → 被 TUN 接管 → any:53 劫持进内核 DNS 解析链路（默认 fake-ip；也可能采用订阅 DNS 模式）——
+   * 这一次探测真正走的就是用户业务流量所走的那条 DNS 路径。隧道不在时它退化为
+   * 普通系统解析，符合探针语义。
+   */
   async checkDnsResolvable(): Promise<boolean> {
-    return OrchestratorNetChecks.checkDnsResolvable();
+    try {
+      const addresses = await connection.getAddressesByName('www.gstatic.com');
+      return Array.isArray(addresses) && addresses.length > 0;
+    } catch (e) {
+      AppLogger.info(TAG, `dns self-check failed: ${AppLogger.errText(e)}`);
+      return false;
+    }
   }
 
+  /**
+   * IPv6 DNS 应答探针（不是端到端验证）：客户端侧（系统解析器 → 隧道 DNS）能否拿到 AAAA。
+   *
+   * 必须用 `connection.getAddressesByName` 走**系统解析路径**（与普通应用一致）。
+   * 不能用 Clash REST `/dns/query`：mihomo 那条路由绕过了 withResolver(ipv6=false)
+   * （hub/route/dns.go:44），即使 dns.ipv6=false 也会返回 AAAA —— 会给出假阳性，
+   * 正是这次报障里「看着有 v6、实际 AAAA 被清空」最容易踩的坑。
+   */
   async checkIpv6Resolvable(): Promise<boolean> {
-    return OrchestratorNetChecks.checkIpv6Resolvable();
+    try {
+      // 注意：`getAddressesByName` 返回的是 **NetAddress 对象**（{address, family}），
+      // 不是字符串数组（SDK @ohos.net.connection.d.ts:2258-2267，family 1=IPv4 / 2=IPv6）。
+      const addresses = await connection.getAddressesByName('ipv6.google.com');
+      if (!Array.isArray(addresses)) {
+        return false;
+      }
+      for (let i = 0; i < addresses.length; i++) {
+        const entry = addresses[i];
+        if (entry === null || entry === undefined) {
+          continue;
+        }
+        // family 优先；拿不到 family 时退回「地址里含冒号 ⇒ v6 字面量」。
+        if (entry.family === 2) {
+          return true;
+        }
+        if (typeof entry.address === 'string' && entry.address.indexOf(':') >= 0) {
+          return true;
+        }
+      }
+      return false;
+    } catch (e) {
+      AppLogger.info(TAG, `ipv6 self-check failed: ${AppLogger.errText(e)}`);
+      return false;
+    }
   }
 
   async checkEgressReachable(): Promise<boolean> {
-    return OrchestratorNetChecks.checkEgressReachable();
+    const client = http.createHttp();
+    try {
+      const resp = await client.request('https://www.gstatic.com/generate_204', {
+        method: http.RequestMethod.GET,
+        expectDataType: http.HttpDataType.STRING,
+        connectTimeout: 1500,
+        readTimeout: 1500
+      });
+      return resp.responseCode === 204 || resp.responseCode === 200;
+    } catch (e) {
+      return false;
+    } finally {
+      client.destroy();
+    }
   }
 
   /** 读取 VPN Extension 进程回写的启动错误（跨进程文件通道） */
@@ -2674,7 +2596,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return res.ok ? res.text.trim() : '';
   }
 
-  private clearStartError(clearStatus: boolean = true): void {
+  private clearStartError(): void {
     if (this.context === null) {
       return;
     }
@@ -2688,15 +2610,12 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     } catch (e) {
       // 文件不存在属正常
     }
-    // Extension 权威态与心跳租约同属隧道生命周期，启动前/断开时一并清除，
-    // 防止 UI 冷启动读到上一会话的陈旧 running 而误判为已连接；
-    // 连接成功时传入 clearStatus=false，保留扩展刚发布的运行态快照。
-    if (clearStatus) {
-      try {
-        fs.unlinkSync(`${this.context.cacheDir}/${EXTENSION_STATUS_FILE}`);
-      } catch (e) {
-        // 文件不存在属正常
-      }
+    // Extension 权威态与心跳租约同属隧道生命周期，断开时一并清除，
+    // 防止 UI 冷启动读到上一会话的陈旧 running 而误判为已连接。
+    try {
+      fs.unlinkSync(`${this.context.cacheDir}/${EXTENSION_STATUS_FILE}`);
+    } catch (e) {
+      // 文件不存在属正常
     }
     // 拉起送达标记随启动生命周期复位（判定本身按时间戳过滤，清盘只为留痕干净）
     try {
@@ -2762,21 +2681,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     this.stateProbeHeartbeatAge = -1;
   }
 
-  /** 允许的跨进程心跳微小前倾容忍窗（ms）：覆盖异步读盘期间扩展刚刷新租约与 NTP 回调 */
-  private static readonly HEARTBEAT_FUTURE_TOLERANCE_MS: number = 5000;
-
-  private normalizeHeartbeatAge(text: string, nowMs: number): number {
-    const age = heartbeatAgeFromText(text, nowMs);
-    if (age >= 0) {
-      return age;
-    }
-    const ts = parseHeartbeatTimestamp(text);
-    if (ts > 0 && ts > nowMs && ts - nowMs <= ConnectionOrchestrator.HEARTBEAT_FUTURE_TOLERANCE_MS) {
-      return 0;
-    }
-    return -1;
-  }
-
   /**
    * 同步刷新探针缓存（**仅限同步上下文**，如 readStartOk 的既有调用点）。
    *
@@ -2802,7 +2706,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
     const res: SyncReadResult = privateFs.readCapped(
       `${this.context.cacheDir}/${HEARTBEAT_FILE}`, MAX_STATE_FILE_BYTES);
-    this.stateProbeHeartbeatAge = res.ok ? this.normalizeHeartbeatAge(res.text, nowMs) : -1;
+    this.stateProbeHeartbeatAge = res.ok ? heartbeatAgeFromText(res.text, nowMs) : -1;
     this.stateProbeCachedAt = nowMs;
   }
 
@@ -2830,9 +2734,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
     try {
       const text = await privateFs.readCappedAsync(heartbeatPath, MAX_STATE_FILE_BYTES);
-      const sampleNow = Date.now();
-      this.stateProbeHeartbeatAge = text.ok ? this.normalizeHeartbeatAge(text.text, sampleNow) : -1;
-      this.stateProbeCachedAt = sampleNow;
+      this.stateProbeHeartbeatAge = text.ok ? heartbeatAgeFromText(text.text, nowMs) : -1;
     } catch (e) {
       this.stateProbeHeartbeatAge = -1;
     }
@@ -2845,7 +2747,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     if (this.stateProbeHeartbeatAge < 0) {
       return -1;
     }
-    return this.stateProbeHeartbeatAge + Math.max(0, Date.now() - this.stateProbeCachedAt);
+    return this.stateProbeHeartbeatAge + Math.max(0, nowMs - this.stateProbeCachedAt);
   }
 
   /**
@@ -2888,18 +2790,25 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return age >= 0 && age < HEARTBEAT_STALE_MS;
   }
 
-  /** headless 测速内核: 未连接时预启动真实协议栈做端到端测速（真实状态看 testCoreFlight） */
+  /** headless 测速内核: 未连接时预启动真实协议栈做端到端测速 */
+  /** @deprecated 仅作兼容读出口，真实状态看 testCoreFlight.getStatus() */
+  testCoreActive: boolean = false;
   private testCoreSecret: string = '';
   /**
    * 测速核**实际**使用的 api 端口（可能与隧道核不同 —— 测速核用自己探测的端口，
    * 不写回共享字段，审计 F1）。客户端 setEndpoint 必须用这个端口。
    */
   private testCoreApiPort: number = 0;
+  /**
+   * 测速内核「预计变热」的时间戳（ms）。0 = 无预热窗口（不是测速核）。
+   * 内核刚就绪时设成 now + TEST_CORE_WARMUP_MS；复用时窗口早已过去 → 不等待。
+   */
+  private testCoreWarmAt: number = 0;
   /** 单航班状态机：并发启动只生效一次，超时可取消，启停不互损 */
   private testCoreFlight: SingleFlightTestCore | null = null;
   /**
    * 启动失败后的负缓存截止时间戳（ms）。0 = 无冷却。
-   * 内核确实拉不起来时自动预热不能反复白等一次启动窗口；冷却期内直接返回
+   * 内核确实拉不起来时不能每次测速都白等 15~20s 的启动超时；冷却期内直接返回
    * false，页面按既有约定降级成「端口可达」，绝不冒充代理延迟。
    */
   private testCoreNegativeUntil: number = 0;
@@ -2919,7 +2828,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       this.testCoreFlight = new SingleFlightTestCore({
         startFn: (): Promise<boolean> => this.launchTestCore(),
         cancelFn: (): Promise<void> => this.teardownTestCore(),
-        timeoutMs: TEST_CORE_FLIGHT_TIMEOUT_MS
+        timeoutMs: 15000,
+        onStatusChange: (status: TestCoreStatus): void => {
+          this.testCoreActive = status === TestCoreStatus.ACTIVE;
+        }
       });
     }
     return this.testCoreFlight;
@@ -3011,7 +2923,12 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         const ready = await this.ensureTestCore(subs, await this.lastSettingsForLatency(), manual);
         if (ready) {
           AppLogger.info(TAG, 'latency channel: headless test core ready');
-          // 本次 controller 已通过真实凭证验证；TCP 测速无需旧 HTTP 连接池的固定预热补偿。
+          // 预热等待（2026-10-20 整改）：不再是「无条件睡 1500ms」，
+          // 而是「等到这个内核真正变热的时刻」。
+          //  - 新鲜启动：预热窗口刚开 → 等满剩余窗口（与旧实现同长，总耗时不变）；
+          //  - 复用已在服务的内核：窗口早已过去 → **不等待 → 秒开**。
+          // 旧实现那句无条件 1500ms 正是「点了测速要等一秒半才开始」的直接来源之一。
+          await this.awaitTestCoreWarmup();
           // 每一次取通道都把回收窗口往后推 90s：否则「进页面预热」挂的那次回收
           // 可能在用户随后发起的一批测速**进行中**触发 → 把正在服务的测速核停掉，
           // 整批中止。回收窗口应当从「最后一次使用」起算。
@@ -3029,6 +2946,32 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return null;
   }
 
+  /**
+   * 等到「测速内核真正变热」为止。
+   *
+   * 背景：headless 内核 ready 后 controller API 仍是冷的（首批连接/凭证初始化
+   * 未完成），立刻放行整批并发会把 API 打到 Operation timeout（真机取证
+   * 2026-10-17：code=2300028，整批中止）。所以内核刚起来后有一个**预热窗口**。
+   *
+   * 关键设计（2026-10-20）：预热窗口是**内核的属性**（testCoreWarmAt），
+   * 不是调用方的固定等待：
+   *  - 复用已在服务的内核 → 窗口早已过去 → 一句都不等 → **秒开**；
+   *  - 新鲜启动 → 等满剩余窗口（与旧实现同长）。
+   * 旧实现是在 ensureLatencyApi 里无条件睡 1500ms，复用路径也在白等 ——
+   * 这正是用户反馈「点了测速要等几秒才开始」的直接来源之一。
+   */
+  private async awaitTestCoreWarmup(): Promise<void> {
+    const warmAt = this.testCoreWarmAt;
+    if (warmAt <= 0) {
+      return;
+    }
+    const waitMs = warmAt - Date.now();
+    if (waitMs <= 0) {
+      return;
+    }
+    await new Promise<void>((resolve) => setTimeout(() => resolve(), waitMs));
+    AppLogger.info(TAG, `latency channel: test core warm-up wait ${waitMs}ms`);
+  }
 
   /**
    * 预热测速通道（**不发起任何探测**，只让内核进入可服务状态）。
@@ -3243,10 +3186,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       AppLogger.warn(TAG,
         `ensureTestCore authority probe failed: ${AppLogger.errText(error)}`);
     }
-    // The cool-down only throttles automatic prewarm. A test the user asked for
-    // always gets a real start attempt: one failed start must not turn the next
-    // 45s of taps into "channel not ready" without trying.
-    if (!manual && this.isTestCoreNegativeCached()) {
+    if (this.isTestCoreNegativeCached()) {
       AppLogger.info(TAG, 'ensureTestCore skipped: negative cache cooling down');
       return false;
     }
@@ -3266,85 +3206,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   /** 本次航班的输入（启动时才读取，避免并发覆盖） */
   private testCoreSubs: SubscriptionService | null = null;
   private testCoreSettings: AppSettings | null = null;
-  private testCoreStartError: string = '';
-
-  latencyChannelError(): string {
-    return this.testCoreStartError;
-  }
-
-  /** 正在等内核启动的起点（0 = 没在等）；与 coreStartProviders 一起决定要不要透出提示 */
-  private coreStartWaitSince: number = 0;
-  /** 本次启动的配置里，内核要在启动期加载的 provider 数（订阅自带的规则集/节点集） */
-  private coreStartProviders: number = 0;
-  private coreStartHintAnnounced: boolean = false;
-  /** 等待令牌：只有发起本次等待的一方能结束它（测速核与隧道的启动可能先后交叠） */
-  private coreStartWaitToken: number = 0;
-
-  /**
-   * 内核启动偏慢时给界面的一句话（空串 = 没有需要说的）。
-   *
-   * 内核启动时会同步加载订阅自带的 provider，本地没缓存就要联网拉，每个最多等 20s
-   * （内核常量）。这段时间应用没有卡死，只是在等内核 —— 必须说出来，否则用户会以为
-   * 点了没反应（其他客户端在这里显示的是「正在加载」）。
-   */
-  startupHint(): string {
-    if (this.coreStartWaitSince <= 0 || this.coreStartProviders <= 0) {
-      return '';
-    }
-    const waited = Date.now() - this.coreStartWaitSince;
-    // 上界防呆：任何等待都不会超过就绪窗口；超过说明等待已结束，提示不得常驻。
-    if (waited < CORE_START_HINT_AFTER_MS || waited > CORE_READY_WAIT_MS + 5000) {
-      return '';
-    }
-    return `内核正在加载订阅规则集（${this.coreStartProviders} 个），首次较慢…`;
-  }
-
-  private beginCoreStartWait(providers: number): number {
-    this.coreStartWaitSince = Date.now();
-    this.coreStartProviders = providers > 0 ? providers : 0;
-    this.coreStartHintAnnounced = false;
-    this.coreStartWaitToken = this.coreStartWaitToken + 1;
-    return this.coreStartWaitToken;
-  }
-
-  /** 就绪轮询里每圈调一次：提示从无到有的那一刻通知界面一次（不重复刷） */
-  private announceCoreStartHint(token: number): void {
-    if (token !== this.coreStartWaitToken || this.coreStartHintAnnounced
-      || this.startupHint().length === 0) {
-      return;
-    }
-    this.coreStartHintAnnounced = true;
-    AppLogger.info(TAG, `core start is slow: kernel still loading ${this.coreStartProviders} provider(s) `
-      + `after ${Date.now() - this.coreStartWaitSince}ms`);
-    this.notify();
-  }
-
-  private endCoreStartWait(token: number): void {
-    if (token !== this.coreStartWaitToken || this.coreStartWaitSince <= 0) {
-      return;
-    }
-    const announced = this.coreStartHintAnnounced;
-    this.coreStartWaitSince = 0;
-    this.coreStartProviders = 0;
-    this.coreStartHintAnnounced = false;
-    if (announced) {
-      this.notify();
-    }
-  }
 
   /** 内核日志流（/logs WebSocket）：测速诊断用，随 teardown 释放 */
   private coreLogSocket: webSocket.WebSocket | null = null;
 
-  /**
-   * 订阅内核日志流并转发进 AppLogger（hilog 可远程排查拨号失败原因）。
-   *
-   * @param port 内核 controller 的**实际**端口。测速核用的是自己探测的端口
-   *   （pickPorts 会刻意避开隧道端口 this.apiPort），不能用共享字段 —— 旧实现连的是
-   *   this.apiPort，那个端口上根本没有内核，于是每次都在「测速内核就绪」后立刻报
-   *   一条消息为空的 `core log stream error`，内核日志一行也拿不到（2026-11-11 真机）。
-   */
-  private startCoreLogStream(port: number, secret: string): void {
-    if (this.coreLogSocket !== null || port <= 0) {
+  /** 订阅内核日志流并转发进 AppLogger（hilog 可远程排查拨号失败原因） */
+  private startCoreLogStream(secret: string): void {
+    if (this.coreLogSocket !== null) {
       return;
     }
     try {
@@ -3364,15 +3232,14 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         }
       });
       ws.on('error', (err: BusinessError) => {
-        // errText 带上错误码：系统 WebSocket 的错误对象经常只有 code 没有 message
-        AppLogger.warn(TAG, `core log stream error: port=${port} ${AppLogger.errText(err)}`);
+        AppLogger.warn(TAG, `core log stream error: ${err.message ?? ''}`);
         if (this.coreLogSocket === ws) {
           this.coreLogSocket = null;
         }
       });
-      ws.connect(`ws://127.0.0.1:${port}/logs?token=${encodeURIComponent(secret)}`, (err: BusinessError) => {
+      ws.connect(`ws://127.0.0.1:${this.apiPort}/logs?token=${encodeURIComponent(secret)}`, (err: BusinessError) => {
         if (err) {
-          AppLogger.warn(TAG, `core log stream connect failed: port=${port} ${AppLogger.errText(err)}`);
+          AppLogger.warn(TAG, `core log stream connect failed: ${err.message ?? ''}`);
           if (this.coreLogSocket === ws) {
             this.coreLogSocket = null;
           }
@@ -3433,7 +3300,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
   /** 真正的启动动作（由状态机单次调用） */
   private async launchTestCore(): Promise<boolean> {
-    this.testCoreStartError = '';
     const subs = this.testCoreSubs;
     const settings = this.testCoreSettings;
     if (this.context === null || subs === null || settings === null) {
@@ -3441,8 +3307,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
     const generation = ++this.testCoreLaunchGeneration;
     const seq = this.connectSeq;
-    // 0 = 还没开始等内核（finally 里对 0 是空操作）
-    let startWaitToken: number = 0;
     try {
 
       let hosts: Record<string, string> = {};
@@ -3450,11 +3314,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         // hosts 的**唯一来源**是 RuntimeConfigBuilder.resolveSharedHosts（审计 F10 / ND11）：
         // 隧道与测速核共用同一次 DoH 解析 ⇒ 同一域名在两份 YAML 里钉到同一个 IP，
         // 不会再出现「同一节点隧道里能用、测速核里 pin 不上」。
-        const profileNodes = ProfileRepository.exists(ProfileRepository.currentId()) ? [] : ProfileRepository.currentId().length > 0
-          ? subs.nodesOf(ProfileRepository.currentId()) : subs.nodes;
-        const testPriority: string[] = profileNodes.length > 0 && profileNodes[0].server.length > 0
-          ? [profileNodes[0].server] : [];
-        hosts = await RuntimeConfigBuilder.resolveSharedHosts(profileNodes, testPriority);
+        const testPriority: string[] = subs.nodes.length > 0 && subs.nodes[0].server.length > 0
+          ? [subs.nodes[0].server] : [];
+        hosts = await RuntimeConfigBuilder.resolveSharedHosts(subs.nodes, testPriority);
       } catch (e) {
         AppLogger.warn(TAG, `test-core DoH pre-resolve failed: ${AppLogger.errText(e)}`);
       }
@@ -3463,8 +3325,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 域名直接复用（lastProxyHosts）。隧道里能连上的节点，测速核必须也能连上 ——
       // 两边各自解析 = 同一节点在两条路径上表现不同（真机 2026-10-20：DoH 在当前
       // 网络不通时测速核 pin 不到 → 运行期回退明文 DNS → 全部 503 失败）。
-      const sharedHostKeys: string[] = ProfileRepository.exists(ProfileRepository.currentId())
-        ? [] : Object.keys(this.lastProxyHosts);
+      const sharedHostKeys: string[] = Object.keys(this.lastProxyHosts);
       for (const k of sharedHostKeys) {
         if (hosts[k] === undefined) {
           hosts[k] = this.lastProxyHosts[k];
@@ -3487,7 +3348,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 写回会让隧道 YAML 里的端口与客户端 setEndpoint 用的端口对不上。
       const testPorts = await this.pickPorts(this.apiPort);
       if (!this.isCurrentTestCoreLaunch(generation, seq)) { return false; }
-      // 测速核保留 profile 的真实策略组（含 Smart），不合成自动选择组。
+      // 测速核不启用 smart 组：它只做延迟探测，多一层内核选点会让测速结果失真
       // 凭据回填收敛在 hydrateAndBuildProfile（生成配置的唯一入口）。
       // 唯一配置生成入口：测速核与隧道共用同一份事实与同一处决策，
       // 选中的节点也一致（审计 F6：旧实现测速核写死 subs.nodes[0]）。
@@ -3498,30 +3359,26 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       const yaml = testBuilt.yaml;
       // 登记「这份配置对应哪个节点集」：复用测速核前要比对，不一致就重建。
       this.testCoreNodeFingerprint = SubscriptionService.nodeSetFingerprint(subs.nodes);
-      // 每次启动用**自己的**配置文件名（时间 + 启动代次 + 随机数；冷启动后代次会归 1，
-      // 所以必须带时间）。共用固定文件名时，正在退出的旧扩展会把这份刚写好的配置
-      // 当成「自己的临时配置」删掉 → 新扩展 `config file missing`
-      // （2026-11-11 真机：刚测完速 → 冷启动 → 再点测速必失败）。见 testConfigFileName。
-      const configName = testConfigFileName(`${Date.now().toString(36)}-${generation}-`
-        + Math.floor(Math.random() * 0xFFFFFF).toString(36));
-      const configPath = `${this.context.cacheDir}/${configName}`;
+      const configPath = `${this.context.cacheDir}/${PRIVATE_TEST_CONFIG_FILE}`;
       // 最小权限私有目录 + 0600 文件（含 api secret 与节点口令）
       ensurePrivateDir(this.context.cacheDir);
       // 写盘前闸门：测速核用的是同一套生成器，坏配置同样会让内核整份拒载
       const preparedConfig = await this.prepareConfigYaml(yaml, 'test-core');
       if (!this.isCurrentTestCoreLaunch(generation, seq)) { return false; }
       privateFs.writePrivate(configPath, preparedConfig);
-      const extWasRunning: boolean = this.isCoreAliveByHeartbeat() || this.readStartOk();
       this.clearStartError();
       const stopWant: Want = {
         bundleName: 'com.tunbox.client',
         abilityName: 'VpnExtensionAbility'
       };
       // 停旧扩展。**只在扩展确实在跑时**才等它真正退出：
-      // stop 在没有扩展时也可能返回成功，不能据此强加 600ms 等待。
-      // 用停机前的心跳/启动标记判断是否真的需要退出宽限期。
+      // stop 抛错 = 本来就没跑（未运行属正常），此时固定 600ms 是纯白等 ——
+      // 对齐 connect() 的既有优化（no live tunnel → skip exit grace）。
+      // 真机证据：冷启动后第一次测速（从未连接过）白白多付 600ms。
+      let extWasRunning: boolean = false;
       try {
         await vpnExtension.stopVpnExtensionAbility(stopWant);
+        extWasRunning = true;
       } catch (e) {
         // 未运行属正常
       }
@@ -3546,35 +3403,31 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       this.invalidateStateProbeCache();
       this.testCoreApiPort = testPorts.apiPort;
       this.api.setEndpoint(this.testCoreApiPort, this.testCoreSecret);
-      // 就绪窗口从内核原生时限派生（CORE_READY_WAIT_MS）：内核启动期要同步加载订阅
-      // 自带的 provider，每个最多等 20s。窗口必须长于扩展内的 startCore 硬超时，
-      // 让扩展先把真实原因写回来；这里的通用超时只做最后兜底。
-      const deadline = Date.now() + CORE_READY_WAIT_MS;
-      startWaitToken = this.beginCoreStartWait(testBuilt.providerCount ?? 0);
+      const deadline = Date.now() + 20000;
       let readinessDelayMs = 0;
       while (Date.now() < deadline) {
         if (!this.isCurrentTestCoreLaunch(generation, seq)) { return false; }
-        this.announceCoreStartHint(startWaitToken);
         const extErr = this.readStartError();
         if (extErr.length > 0) {
-          throw new Error(ConnectionOrchestrator.testCoreStartFailure(extErr));
+          throw new Error(`测速内核启动失败: ${extErr}`);
         }
-        const probe = this.readStartOk() ? await this.api.probeController(1000) : null;
-        if (probe !== null && probe.reachable && (probe.httpCode === 401 || probe.httpCode === 403)) {
-          throw new Error(`测速端口 ${this.testCoreApiPort} 已被其他内核占用，请重试`);
-        }
-        if (probe !== null && probe.secretAccepted) {
+        if (this.readStartOk() && await this.api.healthProbe()) {
           if (!this.isCurrentTestCoreLaunch(generation, seq)) { return false; }
           AppLogger.info(TAG, 'headless test core ready');
-          // 以前各次启动留下的测速配置（含旧版固定文件名）到这里才清：里面有 secret 与节点口令。
-          // 不能在写完新配置时就清 —— 上一次启动的扩展可能还没读到它自己那份
-          //（刚被拉起、还没进 onCreate），提前删掉会让它报 config file missing，
-          // 那条错误又会被本次启动的轮询读到。本次的配置留着，由扩展退出时自己删。
-          removeTestConfigs(this.context.cacheDir, configName);
           this.confirmProfileApplied('test-core');
           // 挂载内核日志流: 拨号失败的真实原因(DNS/握手/路由)只在内核日志里,
           // API 的 503 响应体是固定文案。转发进 AppLogger → hilog 可远程排查。
-          this.startCoreLogStream(this.testCoreApiPort, this.testCoreSecret);
+          this.startCoreLogStream(this.testCoreSecret);
+          // 预热窗口：ready ≠ 可服务，controller 还要把首批连接/凭证初始化完
+          // （见 TEST_CORE_WARMUP_MS 注释）。
+          //
+          // 这里**只登记「预计何时变热」，不真的睡**：把 1.5s 塞进启动 Promise
+          // 会顶高 SingleFlightTestCore 的 15s 超时上限（慢 DoH + 慢就绪时
+          // 本来能成功的启动会突然被判超时 → 白拆一次再重启）。
+          // 真正等待放在 ensureLatencyApi（awaitTestCoreWarmup）：
+          //  - 新鲜启动 → 等满剩余预热窗口（与旧实现同长，总耗时不变）；
+          //  - 复用已在服务的内核 → 窗口早已过去 → **不等待 → 秒开**。
+          this.testCoreWarmAt = Date.now() + TEST_CORE_WARMUP_MS;
           return true;
         }
         readinessDelayMs = nextReadinessDelayMs(readinessDelayMs);
@@ -3586,25 +3439,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       }
       const finalError = this.readStartError();
       if (finalError.length > 0) {
-        throw new Error(ConnectionOrchestrator.testCoreStartFailure(finalError));
+        throw new Error(`测速内核启动失败: ${finalError}`);
       }
-      throw new Error(`测速内核就绪超时(${Math.round(CORE_READY_WAIT_MS / 1000)}s)`);
+      throw new Error('测速内核就绪超时(20s)');
     } catch (e) {
-      this.testCoreStartError = AppLogger.errText(e);
-      AppLogger.warn(TAG, `ensureTestCore failed: ${this.testCoreStartError}`);
+      AppLogger.warn(TAG, `ensureTestCore failed: ${AppLogger.errText(e)}`);
       return false;
-    } finally {
-      this.endCoreStartWait(startWaitToken);
     }
-  }
-
-  /**
-   * 扩展回写的启动错误 → 给用户看的一句话。
-   * 扩展那边已经带了「测速内核启动失败:」前缀，这里不再套第二层
-   * （原来界面上是「测速内核启动失败: 测速内核启动失败: …」）。
-   */
-  private static testCoreStartFailure(extErr: string): string {
-    return extErr.indexOf('测速内核启动失败') === 0 ? extErr : `测速内核启动失败: ${extErr}`;
   }
 
   private isCurrentTestCoreLaunch(generation: number, seq: number): boolean {
@@ -3654,7 +3495,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   resetTestCoreChannelState(): void {
     this.testCoreSecret = '';
     this.api.setEndpoint(this.apiPort, '');
+    this.testCoreActive = false;
     this.testCoreNegativeUntil = 0;
+    this.testCoreWarmAt = 0;
     this.testCoreNodeFingerprint = '';
     this.invalidateStateProbeCache();
     this.clearTestCoreArtifacts();
@@ -3692,6 +3535,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     this.testCoreLaunchGeneration++;
     this.testCoreNegativeUntil = 0;
     this.testCoreSecret = '';
+    this.testCoreActive = false;
     this.testCoreNodeFingerprint = '';
     if (this.testCoreFlight !== null) {
       this.testCoreFlight.resetIdle();
@@ -3754,9 +3598,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     if (this.context === null) {
       return [];
     }
-    const removed = clearPrivateArtifacts(this.context.cacheDir, privateFs);
-    // 测速配置每次启动一个文件名：固定名清理覆盖不到，按模式再扫一遍
-    return removed.concat(removeTestConfigs(this.context.cacheDir));
+    return clearPrivateArtifacts(this.context.cacheDir, privateFs);
   }
 
   async stopTestCore(): Promise<void> {
@@ -3770,6 +3612,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     this.flushTrafficAccounting();
     await this.testCoreFlight.stop();
     // 状态机只负责状态位；secret / endpoint / 负缓存 / 单飞复位统一在这里显式清零
+    this.testCoreActive = false;
     this.testCoreNegativeUntil = 0;
     this.testCoreNodeFingerprint = '';
     if (this.testCoreFlight.isActive()) {
@@ -3789,7 +3632,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
   /**
    * 「测速是否在跑」探针注册表（引擎侧注册，避免静态循环依赖：
-   * LatencyEngine/TunBoxLatencyService 都依赖本类，本类不能反向 import 它们）。
+   * LatencyEngine/FlclashLatencyService 都依赖本类，本类不能反向 import 它们）。
    * 回收定时器到点时若任一探针报忙，本轮回收顺延——否则 600 节点的批
    * （引擎预算 ~138s）会在第 90s 被自己停核，剩余节点成片盖章超时。
    */
@@ -3836,12 +3679,29 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
   }
 
+  /** TCP 探测 127.0.0.1 端口是否空闲：listen 成功即可用，占用/异常都视为不可用。 */
+  private static async portIsFree(port: number): Promise<boolean> {
+    const server = socket.constructTCPSocketServerInstance();
+    try {
+      await server.listen({ address: '127.0.0.1', port: port, family: 1 });
+      return true;
+    } catch (e) {
+      return false;
+    } finally {
+      try {
+        await server.close();
+      } catch (e) {
+        // 探测失败时 close 也可能失败，忽略
+      }
+    }
+  }
+
   /**
    * 构造运行配置输入（IR）。
    *
    * 隧道与测速核**共用同一份事实**（节点集 / 设置 / 代理组 / 订阅规则 / DoH 快照 /
    * 三个就绪标志），差异只有 mode 决定的 tun.enable、端口与 secret。
-   * 决策（ruleProviderReady / selectedNode / useGeoip）全部在
+   * 决策（useSmart / ruleProviderReady / selectedNode / useGeoip）全部在
    * RuntimeConfigBuilder.decideRuntimeOptions 一处做（审计 F5 / F6 / F11）。
    */
   /**
@@ -3896,7 +3756,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     const ports = new RuntimePorts();
     ports.apiPort = apiPort; ports.mixedPort = mixedPort; ports.dnsPort = dnsPort;
     const subs = SubscriptionService.instance();
-    const hosts: Record<string, string> = {};
+    const hosts = await RuntimeConfigBuilder.resolveSharedHosts(subs.nodesOf(profileId), []);
     const profile = await this.hydrateAndBuildProfile(subs, settings, '', ports, secret, hosts,
       this.isSmartModelReady(), this.isGeoipReady(), this.isRuleProviderReady(), profileId);
     const result = await RuntimeConfigBuilder.buildRuntimeConfig(profile, RuntimeConfigMode.TEST);
@@ -3953,28 +3813,16 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     if (profileId.length > 0) {
       const sourceYaml = ProfileRepository.read(profileId);
       if (isolatedProfileId.length === 0) { this.pendingProfileRevision = ProfileRepository.fingerprint(sourceYaml); }
-      profile.profileId = profileId;
       profile.profileYaml = sourceYaml.length > 0 ? await ProfileRepository.prepare(sourceYaml) : '';
       if (profile.profileYaml.length === 0) {
         // 文件读不出来（被删/写盘中断）：**不要**把它当配置基底，也不要把
         // applied 记成它 —— 否则界面会认为内核里是这份 profile，
         // 实际跑的是「全部订阅合并」的兜底配置（节点全串）。
-        throw new Error('当前订阅的配置文件无法读取，请重新导入或更新该订阅');
+        AppLogger.warn(TAG, `profile ${profileId} exists but empty; falling back to full overlay`);
+        profileId = '';
       }
-      // Native profiles are independent documents, never overlays of every
-      // enabled subscription. DNS/provider names from another profile can make
-      // otherwise valid nodes fail or bind to the wrong provider.
-      profile.nodes = subs.nodesOf(profileId);
-      profile.proxyGroups = subs.groupsOf(profileId);
-      profile.subscriptionRules = [];
-      profile.subscriptionRuleProviders = '';
-      profile.subscriptionDnsUpstreams = [];
-      profile.subscriptionDnsPolicies = [];
     }
     if (isolatedProfileId.length === 0) { this.pendingProfileId = profileId; }
-    // 每 profile 覆盖层：与 FlClash Profile.overrides 同语义（只作用于本 profile）。
-    // 未初始化/没有覆盖时返回空串，builder 回落全局 yamlOverride。
-    profile.overrideYaml = ProfileOverrideStore.effective(profileId, '');
     AppLogger.info(TAG, `profile base: id=${profileId.length > 0 ? profileId : '<none>'} `
       + `bytes=${profile.profileYaml.length} exists=${profileId.length > 0 ? ProfileRepository.exists(profileId) : false}`);
     return profile;
@@ -3990,7 +3838,30 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    * @param excludeApiPort 需要避开的 api 端口（正在运行的隧道核）；-1 = 不避让。
    */
   private async pickPorts(excludeApiPort: number): Promise<RuntimePorts> {
-    return OrchestratorNetChecks.pickPorts(this.apiPort, this.mixedPort, this.dnsPort, excludeApiPort);
+    const picked = new RuntimePorts();
+    picked.apiPort = this.apiPort;
+    picked.mixedPort = this.mixedPort;
+    picked.dnsPort = this.dnsPort;
+    for (const candidate of PORT_CANDIDATE_SETS) {
+      if (excludeApiPort > 0 && candidate[0] === excludeApiPort) {
+        continue;
+      }
+      let allFree = true;
+      for (const port of candidate) {
+        if (!(await ConnectionOrchestrator.portIsFree(port))) {
+          allFree = false;
+          break;
+        }
+      }
+      if (allFree) {
+        picked.apiPort = candidate[0];
+        picked.mixedPort = candidate[1];
+        picked.dnsPort = candidate[2];
+        return picked;
+      }
+    }
+    AppLogger.warn(TAG, 'all port candidate sets busy; keeping current ports');
+    return picked;
   }
 
   /**
@@ -4009,8 +3880,21 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
   }
 
+  /**
+   * 判别「自己的内核不可达」与「别的 Clash/mihomo 内核占着端口」。
+   * 真机实证（2026-09-18，NekoBox 2.0.1 共存事故）：另一款 Clash 系的 VPN 扩展进程
+   * 驻留时会话槽位与回环端口 9090 都可能被它持有，且它可能在 reservePorts 探测
+   * 之后、本端内核 bind 之前的窗口里抢回端口（TOCTOU）。探测特征：/version 可达
+   * 但携带本端 secret 返回 401/403 —— 端口上活着的是一个不认我们凭证的外来控制器。
+   */
   private async detectForeignControllerBusy(): Promise<boolean> {
-    return OrchestratorNetChecks.detectForeignControllerBusy(this.api);
+    try {
+      const probe = await this.api.probeController(1500);
+      return probe.reachable && !probe.secretAccepted
+        && (probe.httpCode === 401 || probe.httpCode === 403);
+    } catch (e) {
+      return false;
+    }
   }
 
   async connect(node: ProxyNode, subs: SubscriptionService, modeOverride: string = ''): Promise<boolean> {
@@ -4033,8 +3917,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     if (this.failedConnectSeq !== seq) { return false; }
     // 修复可能再次调用 disconnect/connect，必须在资源队列释放后执行。
     const configRejected = this.lastError.indexOf('配置校验未通过') >= 0;
-    const nested = this.inRepairConnect || this.failoverRunning || this.automaticRecoveryActive;
-    if (!configRejected && !isNonRetryableStartupError(this.lastError) && !nested && !this.healthRunning) {
+    const nested = this.inRepairConnect || this.failoverRunning;
+    if (!configRejected && !nested && !this.healthRunning) {
       const recovered = await this.runHealthSelfCheckAndRepair('connect-failed');
       if (recovered) { return true; }
       if (seq !== this.connectSeq || this.disconnectRequested) { return false; }
@@ -4098,8 +3982,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     // ── 硬门禁：一个节点都没有时，绝不拉起 VPN 扩展 ─────────────────────────
     // 全新安装的典型路径：订阅已添加但尚未拉取成功 → subs.nodes 为空。
     // 旧实现不做拦截，直接生成一份 1861 字节的空壳配置拉起扩展，内核在
-    // 「没有任何可用 outbound」的启动路径上一直无响应直到 CORE_START_TIMEOUT_MS，
-    // 最终抛「内核启动超时」，再被 VpnRecoveryPolicy 翻译成
+    // 「没有任何可用 outbound」的启动路径上 20s 无响应（CORE_START_TIMEOUT_MS），
+    // 最终抛「内核启动超时（20s 无响应）」，再被 VpnRecoveryPolicy 翻译成
     // 「卡在联网下载，请等 10 秒后再点一次连接」—— 真机实证该文案是误判，
     // 用户被指向完全无关的方向，而且重试必然同样失败（订阅仍是空的）。
     // 正确做法：先自动补一次订阅拉取，仍为空就明确报错并立刻返回，
@@ -4119,7 +4003,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
 
     const stateBeforeConnect: ConnState = this.state;
-    AppProxyRoute.clear();
     this.setState(ConnState.CONNECTING);
     this.lastError = '';
     this.lastSubs = subs;
@@ -4134,8 +4017,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     // 先作废并等待测速启动/清理结算，再把共享扩展交给真实隧道。
     this.cancelTestCoreRecycle();
     this.testCoreLaunchGeneration++;
-    const hadActiveTestCore: boolean = this.testCoreFlight !== null
-      && (this.testCoreFlight.isActive() || this.testCoreFlight.isStarting());
     if (this.testCoreFlight !== null) { await this.stopTestCore(); }
     if (seq !== this.connectSeq || this.disconnectRequested) { return false; }
 
@@ -4263,7 +4144,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       const hadLiveTunnel = stateBeforeConnect === ConnState.CONNECTED
         || stateBeforeConnect === ConnState.RECOVERING
         || stateBeforeConnect === ConnState.DISCONNECTING
-        || hadActiveTestCore
         || this.isCoreAliveByHeartbeat();
       if (hadLiveTunnel) {
         await new Promise<void>((resolve) => setTimeout(() => resolve(), 400));
@@ -4309,14 +4189,14 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 并且把**本次要连的节点**排在最前解析，预算再紧也先把它 pin 住 ——
       // 连不上当前节点的代价远高于漏 pin 几个备用节点。
 
-      // IPv6 双栈（设置页开关，默认关）：这里只做「记录意图」，真正落地的两处分别是
+      // IPv6 双栈（设置页开关，默认开）：这里只做「记录意图」，真正落地的两处分别是
       //   ① YAML：RuntimeConfigBuilder 把 settings.ipv6Enabled 传给生成器（ipv6 / dns.ipv6
       //      两行同开同关；DNS 段是 redir-host，AAAA 走真实上游）；
       //   ② TUN：VpnExtensionAbility 读**同一份 YAML 的 ipv6 行**决定是否装 v6 地址与 ::/0。
       // 之所以不在这里额外下发 want 参数：TUN 与内核必须同源，YAML 已经是唯一真源，
       // 多一条 want 通道就多一个「两处不一致 ⇒ v6 黑洞/泄漏」的机会。
       // ipv6Active 仅供诊断/健康探针展示真实意图，不再参与任何下发决策。
-      this.ipv6Active = settings.ipv6Enabled === true;
+      this.ipv6Active = settings.ipv6Enabled !== false;
       const priorityDomains: string[] = (target.server.length > 0) ? [target.server] : [];
       // 端口探测提前发起，与下面的 DoH 预解析并行推进：两者互不依赖
       // （端口探测只 bind/close 本地回环，DoH 只发 HTTPS 查询），
@@ -4339,9 +4219,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // （注意：DoHResolver 内部对短 TTL 域名不再 pin，那部分见该文件头注释。）
       try {
         // 同上：hosts 唯一来源 = RuntimeConfigBuilder.resolveSharedHosts（ND11）。
-        const resolutionNodes = ProfileRepository.exists(ProfileRepository.currentId()) ? []
-          : (target.subscriptionId.length > 0 ? subs.nodesOf(target.subscriptionId) : subs.nodes);
-        proxyHosts = await RuntimeConfigBuilder.resolveSharedHosts(resolutionNodes, priorityDomains);
+        proxyHosts = await RuntimeConfigBuilder.resolveSharedHosts(subs.nodes, priorityDomains);
         const tunnelReport = DoHResolver.lastReport;
         this.lastProxyHostAttempted = tunnelReport.queried.concat(tunnelReport.failed);
         this.lastProxyHostResolved = tunnelReport.resolved.slice(0);
@@ -4352,8 +4230,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       }
       // 域名清单来自唯一实现（RuntimeConfigBuilder.proxyServerDomains）——
       // 隧道与测速核用的是同一份清单，不能各算各的。
-      const serverDomains: string[] = ProfileRepository.exists(ProfileRepository.currentId()) ? []
-        : RuntimeConfigBuilder.proxyServerDomains(subs.nodes);
+      const serverDomains: string[] = RuntimeConfigBuilder.proxyServerDomains(subs.nodes);
       AppLogger.info(TAG, `DoH pinned ${Object.keys(proxyHosts).length}/${serverDomains.length} proxy servers`);
       const unpinnedDomains: string[] = [];
       for (const d of serverDomains) {
@@ -4372,13 +4249,36 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // DoH 只发 HTTPS 查询），串行等于白等两段。
       await portsTask;
       if (seq !== this.connectSeq || this.disconnectRequested) {
-        await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+        await this.disconnectInternal(intentGeneration);
         return false;
       }
       tPrelaunch = Date.now() - connectT0;
-      // Smart 由订阅最终策略声明；prepareConfigYaml 按实际 uselightgbm
-      // 只查询手动安装状态；启动过程绝不补盘或下载模型。
-      const smartReady = this.isSmartModelReady();
+      // ── 内核 smart 组（自动选择）────────────────────────────────────────
+      // 只有「用户选了自动模式」且「Model.bin 已就绪」才声明 type: smart。
+      // 模型缺失时若仍声明，内核 GetModel() 会在启动路径同步下载 github 上的
+      // Model.bin（实测阻塞 90.1s），与坑 24/40 同类；这里直接降级回
+      // 应用侧 SmartSelector 选点，行为与换核前一致。
+      //
+      // 但**模型下载不能只在 auto 模式下做**：默认模式就是 manual（用户开箱即是），
+      // 若只在 auto 下载，用户切到 auto 时还要再等一轮连接才拿得到模型。
+      // 所以在任一模式下、只要模型没就绪就先补齐，切模式时即可立刻生效。
+      //
+      // 性能：seedSmartModelFromRawfile 会同步读+写 9.3MB（rawfile → cacheDir）。
+      // manual（默认模式）根本不会用到 smart 组，却要为这份用不上的拷贝付出
+      // 几百毫秒主线程 I/O —— 因此只在**真的要声明 smart 组**（auto 模式）时才播种。
+      // manual 模式下模型就绪与否由后台下载保证，下次切到 auto 即刻可用。
+      const autoMode = settings.autoSelectMode === AutoSelectModes.AUTO;
+      const smartReady = (autoMode && this.seedSmartModelFromRawfile()) || this.isSmartModelReady();
+      if (!smartReady) {
+        // 用户口径（2026-10-22）：**不再在连接/启动代理后自动下载 Model.bin**。
+        // 理由：模型 9.3MB，绝大多数用户用不到自动优选；后台下载既占流量，又让
+        // 「没模型时不显示自动选择」这条 UI 规则永远不成立（一连接就偷偷补上了）。
+        // 需要模型的用户在启动代理后由内核侧更新，UI 上已写明这句话。
+        AppLogger.info(TAG, 'smart model missing; auto-download disabled by policy');
+      }
+      // 保持字面量表达：架构自检（scripts/verify-vpn-architecture.mjs 的
+      // orch.smart.gated-by-auto）就是靠这段文本锁定"smart 组只由 auto 模式启用"，
+      // 换成中间变量会让这道闸门失效。
       const configGenT0 = Date.now();
       // 凭据回填收敛在 hydrateAndBuildProfile（生成配置的唯一入口）。
       // 唯一配置生成入口：隧道与测速核共用同一份事实与同一处决策。
@@ -4405,7 +4305,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       const effectiveNode: ProxyNode | null =
         (tunnelProfile.nodes ?? []).find((n: ProxyNode): boolean => n.name === effectiveName) ?? null;
       const pinNode: ProxyNode = effectiveNode !== null ? effectiveNode : target;
-      if (built.smartGroupName.length === 0 && effectiveName !== target.name && !built.pinMatched
+      if (effectiveName !== target.name && !built.pinMatched
         && settings.autoSelectMode === AutoSelectModes.AUTO) {
         AppLogger.warn(TAG, `pin target "${target.name}" missing from final PROXY group; `
           + `pinning "${effectiveName}" instead`);
@@ -4425,6 +4325,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         } catch (e) {
           AppLogger.warn(TAG, `self-heal preferred node failed: ${AppLogger.errText(e)}`);
         }
+      }
+      if (settings.autoSelectMode === AutoSelectModes.AUTO && !built.options.useSmart) {
+        AppLogger.info(TAG, 'auto mode but Model.bin not ready; using app-side selection '
+          + '(smart group disabled this session; downloading in background)');
       }
       AppLogger.info(TAG, `config generated: ${Date.now() - configGenT0}ms (${yaml.length} bytes)`);
       // 登记「隧道配置对应哪个节点集」：测速取通道前用它判断隧道配置是否过期
@@ -4452,7 +4356,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 重新读盘既多一次 IO 也可能读到被并发改写的版本。
       const preparedConfig = await this.prepareConfigYaml(yaml, 'main');
       if (seq !== this.connectSeq || this.disconnectRequested) {
-        await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+        await this.disconnectInternal(intentGeneration);
         return false;
       }
       privateFs.writePrivate(stagedConfigPath, preparedConfig);
@@ -4545,22 +4449,16 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
       this.api.resetTrafficBaseline();
       this.api.setEndpoint(this.apiPort, this.apiSecret);
-      // 就绪窗口从内核原生时限派生（旧值写死 30s）：订阅自带 provider 时内核启动期
-      // 要同步加载两段（节点集 → 规则集），每段最多等 20s；扩展内 startCore 的硬超时
-      // 同源（CORE_START_TIMEOUT_MS）且更短，真实失败原因会先于这里的兜底文案到达。
-      const deadline = Date.now() + CORE_READY_WAIT_MS;
-      const startWaitToken: number = this.beginCoreStartWait(built.providerCount ?? 0);
+      const deadline = Date.now() + 30000;
       let apiReady = false;
       let readinessDelayMs = 0;
       let launchRetryDone = false;
       try {
       while (Date.now() < deadline) {
         if (seq !== this.connectSeq) {
-          this.endCoreStartWait(startWaitToken);
-          await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+          await this.disconnectInternal(intentGeneration);
           return false;
         }
-        this.announceCoreStartHint(startWaitToken);
         // 1) 失败信号优先：扩展进程回写的错误
         const extErr = this.readStartError();
         if (extErr.length > 0) {
@@ -4625,11 +4523,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         if (this.readStartOk()) {
           throw new Error(`内核已启动但 API 探测失败（端口 ${this.apiPort} 跨进程不可达），请反馈日志`);
         }
-        throw new Error(`Clash API 未就绪（${Math.round(CORE_READY_WAIT_MS / 1000)}s 超时）：`
-          + 'VPN 扩展未上报启动结果，请重试或反馈日志');
+        throw new Error('Clash API 未就绪（30s 超时）：VPN 扩展未上报启动结果，请重试或反馈日志');
       }
       } catch (startError) {
-        this.endCoreStartWait(startWaitToken);
         // 内核拒载（parse config / unmarshal）⇒ 落盘这份配置是坏的。
         // 回滚到最后一份真正连上过的配置，用户下一次点连接就能起来，
         // 而不是每次都被同一份坏配置挡住（内核对坏配置是整份拒载）。
@@ -4655,7 +4551,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         }
         throw new Error(errorText);
       }
-      this.endCoreStartWait(startWaitToken);
       tReady = Date.now() - connectT0;
       this.confirmProfileApplied('tunnel');
       // 内核已经成功吃到这份配置（含 rule-provider）→ 当前规则集记为 last-good，
@@ -4682,10 +4577,12 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       //   用户的要求是「任何场景都不能出现启动代理不可用」，所以宁可保留 0.3.3 的
       //   宽松语义：钉选失败 = 内核按配置里 PROXY 组首个成员（=本次目标节点）走，
       //   这正是我们生成 YAML 时 unshift 保证的顺序。读回日志用于事后定位。
-      // smart 组钉选已删除（R6，§5.4）：FlClash 固定上游无 smart 组注入，
-      // 自动模式不再把出口钉到「自动选择」组，按用户所选精确名钉选。
+      const pinSmartGroup = built.options.useSmart && settings.autoSelectMode === AutoSelectModes.AUTO
+        // 生成器写的是带引号形式（`- name: "♻️ 自动选择"`）；旧检查不带引号永远匹配
+        // 不上 → 自动模式一直在钉选用户手动节点（2026-10-25 真机实证「没有去优选」）。
+        && yaml.includes(`name: "${ClashConfigGenerator.SMART_GROUP_NAME}"`);
       const startupGroupName: string = settings.proxyMode === 'global' ? 'GLOBAL' : built.ruleGroupName;
-      const pinTargetName: string = effectiveName;
+      const pinTargetName: string = pinSmartGroup ? ClashConfigGenerator.SMART_GROUP_NAME : effectiveName;
       // A provider-only profile can start with its own default group policy.
       // Explicit user picks must be confirmed through the actual group graph.
       // 只有「目标本来就是 profile 伪节点且没有被改名」时才跳过钉选。
@@ -4710,8 +4607,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         && seq === this.connectSeq && !this.disconnectRequested;
       // Restore inner selectors before applying the current explicit intent.
       // Replaying them after a global leaf pin can restore a conflicting parent.
-      // smart 组钉选已删除（R6/§5.4）：这里不再有 pinSmartGroup 前置条件。
-      {
+      if (!pinSmartGroup) {
         await CoreCatalogService.restoreGroupSelections(this.api, attempt.profileId,
           settings.proxyGroupSelections, selectionCurrent);
       }
@@ -4725,7 +4621,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       let userPickValid: boolean = false;
       // PUT 必须发**内核里的真实名字**（App 侧名字可能与内核对不上，差 emoji/空格）。
       let kernelPickName: string = '';
-      if (kernelSel !== null) {
+      if (kernelSel !== null && !pinSmartGroup) {
         kernelPickName = RuntimeConfigBuilder.kernelLeafFor(kernelSel.leafMembers,
           intentLive ? target.name : effectiveName);
         userPickValid = kernelPickName.length > 0;
@@ -4733,21 +4629,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       let finalNodeName: string = effectiveName;
       let fallbackNode: ProxyNode | null = null;
       let pinned: boolean = false;
-      if (built.smartGroupName.length > 0) {
-        pinned = await this.api.selectSmartInGroup(startupGroupName, built.smartGroupName, selectionCurrent,
-          Math.max(0, PIN_PHASE_BUDGET_MS - (Date.now() - pinT0)));
-        if (!selectionCurrent()) { return false; }
-        if (!pinned) { throw new Error('智能选择未生效，请检查本订阅的节点或 provider 是否已加载'); }
-        const confirmed = await this.api.readKernelSelection(startupGroupName);
-        if (!selectionCurrent()) { return false; }
-        if (confirmed === null || (!confirmed.nowIsLeaf && !confirmed.dynamic)) { throw new Error('智能选择没有可用候选节点'); }
-        finalNodeName = confirmed.now;
-        AppLogger.info(TAG, `smart selected: group="${built.smartGroupName}" parent="${startupGroupName}"`);
-      }
-      const explicitPick: boolean = (settings.autoSelectMode !== AutoSelectModes.AUTO || !this.isSmartModelAvailable())
+      const explicitPick: boolean = !pinSmartGroup && settings.autoSelectMode !== AutoSelectModes.AUTO
         && !target.id.startsWith('profile:');
-      const profileDefault: boolean = target.id.startsWith('profile:');
-      if (!pinned && (explicitPick || profileDefault)) {
+      const profileDefault: boolean = !pinSmartGroup && target.id.startsWith('profile:');
+      if (explicitPick || profileDefault) {
         // Static YAML cannot list provider leaves. Validate the actual requested
         // group/leaf in the running kernel, without substituting Direct or an old exit.
         const requestedName: string = profileDefault ? startupGroupName
@@ -4758,13 +4643,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         if (!pinned) { throw new Error(`节点选择未生效：${target.name}，请检查订阅节点是否已加载`); }
         const confirmed = await this.api.readKernelSelection(startupGroupName);
         if (!selectionCurrent()) { return false; }
-        if (confirmed === null || (!confirmed.nowIsLeaf && !confirmed.dynamic)) {
+        if (confirmed === null || !confirmed.nowIsLeaf) {
           throw new Error(`节点选择未生效：${target.name}，未能确认实际出口`);
         }
         finalNodeName = confirmed.now;
       }
       if (!pinned && userPickValid) {
-        pinned = await this.api.selectNodeInGroup(startupGroupName, kernelPickName, selectionCurrent);
+        pinned = await this.api.selectNode(kernelPickName);
         if (pinned) { finalNodeName = kernelPickName; }
       }
       if (!pinned && (effectiveName === target.name && target.id.startsWith('profile:'))) {
@@ -4772,13 +4657,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       }
       // 显式钉选（本次配置里的目标节点）优先于内核旧状态：用户刚选的必须赢。
       if (!pinned && pinTargetName.length > 0) {
-        pinned = await this.api.selectNodeInGroup(startupGroupName, pinTargetName, selectionCurrent);
+        pinned = await this.api.selectNode(pinTargetName);
         if (pinned) { finalNodeName = pinTargetName; }
       }
       // 只有**没有可用用户意图**时，才认内核既有出口（store-selected 持久化的上次选择）。
       // 有意图却因为名字差异落不下去时，诚实地用配置里的目标 + 日志，不得拿旧出口顶替。
       let adoptedByKernel: boolean = false;
-      if (!pinned && !intentLive && kernelSel !== null && kernelSel.nowIsLeaf) {
+      if (!pinned && !intentLive && kernelSel !== null && !pinSmartGroup && kernelSel.nowIsLeaf) {
         pinned = true;
         adoptedByKernel = true;
         finalNodeName = kernelSel.now;
@@ -4807,7 +4692,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
             continue;
           }
           attempted++;
-          if (await this.api.selectNodeInGroup(startupGroupName, cand.name, selectionCurrent)) {
+          if (await this.api.selectNode(cand.name)) {
             pinned = true;
             finalNodeName = cand.name;
             fallbackNode = cand;
@@ -4845,7 +4730,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         for (const delayMs of retryDelays) {
           if (Date.now() - pinT0 >= PIN_PHASE_BUDGET_MS) { break; }
           await new Promise<void>((resolve) => setTimeout((): void => resolve(), delayMs));
-          if (await this.api.selectNodeInGroup(startupGroupName, pinTargetName, selectionCurrent)) {
+          if (await this.api.selectNode(pinTargetName)) {
             pinned = true;
             break;
           }
@@ -4863,7 +4748,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         const yamlFirst: string = built.effectiveNodeName ?? '';
         if (yamlFirst.length > 0 && yamlFirst !== pinTargetName
           && Date.now() - pinT0 < PIN_PHASE_BUDGET_MS) {
-          if (await this.api.selectNodeInGroup(startupGroupName, yamlFirst, selectionCurrent)) {
+          if (await this.api.selectNode(yamlFirst)) {
             pinned = true;
             finalNodeName = yamlFirst;
             AppLogger.warn(TAG, `pin fallback: yaml-first "${yamlFirst}" accepted`);
@@ -4941,57 +4826,44 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 提交前的最后一道事务门禁：任何旧事务/用户停止都在这里出局。
       if (!attempt.checkpoint(this.attempts.currentGeneration()) || seq !== this.connectSeq
         || this.disconnectRequested) {
-        await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+        await this.disconnectInternal(intentGeneration);
         return false; // 已被更新的连接请求/用户停止取代
       }
 
       // 连接成功事件会同步通知数据页；必须先把 App HTTP 请求接入 mixed-port 并探测就绪，
       // 否则订阅方在事件回调里立刻查询出口 IP 时，usingProxy 会是 false，绕过代理。
       await this.activateAppHttpProxy('connect');
-      if (!attempt.checkpoint(this.attempts.currentGeneration()) || seq !== this.connectSeq
-        || this.disconnectRequested || !await this.isCurrentSession(intentGeneration)) {
-        await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
-        return false;
-      }
       this.runtimeProxyMode = settings.proxyMode;
+      this.setState(ConnState.CONNECTED);
+      attempt.complete();
       this.startedAt = Date.now();
       this.recoveryAttempts = 0;
-      this.automaticRecoveryActive = false;
-      this.clearStartError(false); // 连接成功，清掉启动标记文件（保留扩展刚发布的权威状态 vpn_status.json）
+      this.startMonitors();
+      this.clearStartError(); // 连接成功，清掉启动标记文件
       // 内核已接受本次配置 ⇒ 才把暂存文件提升为**正式配置**（2026-10-22 冷启动口径）：
       // 写 `${configPath}.tmp` 再 rename（同目录 rename 原子），任何时刻磁盘上都有一份完整文件；
       // 拒载路径从来不走到这里 ⇒ 正式配置保持上一份能用的字节。
       this.acceptStagedConfig(stagedConfigPath, configPath, preparedConfig);
       // 本次配置已被内核接受并真的连上 → 留作 last-good，供未来拒载时回滚。
       this.snapshotLastGoodConfig(preparedConfig);
-      this.syncPromotedStartParams(configPath, appRouting.mode, appRouting.needsReview, packagesJson);
       // 重连成功 → 取消挂起的退避定时器并复位尝试计数（禁止重连风暴）
       this.reconnectManager().resetAttempts();
       this.reconnectManager().cancel('connected');
-      // 连接快照先升格为 connected 再对外置 CONNECTED 与启监控，避免首轮监控读到旧 phase=connecting。
-      // 同代写入：期间若用户已推进新代次（又点了断开或连接）则放弃写入 —— 绝不用旧结果覆盖更新的用户意图。
+      this.notify();
+      AppLogger.info(TAG, `connect timing: prep=${tPrep}ms prelaunch=${tPrelaunch}ms`
+        + ` launch=${tLaunch}ms ready=${tReady}ms pinned=${Date.now() - connectT0}ms`
+        + ` total=${Date.now() - connectT0}ms`);
+      // 连接快照升格为 connected：同代写入。期间若用户已推进新代次（又点了
+      // 断开或连接）则放弃写入 —— 绝不用旧结果覆盖更新的用户意图。
       const committed = await this.updateSessionSnapshot(intentGeneration, true, 'connected',
         finalNodeName, this.startedAt);
       if (!committed) {
         AppLogger.warn(TAG, 'session generation moved on during connect; snapshot not overwritten');
       }
-      if (!attempt.checkpoint(this.attempts.currentGeneration()) || seq !== this.connectSeq
-        || this.disconnectRequested || !await this.isCurrentSession(intentGeneration)) {
-        await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
-        return false;
-      }
-      TaskProgressUpdater.setSessionStartedAt(this.startedAt);
-      this.setState(ConnState.CONNECTED);
-      attempt.complete();
-      this.startMonitors();
-      this.notify();
-      AppLogger.info(TAG, `connect timing: prep=${tPrep}ms prelaunch=${tPrelaunch}ms`
-        + ` launch=${tLaunch}ms ready=${tReady}ms pinned=${Date.now() - connectT0}ms`
-        + ` total=${Date.now() - connectT0}ms`);
       // 集成点③：连接成功 → 复位该节点连续失败统计（复用 NodeSortPersistence 记录结构）
       await this.recordNodeSuccess(finalNodeName);
       if (seq !== this.connectSeq || this.disconnectRequested) {
-        await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+        await this.disconnectInternal(intentGeneration);
         return false;
       }
       // 通知权限**每次连接都复核**（用户可能刚在系统设置里打开/关闭；只在未授予
@@ -5026,14 +4898,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     } catch (e) {
       const errorMessage = AppLogger.errText(e);
       try {
-        await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+        await this.disconnectInternal(intentGeneration);
       } catch (cleanupError) {
         AppLogger.warn(TAG, `connect rollback failed: ${AppLogger.errText(cleanupError)}`);
       }
       if (seq !== this.connectSeq || this.disconnectRequested) { return false; }
-      this.setState(this.automaticRecoveryActive ? ConnState.RECOVERING : ConnState.DISCONNECTED);
+      this.setState(ConnState.DISCONNECTED);
       this.startedAt = 0;
-      TaskProgressUpdater.setSessionStartedAt(0);
       this.ipv6Active = false;
       this.traffic = { uploadBytes: 0, downloadBytes: 0, uploadSpeed: 0, downloadSpeed: 0 };
       this.api.resetTrafficBaseline();
@@ -5162,7 +5033,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     await this.disconnectInternal();
     this.setState(this.inRepairConnect ? ConnState.RECOVERING : ConnState.DISCONNECTED);
     this.startedAt = 0;
-    TaskProgressUpdater.setSessionStartedAt(0);
     this.traffic = { uploadBytes: 0, downloadBytes: 0, uploadSpeed: 0, downloadSpeed: 0 };
     this.api.resetTrafficBaseline();
     this.disconnectRequested = false;
@@ -5170,21 +5040,103 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     AppLogger.info(TAG, this.inRepairConnect ? 'repair-disconnected (kept RECOVERING)' : 'disconnected');
   }
 
-  private readonly geoAssets: GeoAssetManager = new GeoAssetManager();
+  /** 后台下载 geoip.metadb 到内核 home 目录（cacheDir），成功后下次连接启用 GEOIP 直连规则 */
+  private geoipDownloading: boolean = false;
 
-  private readonly assetTransport: AssetDownloadFn = (mirrors: AssetMirror[], destPath: string,
-    minSize: number, validate: (buf: ArrayBuffer) => boolean, source: string,
-    what: string): Promise<boolean> => this.downloadAsset(mirrors, destPath, minSize, validate, source, what);
+  /** 校验下载 buffer 的魔数（geoip=AB CD EF 4D；model="tree"；ruleset 仅查体积） */
+  private static bufferMagicOk(buf: ArrayBuffer, magic: number[]): boolean {
+    if (buf.byteLength < magic.length) {
+      return false;
+    }
+    const head = new Uint8Array(buf, 0, magic.length);
+    for (let i = 0; i < magic.length; i++) {
+      if (head[i] !== magic[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
 
+  /**
+   * 共享的可等待资产下载：镜像按偏好重排后逐个尝试，成功（状态 200 + 体积 + 魔数）
+   * 才落盘，绝不把错误页写进内核 home（坏文件会让内核删档重下 → 90s 阻塞坑）。
+   */
   private async downloadAsset(mirrors: AssetMirror[], destPath: string, minSize: number,
     validate: (buf: ArrayBuffer) => boolean, source: string, what: string): Promise<boolean> {
-    return GeoAssetManager.downloadAsset(mirrors, destPath, minSize, validate, source, what);
+    const ordered = reorderAssetMirrors(mirrors, source);
+    // Bounded transport allocation + validation; magic is format checking, NOT authenticity.
+    const maxSize = 64 * 1024 * 1024;
+    let idx = 0;
+    for (const mirror of ordered) {
+      const tempPath = `${destPath}.download-${Date.now()}-${idx}.tmp`;
+      const client = http.createHttp();
+      try {
+        const resp = await client.request(mirror.url, {
+          method: http.RequestMethod.GET,
+          expectDataType: http.HttpDataType.ARRAY_BUFFER,
+          connectTimeout: 15000,
+          // geo/规则集/模型都托管在 GitHub：必须跟着隧道走，否则国内必失败
+          usingProxy: AppProxyRoute.isReady(),
+          // Model.bin 9.3MB 而且只能从 GitHub release 资产的限速前缀代理取
+          // （实测 gh-proxy 120s 只下到 5.9MB ⇒ 至少需要 ~190s），所以保留长超时；
+          // 代价是设置页会一直显示「更新中…」，由 downloadSmartModelAsset 的
+          // 并发守卫 + 手动更新提示来解释，而不是把慢但能成的下载改成必失败。
+          readTimeout: what === 'Model.bin' ? 300000 : 90000,
+          maxLimit: maxSize
+        });
+        const buf = resp.result as ArrayBuffer;
+        if (resp.responseCode === 200 && buf instanceof ArrayBuffer
+          && buf.byteLength > minSize && buf.byteLength <= maxSize && validate(buf)) {
+          const file = fs.openSync(tempPath,
+            fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+          try {
+            const written = fs.writeSync(file.fd, buf);
+            if (written !== buf.byteLength) { throw new Error('short asset write'); }
+            fs.fsyncSync(file.fd);
+          } finally {
+            fs.closeSync(file);
+          }
+          // Same-directory rename replaces atomically; never unlink the old asset first.
+          fs.renameSync(tempPath, destPath);
+          AppLogger.info(TAG, `${what} downloaded (${buf.byteLength} bytes, source=${mirror.tag})`);
+          return true;
+        }
+        AppLogger.warn(TAG, `${what} mirror ${idx}(${mirror.tag}) returned ${resp.responseCode},`
+          + ` size ${buf.byteLength}`);
+      } catch (e) {
+        AppLogger.warn(TAG, `${what} mirror ${idx}(${mirror.tag}) failed: ${e}`);
+      } finally {
+        client.destroy();
+        try { fs.unlinkSync(tempPath); } catch (e) { /* renamed or never created */ }
+      }
+      idx = idx + 1;
+    }
+    return false;
   }
 
+  /** 等待型 geoip.metadb 下载（设置页手动更新与连接后台补齐共用） */
   private async downloadGeoipAsset(source: string): Promise<boolean> {
-    return this.geoAssets.downloadGeoipAsset(this.context, source, this.assetTransport);
+    if (this.geoipDownloading || this.context === null) {
+      return false;
+    }
+    this.geoipDownloading = true;
+    try {
+      const dest = `${this.context.cacheDir}/geoip.metadb`;
+      // 校验 MMDB 魔数（0xAB 0xCD 0xEF 'M'），不能只看体积：坑 39 的教训是
+      // CDN 错误页/拦截页同样可能很大，一旦把非 MMDB 内容按 geoip.metadb 落盘，
+      // 内核侧 mmdb.Verify 会判定无效并**删除文件后重新联网下载**，等于把坑 40
+      // 又引回来（config.Parse 阶段同步阻塞）。宁可下载失败，也不要写坏文件。
+      // 真源 8.4MB：体积下限 4MB（半截下载必小于它），标记在**尾部**而非头部
+      // （旧头部魔数判据把合法文件全判成坏，见 isGeoipReady 注释）。
+      return await this.downloadAsset(GEOIP_MIRRORS, dest, 1024 * 1024 * 4,
+        (buf: ArrayBuffer): boolean => ConnectionOrchestrator.bufferTailMagicOk(buf),
+        source, 'geoip.metadb');
+    } finally {
+      this.geoipDownloading = false;
+    }
   }
 
+  /** 连接路径的后台补齐（fire-and-forget，失败下次连接重试） */
   private downloadGeoipInBackground(source: string = 'auto'): void {
     this.downloadGeoipAsset(source).then((ok: boolean): void => {
       if (!ok) {
@@ -5195,57 +5147,487 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     });
   }
 
+  /**
+   * geoip.metadb 是否**真正可用**（存在 + 体积够 + MMDB 魔数正确）。
+   *
+   * 只判 `size > 0` 是不够的：文件存在但内容损坏时，`useGeoip` 会误判为就绪，
+   * 于是生成带 GEOIP 规则 / dns.fallback 的配置，内核在 config.Parse 阶段
+   * `mmdb.Verify` 判定无效 → **删除文件并重新联网下载** → 启动期同步阻塞
+   * （国内直连 github 不可达），等于把坑 40 重新引回来。
+   * 魔数：MMDB 文件头前 4 字节固定为 0xAB 0xCD 0xEF 'M'。
+   */
+  /** geoip.metadb 尾部 MMDB 标记（`«ÍïMaxMind.com`）查找窗口 */
+  private static bufferTailMagicOk(buf: ArrayBuffer): boolean {
+    const marker: number[] = [0xAB, 0xCD, 0xEF, 0x4D, 0x61, 0x78, 0x4D, 0x69, 0x6E, 0x64, 0x2E,
+      0x63, 0x6F, 0x6D];
+    const b = new Uint8Array(buf);
+    if (b.byteLength < marker.length) {
+      return false;
+    }
+    for (let i = b.byteLength - marker.length; i >= 0; i--) {
+      let hit = true;
+      for (let j = 0; j < marker.length; j++) {
+        if (b[i + j] !== marker[j]) {
+          hit = false;
+          break;
+        }
+      }
+      if (hit) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private isGeoipReady(): boolean {
-    return GeoAssetManager.isGeoipReady(this.context);
+    if (this.context === null) {
+      return false;
+    }
+    const path = `${this.context.cacheDir}/geoip.metadb`;
+    let file: fs.File | null = null;
+    try {
+      const size = fs.statSync(path).size;
+      if (size < 1024 * 100) {
+        return false;
+      }
+      // MMDB 元数据标记 `«ÍïMaxMind.com` 在**文件尾部**（实测 meta-rules-dat
+      // geoip.metadb 8.4MB，标记位于倒数 ~185 字节；文件头是 `00 00 01 15 ...`）。
+      // 旧版读头部 4 字节判魔数，真文件永远判「损坏」→ GEOIP 分流被降级；
+      // 更糟的是内核 mmdb.Verify 判定损坏时会**删档并同步联网重下**，国内不可达
+      // → config.Parse 阻塞 20s 超时（真机表现为「内核启动超时」）。
+      // 判据改为：体积够 + 尾部窗口内存在标记。
+      file = fs.openSync(path, fs.OpenMode.READ_ONLY);
+      const window = 4096;
+      const readLen = Math.min(window, size);
+      const tail = new ArrayBuffer(readLen);
+      // HarmonyOS fileIo 无 lseekSync：readSync 支持 options.offset（**文件内**偏移）
+      // + length（读多少），第四参误传会落到缓冲区长度上。直接用 options 定位读取。
+      const got = fs.readSync(file.fd, tail, { offset: size - readLen, length: readLen });
+      if (got < readLen) {
+        return false;
+      }
+      return ConnectionOrchestrator.bufferTailMagicOk(tail);
+    } catch (e) {
+      return false;
+    } finally {
+      if (file !== null) {
+        try {
+          fs.closeSync(file);
+        } catch (e) {
+          // ignore
+        }
+      }
+    }
   }
 
+  /**
+   * LightGBM 模型（`Model.bin`）是否已就绪可用。
+   *
+   * 与 geoip.metadb 完全同源的风险：内核 `lightgbm.GetModel()` 在文件缺失时会
+   * **同步联网下载** `https://github.com/vernesong/mihomo/releases/.../Model.bin`，
+   * 国内直连不可达 → 实测在 config.Parse 阶段阻塞 **90.1s** 后才软失败降级
+   * （比 MMDB 温和：不 hard fail，但连接已经卡到用户以为挂死）。
+   * 所以只有文件真正就绪时才允许生成 `type: smart` 组。
+   *
+   * 魔数：LightGBM 文本模型首 4 字节为 "tree"。
+   */
   private isSmartModelReady(): boolean {
-    return GeoAssetManager.isSmartModelReady(this.context);
+    if (this.context === null) {
+      return false;
+    }
+    const path = `${this.context.cacheDir}/Model.bin`;
+    let file: fs.File | null = null;
+    try {
+      // 模型 9.3MB；小于 1MB 必为截断/错误页
+      if (fs.statSync(path).size < 1024 * 1024) {
+        return false;
+      }
+      file = fs.openSync(path, fs.OpenMode.READ_ONLY);
+      const head = new ArrayBuffer(4);
+      const read = fs.readSync(file.fd, head);
+      if (read < 4) {
+        return false;
+      }
+      const b = new Uint8Array(head);
+      return b[0] === 0x74 && b[1] === 0x72 && b[2] === 0x65 && b[3] === 0x65; // "tree"
+    } catch (e) {
+      return false;
+    } finally {
+      if (file !== null) {
+        try {
+          fs.closeSync(file);
+        } catch (e) {
+          // ignore
+        }
+      }
+    }
   }
 
+  /**
+   * 从 HAP 内置 rawfile 把 `Model.bin` 铺到内核 home（首选路径）。
+   *
+   * 为什么内置而不是纯联网下载：实测国内直连可达的 github 镜像里，
+   * `testingcf.jsdelivr.net/gh/vernesong/mihomo@LightGBM-Model/Model.bin` **404**
+   * （`LightGBM-Model` 是 release tag，不是仓库 ref，jsdelivr 取不到 release 附件），
+   * `ghfast.top` / `gh.llkk.cc` / `github.moeyy.xyz` 直接连不通，
+   * 只有 `gh-proxy.com` / `ghproxy.net` 可用但**限速严重**（120s 只下到 5.9MB / 9.3MB）。
+   * 也就是说纯下载路径在真机上大概率失败 —— 而失败的表现就是「自动选择一直不出现」。
+   * 内置后本地拷贝即可，无网络依赖、离线可用、首次连接就能生效。
+   *
+   * @returns 是否已就绪（铺好或本来就在）
+   */
+  private seedSmartModelFromRawfile(): boolean {
+    if (this.context === null) {
+      return false;
+    }
+    if (this.isSmartModelReady()) {
+      return true;
+    }
+    const dst = `${this.context.cacheDir}/Model.bin`;
+    let file: fs.File | null = null;
+    try {
+      const bytes: Uint8Array = this.context.resourceManager.getRawFileContentSync('Model.bin');
+      if (bytes.byteLength < 1024 * 1024) {
+        AppLogger.warn(TAG, `bundled Model.bin too small (${bytes.byteLength} bytes); ignoring`);
+        return false;
+      }
+      // 魔数 "tree"：坏文件比没文件更糟 —— 内核会删掉它再联网重下（90s 阻塞）
+      if (!(bytes[0] === 0x74 && bytes[1] === 0x72 && bytes[2] === 0x65 && bytes[3] === 0x65)) {
+        AppLogger.warn(TAG, 'bundled Model.bin has wrong magic; ignoring');
+        return false;
+      }
+      file = fs.openSync(dst, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      // fs.writeSync 只吃 ArrayBuffer。若 Uint8Array 是某个更大 buffer 的视图，
+      // 直接传 .buffer 会把多余字节一起写进去 → 必须按 byteOffset/byteLength 取准。
+      const ab: ArrayBuffer = (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength)
+        ? bytes.buffer as ArrayBuffer
+        : bytes.slice().buffer as ArrayBuffer;
+      fs.writeSync(file.fd, ab);
+      AppLogger.info(TAG, `Model.bin seeded from bundle (${bytes.byteLength} bytes); smart group enabled`);
+      return true;
+    } catch (e) {
+      AppLogger.warn(TAG, `seed Model.bin from bundle failed: ${e}`);
+      return false;
+    } finally {
+      if (file !== null) {
+        try {
+          fs.closeSync(file);
+        } catch (e) {
+          // ignore
+        }
+      }
+    }
+  }
+
+  /**
+   * UI 入口：确保内置模型已铺盘，并返回内核 smart 组当前是否可用。
+   *
+   * 节点列表页用它决定是否展示「♻️ 自动选择」入口。这里顺带触发一次铺盘，
+   * 否则用户**首次打开节点列表（还没连过）时看不到该入口** ——
+   * 铺盘是本地拷贝，代价可以忽略，且只成功一次。
+   */
+  ensureSmartModelReady(): boolean {
+    return this.seedSmartModelFromRawfile() || this.isSmartModelReady();
+  }
+
+  /**
+   * 纯查询：内核 smart 选点模型是否已就位（`cacheDir/Model.bin` 非空且魔数正确）。
+   *
+   * 与 ensureSmartModelReady 的区别：**绝不播种、绝不下载、不碰网络**。
+   * 订阅页用它决定要不要渲染「自动选择 · 内核智能优选」入口 —— 用户明确要求
+   * 没有模型时把这块隐藏，所以这个判断必须是零副作用的。
+   */
   isSmartModelAvailable(): boolean {
     return this.isSmartModelReady();
   }
 
+  /** 后台下载 LightGBM 模型到内核 home（照搬 geoip 的多镜像 + 校验模式） */
+  private smartModelDownloading: boolean = false;
+
+  /** 是否有 Model.bin 下载在飞行中（设置页据此区分「正在下」与「下载失败」） */
   isSmartModelDownloading(): boolean {
-    return this.geoAssets.smartModelDownloading;
+    return this.smartModelDownloading;
   }
 
+  /** 等待型 Model.bin 下载（仅内置 rawfile 铺盘失败时的兜底路径） */
   private async downloadSmartModelAsset(source: string): Promise<boolean> {
-    return this.geoAssets.downloadSmartModelAsset(this.context, source, this.assetTransport);
+    if (this.smartModelDownloading || this.context === null) {
+      return false;
+    }
+    this.smartModelDownloading = true;
+    try {
+      const dest = `${this.context.cacheDir}/Model.bin`;
+      // LightGBM 文本模型魔数 "tree"；体积必须够（9.3MB）。
+      // 同 geoip 的理由：坏文件比没有文件更糟 —— 内核会删掉它再联网重下。
+      return await this.downloadAsset(MODEL_MIRRORS, dest, 1024 * 1024,
+        (buf: ArrayBuffer): boolean => ConnectionOrchestrator.bufferMagicOk(buf,
+          [0x74, 0x72, 0x65, 0x65]), source, 'Model.bin');
+    } finally {
+      this.smartModelDownloading = false;
+    }
   }
 
+  private downloadSmartModelInBackground(source: string = 'auto'): void {
+    this.downloadSmartModelAsset(source).then((ok: boolean): void => {
+      if (!ok) {
+        AppLogger.warn(TAG, 'Model.bin download failed from all mirrors; '
+          + 'smart group stays disabled (bundled copy also unavailable?)');
+      }
+    }).catch((e: Object): void => {
+      AppLogger.warn(TAG, `Model.bin download task error: ${e}`);
+    });
+  }
 
+  /**
+   * 去广告规则集是否**可用**（存在 + 体积下限 + zstd 魔数）。
+   *
+   * 【2026-10-23 用户报障】手动更新去广告规则后 VPN 启动失败，删掉规则集就正常。
+   *
+   * 根因：手动更新走的是 GitHub 加速前缀（gh-proxy / ghfast），代理返回 **HTML/JSON
+   * 错误页**（都大于 1KB，旧校验只有 `size > 0` 与下载侧 `byteLength > 1024`），
+   * 坏内容被当成 .mrs 落盘。内核加载 rule-provider 时 `zstd` 解不开 / 内层头不是
+   * `MRS\x01` / behavior 不匹配 → **config.Parse 整份失败 → 隧道起不来**。
+   * 删掉文件后 `ruleProviderReady=false`，配置里不声明 RULE-SET，于是又能连。
+   *
+   * .mrs 的真实形态（mihomo `rules/provider/mrs_converter.go` + `mrs_reader.go`）：
+   *   zstd frame（首 4 字节 0x28 0xB5 0x2F 0xFD）→ 解压后才是 `MRS\x01 | behavior | count …`
+   * 所以「前 4 字节是 zstd 魔数」足以把错误页/半截下载挡在门外。
+   *
+   * 判据变了之后：文件损坏 = 视为未就绪 = 本轮配置不带 RULE-SET（隧道照常能起，
+   * 只是没有去广告），而不是「带着坏文件必起不来」。
+   */
   private isRuleProviderReady(): boolean {
-    return GeoAssetManager.isRuleProviderReady(this.context);
+    // 内置规则集随包发布：首次（或文件被删/坏了）就地铺一份，去广告开箱即用，
+    // 不依赖「用户先手动点更新」也不依赖首次联网（2026-10-23 产品口径）。
+    this.seedRuleSetFromRawfile();
+    return this.ruleSetFileOk();
   }
 
+  /**
+   * 把随包内置的去广告规则集（rawfile/hyper_adrules_ads.mrs）铺到
+   * `cacheDir/ruleset/hyper_adrules_ads.mrs`。
+   *
+   * 为什么内置（2026-10-23 用户要求）：
+   *  · 规则集是去广告能力的**唯一必需品**，让它依赖一次 GitHub 下载 = 首次开开关
+   *    十有八九失败（真机实测加速代理限速严重）；
+   *  · 用户把「数据」页里的手动更新入口去掉后，更需要一个开箱即用的基线版本；
+   *  · 之后想更新仍可走后台自动拉取（`downloadRuleProviderInBackground`）。
+   *
+   * 只在「目标不存在或不合法」时才写盘；已就绪（可能是更新的版本）一律不动。
+   *
+   * @returns 目标文件当前是否可用（铺好或本来就在）
+   */
   private seedRuleSetFromRawfile(): boolean {
-    return GeoAssetManager.seedRuleSetFromRawfile(this.context);
+    if (this.context === null) {
+      return false;
+    }
+    if (this.ruleSetFileOk()) {
+      return true;
+    }
+    const dir = `${this.context.cacheDir}/${RULESET_SUBDIR}`;
+    const dst = `${dir}/${HYPER_AD_RULES_FILE}`;
+    let file: fs.File | null = null;
+    try {
+      try {
+        ensurePrivateDir(dir);
+      } catch (e) {
+        AppLogger.warn(TAG, `ruleset dir create failed: ${AppLogger.errText(e)}`);
+      }
+      const bytes: Uint8Array = this.context.resourceManager.getRawFileContentSync(BUNDLED_RULE_SET_RAWFILE);
+      if (bytes.byteLength < RULE_SET_MIN_BYTES) {
+        AppLogger.warn(TAG, `bundled ruleset too small (${bytes.byteLength} bytes); ignoring`);
+        return false;
+      }
+      // zstd 魔数与下载侧同一判据：坏文件比没文件更糟（内核会整份拒载）
+      const head = bytes.slice(0, ZSTD_MAGIC.length).buffer as ArrayBuffer;
+      if (!ConnectionOrchestrator.bufferMagicOk(head, ZSTD_MAGIC)) {
+        AppLogger.warn(TAG, 'bundled ruleset has wrong magic; ignoring');
+        return false;
+      }
+      file = fs.openSync(dst, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      const ab: ArrayBuffer = (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength)
+        ? bytes.buffer as ArrayBuffer
+        : bytes.slice().buffer as ArrayBuffer;
+      fs.writeSync(file.fd, ab);
+      AppLogger.info(TAG, `ad ruleset seeded from bundle (${bytes.byteLength} bytes); ad-block ready offline`);
+      return true;
+    } catch (e) {
+      AppLogger.warn(TAG, `seed ad ruleset from bundle failed: ${AppLogger.errText(e)}`);
+      return false;
+    } finally {
+      if (file !== null) {
+        try {
+          fs.closeSync(file);
+        } catch (e) {
+          // ignore
+        }
+      }
+    }
   }
 
+  /**
+   * 内核启动错误文本是否指向「规则集/规则提供者」损坏。
+   *
+   * 覆盖 mihomo 侧可能的几类措辞：
+   *  · `initial rule provider ...` / `rule-provider` / `ruleset`
+   *  · `invalid MrsMagic bytes`、`invalid behavior`（mrs_reader.go 的两个显式报错）
+   *  · `zstd: ...` 解压失败、`unexpected EOF`（半截下载）
+   */
   private looksLikeRuleSetFailure(errorText: string): boolean {
-    return GeoAssetManager.looksLikeRuleSetFailure(this.context, errorText);
+    if (errorText.length === 0) {
+      return false;
+    }
+    const t = errorText.toLowerCase();
+    if (t.indexOf('mrs') >= 0 || t.indexOf('rule-provider') >= 0
+      || t.indexOf('rule provider') >= 0 || t.indexOf('ruleset') >= 0
+      || t.indexOf('rule-set') >= 0 || t.indexOf('invalid behavior') >= 0) {
+      return this.ruleSetFileExists();
+    }
+    // zstd 解压类报错只有在规则集文件存在时才可能是它
+    if (t.indexOf('zstd') >= 0 || t.indexOf('unexpected eof') >= 0) {
+      return this.ruleSetFileExists();
+    }
+    return false;
   }
 
+  /** 规则集文件是否存在（不看是否有效：自愈要处理的就是无效文件） */
   private ruleSetFileExists(): boolean {
-    return GeoAssetManager.ruleSetFileExists(this.context);
+    if (this.context === null) {
+      return false;
+    }
+    try {
+      fs.statSync(`${this.context.cacheDir}/${RULESET_SUBDIR}/${HYPER_AD_RULES_FILE}`);
+      return true;
+    } catch (e) {
+      return false;
+    }
   }
 
+  /** 规则集文件本体校验（stat 体积 + 头部 zstd 魔数），任何异常都按不可用处理 */
   private ruleSetFileOk(): boolean {
-    return GeoAssetManager.ruleSetFileOk(this.context);
+    if (this.context === null) {
+      return false;
+    }
+    const p = `${this.context.cacheDir}/${RULESET_SUBDIR}/${HYPER_AD_RULES_FILE}`;
+    try {
+      const size = Number(fs.statSync(p).size);
+      if (!(size >= RULE_SET_MIN_BYTES)) {
+        return false;
+      }
+      const file = fs.openSync(p, fs.OpenMode.READ_ONLY);
+      try {
+        const head = new ArrayBuffer(ZSTD_MAGIC.length);
+        const read = fs.readSync(file.fd, head);
+        if (read < ZSTD_MAGIC.length) {
+          return false;
+        }
+        return ConnectionOrchestrator.bufferMagicOk(head, ZSTD_MAGIC);
+      } finally {
+        fs.closeSync(file);
+      }
+    } catch (e) {
+      return false;
+    }
   }
 
+  /**
+   * 内核因规则集起不来时的自愈（2026-10-23 用户报障）。
+   *
+   * 两级策略：
+   *  1) 有 `last-good` 副本 → **回滚**到上一份被内核成功加载过的规则集
+   *     （用户在「设置 → 数据与规则」更新后坏掉时，去广告能力不丢）；
+   *  2) 没有副本 → 把坏文件**隔离**成 `.bad-<时间戳>`（不删，便于排查），
+   *     下一次连接生成不带 RULE-SET 的配置。
+   *
+   * 为什么不能只靠回滚配置：坏的是 rule-provider 文件本身，配置文本是好的；
+   * 回滚后的配置照样引用同一个坏文件，用户会一直连不上（实测症状就是
+   * 「更新去广告规则后起不来，删掉规则集就好了」）。
+   */
   private healRuleSet(reason: string): string {
-    return GeoAssetManager.healRuleSet(this.context, reason);
+    if (this.context === null) {
+      return '';
+    }
+    const dir = `${this.context.cacheDir}/${RULESET_SUBDIR}`;
+    const p = `${dir}/${HYPER_AD_RULES_FILE}`;
+    const good = `${p}${RULE_SET_GOOD_SUFFIX}`;
+    try {
+      const goodSize = Number(fs.statSync(good).size);
+      if (goodSize >= RULE_SET_MIN_BYTES) {
+        fs.renameSync(good, p);
+        AppLogger.warn(TAG, `ad ruleset restored from last-good copy (${reason}, ${goodSize} bytes)`);
+        return 'restored';
+      }
+    } catch (e) {
+      // 没有 last-good 副本：走隔离
+    }
+    try {
+      fs.renameSync(p, `${p}.bad-${Date.now()}`);
+      AppLogger.warn(TAG, `ad ruleset quarantined (${reason}); next connect runs without RULE-SET`);
+      return 'quarantined';
+    } catch (e) {
+      AppLogger.warn(TAG, `ad ruleset quarantine failed: ${AppLogger.errText(e)}`);
+      return '';
+    }
   }
 
+  /**
+   * 连接成功后把当前规则集留一份 last-good 副本（供 healRuleSet 回滚）。
+   * 只在规则集文件本体校验通过时快照，避免把坏文件当"good"存下来。
+   */
   private snapshotRuleSetGood(): void {
-    GeoAssetManager.snapshotRuleSetGood(this.context);
+    if (this.context === null || !this.ruleSetFileOk()) {
+      return;
+    }
+    const dir = `${this.context.cacheDir}/${RULESET_SUBDIR}`;
+    const p = `${dir}/${HYPER_AD_RULES_FILE}`;
+    const tmp = `${p}${RULE_SET_GOOD_SUFFIX}.tmp`;
+    try {
+      fs.copyFileSync(p, tmp);
+      fs.renameSync(tmp, `${p}${RULE_SET_GOOD_SUFFIX}`);
+    } catch (e) {
+      AppLogger.warn(TAG, `ad ruleset last-good snapshot failed: ${AppLogger.errText(e)}`);
+    }
   }
 
+  /**
+   * geo 资产状态快照（设置页「数据」）。就绪判定与连接路径同源：
+   * geoip/model 走魔数校验；mtime 供「多久没更新」展示。
+   *
+   * 去广告规则集**不在这里**（2026-10-23）：它随安装包内置、开关打开即生效，
+   * 不再是需要用户手动更新/删除的独立资产 —— 用户口径「去广告规则集去掉，
+   * 默认自带这个数据」。
+   */
   geoAssetStatuses(): GeoAssetStatus[] {
-    return GeoAssetManager.geoAssetStatuses(this.context);
+    const out: GeoAssetStatus[] = [];
+    const stat = (relPath: string): number[] => {
+      if (this.context === null) {
+        return [-1, 0];
+      }
+      try {
+        const s = fs.statSync(`${this.context.cacheDir}/${relPath}`);
+        return [Number(s.size), Number(s.mtime) * 1000];
+      } catch (e) {
+        return [-1, 0];
+      }
+    };
+    const geoip = stat('geoip.metadb');
+    const model = stat('Model.bin');
+    const item = (id: string, label: string, detail: string, info: number[],
+      ready: boolean): GeoAssetStatus => {
+      const g = new GeoAssetStatus();
+      g.id = id;
+      g.label = label;
+      g.detail = detail;
+      g.sizeBytes = info[0] < 0 ? 0 : info[0];
+      g.mtimeMs = info[1];
+      g.ready = ready;
+      return g;
+    };
+    out.push(item('geoip', 'GeoIP 数据库', 'GEOIP,CN 直连分流与 DNS fallback 依赖', geoip,
+      this.isGeoipReady()));
+    out.push(item('model', 'Smart 选点模型', 'LightGBM 自动选点依赖（需手动更新）', model,
+      this.ensureSmartModelReady()));
+    return out;
   }
 
   /**
@@ -5262,8 +5644,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     if (id === 'geoip') {
       ok = await this.downloadGeoipAsset(source);
     } else if (id === 'model') {
-      if (this.geoAssets.smartModelDownloading) {
-        return '模型正在更新，请稍候再看状态';
+      // 后台任务正持有下载锁时，downloadSmartModelAsset 会立刻返回 false，
+      // 旧实现把它报成「全部下载源均失败」—— 与事实相反（正在下）。
+      if (this.smartModelDownloading) {
+        return '模型正在后台下载，请稍候再看状态';
       }
       ok = await this.downloadSmartModelAsset(source);
     } else if (id === 'ruleset') {
@@ -5271,20 +5655,30 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     } else {
       return '未知的数据项';
     }
+    // 去广告规则集更新成功 → 热加载新规则；失败保留当前会话，不自动重连。
+    // 会话代次不符说明用户已重连/断开：迟到的下载结果不能改写新会话的配置。
     if (ok && id === 'ruleset' && this.isRuleSessionCurrent(seq, generation)) {
       await this.applyRulesChanged('ruleset-updated');
     }
+    // 【2026-10-22】模型下载成功后也要 bump 信号：订阅页的「自动选择」入口跟着
+    // `smart_model_seq` 重算（与删除对称）。否则用户点「更新」把模型装回来了、
+    // 入口却还藏着，得杀进程才会出现。
     if (ok && id === 'model') {
-      const modelSeq = AppStorage.get<number>('smart_model_seq');
-      AppStorage.setOrCreate<number>('smart_model_seq', (modelSeq ?? 0) + 1);
+      const seq = AppStorage.get<number>('smart_model_seq');
+      AppStorage.setOrCreate<number>('smart_model_seq', (seq ?? 0) + 1);
     }
-    return ok ? '' : (id === 'model'
-      ? '模型下载失败，请先使用普通节点启动代理，再点击更新重试'
-      : '全部下载源均失败，请稍后重试或切换下载源');
+    return ok ? '' : '全部下载源均失败，请稍后重试或切换下载源';
   }
 
   /**
-   * 删除可按需重下的资产（仅 Smart 选点模型与去广告规则集）。
+   * 删除可按需重下的资产（**仅** Smart 选点模型与去广告规则集）。
+   *
+   * 用户口径（2026-10-22）：这两个都不是必需品，允许用户删掉腾空间；
+   * 删除后：
+   *  · 模型消失 → 订阅页/节点页的「自动选择」入口自动隐藏（见 smartModelSeq 信号）；
+   *  · 规则集消失 → 调用方触发一次代理重启，让内核换用不含 RULE-SET 的配置。
+   * GeoIP/GeoSite **不允许删**：内核缺它们会在 config.Parse 阶段直接退出。
+   *
    * @returns '' = 成功；非空 = 用户可读的失败原因
    */
   deleteGeoAsset(id: string): string {
@@ -5293,16 +5687,30 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
     try {
       if (id === 'model') {
-        if (this.state !== ConnState.DISCONNECTED) { return '删除模型前请先断开代理'; }
-        if (this.geoAssets.smartModelDownloading) { return '模型正在更新，请稍后再删除'; }
-        GeoAssetManager.deleteModel(this.context);
-        const modelSeq = AppStorage.get<number>('smart_model_seq');
-        AppStorage.setOrCreate<number>('smart_model_seq', (modelSeq === undefined ? 0 : modelSeq) + 1);
+        const path = `${this.context.cacheDir}/Model.bin`;
+        try {
+          fs.unlinkSync(path);
+        } catch (e) {
+          // 文件本来就不存在：按成功处理
+        }
+        // 通知所有页面重算「自动选择」是否该显示
+        const seq = AppStorage.get<number>('smart_model_seq');
+        AppStorage.setOrCreate<number>('smart_model_seq', (seq === undefined ? 0 : seq) + 1);
         AppLogger.info(TAG, 'smart model deleted; auto-select entry hidden');
         return '';
       }
       if (id === 'ruleset') {
-        GeoAssetManager.deleteRuleset(this.context);
+        const path = `${this.context.cacheDir}/${RULESET_SUBDIR}/${HYPER_AD_RULES_FILE}`;
+        try {/* 连同 last-good 副本一起删：否则下次启动失败时会被自愈逻辑"复活" */
+          fs.unlinkSync(`${path}${RULE_SET_GOOD_SUFFIX}`);
+        } catch (e) {
+          // 副本不存在属正常
+        }
+        try {
+          fs.unlinkSync(path);
+        } catch (e) {
+          // 同上
+        }
         this.lastRuleProviderFileReady = false;
         AppLogger.info(TAG, 'ad-block ruleset deleted; next rules reload drops RULE-SET');
         return '';
@@ -5313,8 +5721,54 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
   }
 
+  /** 多个入口共享同一下载，避免重复写入和把「正在下载」误判为失败。 */
+  private ruleProviderDownloadTask: Promise<boolean> | null = null;
+
+  /** 等待型去广告规则集下载 */
   private async downloadRuleProviderAsset(source: string): Promise<boolean> {
-    return this.geoAssets.downloadRuleProviderAsset(this.context, source, this.assetTransport);
+    if (this.context === null) {
+      return false;
+    }
+    if (this.ruleProviderDownloadTask !== null) {
+      return this.ruleProviderDownloadTask;
+    }
+    const task = this.performRuleProviderDownload(source);
+    this.ruleProviderDownloadTask = task;
+    try {
+      return await task;
+    } catch (e) {
+      AppLogger.warn(TAG, `hyper-adrules download task error: ${AppLogger.errText(e)}`);
+      return false;
+    } finally {
+      if (this.ruleProviderDownloadTask === task) {
+        this.ruleProviderDownloadTask = null;
+      }
+    }
+  }
+
+  private async performRuleProviderDownload(source: string): Promise<boolean> {
+    if (this.context === null) {
+      return false;
+    }
+    try {
+      const dir = `${this.context.cacheDir}/${RULESET_SUBDIR}`;
+      const dest = `${dir}/${HYPER_AD_RULES_FILE}`;
+      // ruleset 子目录可能不存在，写盘前必须先建（openSync CREATE 不递归建目录）
+      try {
+        ensurePrivateDir(dir);
+      } catch (e) {
+        AppLogger.warn(TAG, `ruleset dir create failed: ${AppLogger.errText(e)}`);
+      }
+      // 体积下限 + zstd 魔数：加速代理的错误页（HTML/JSON）体积也常超 1KB，
+      // 只查体积会把坏内容写进内核 home，导致下次启动 config.Parse 整份失败。
+      return await this.downloadAsset(HYPER_AD_RULES_MIRRORS, dest, RULE_SET_MIN_BYTES - 1,
+        (buf: ArrayBuffer): boolean => buf.byteLength >= RULE_SET_MIN_BYTES
+          && ConnectionOrchestrator.bufferMagicOk(buf, ZSTD_MAGIC),
+        source, 'hyper-adrules');
+    } catch (e) {
+      AppLogger.warn(TAG, `hyper-adrules download failed: ${AppLogger.errText(e)}`);
+      return false;
+    }
   }
 
   /**
@@ -5326,10 +5780,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    *        的意图抹掉 —— 那会让后台自愈误判为"用户已断开"而不再复活隧道。
    *        隧道拆除本身不受影响，始终照常执行。
    */
-  private async disconnectInternal(expectedGeneration: number = 0, preserveIntent: boolean = false): Promise<void> {
+  private async disconnectInternal(expectedGeneration: number = 0): Promise<void> {
     this.invalidateStateProbeCache();
     this.stopMonitors();
-    TaskProgressUpdater.setSessionStartedAt(0);
     // 隧道要没了：立刻撤销 App 级 HTTP 代理，否则后续请求全打到空端口
     AppProxyRoute.clear();
     // 测速内核与真实隧道互斥：断开/回滚路径一并回收单航班状态机（含配置清理）
@@ -5340,11 +5793,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         AppLogger.warn(TAG, `test core stop during disconnect failed: ${AppLogger.errText(e)}`);
       }
     }
-    if (preserveIntent && expectedGeneration > 0) {
-      await this.updateSessionSnapshot(expectedGeneration, true, 'recovering', this.lastNodeName, 0);
-    } else {
-      await this.clearSessionIntent(expectedGeneration);
-    }
+    await this.clearSessionIntent(expectedGeneration);
     // 内核一停，它的累计计数器就没了：先把当前增量补记并落盘，否则这段流量永久丢失。
     this.flushTrafficAccounting();
     try {
@@ -5370,8 +5819,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     this.clearTunnelMarkers();
     // 凭据清理：主配置 + 测速配置（内含 API secret / 节点口令）随隧道一并删除。
     // 逐文件独立容错: 任一文件不存在或删除失败都不阻断其余文件。
-    const removed = clearPrivateArtifacts(this.context.cacheDir, privateFs)
-      .concat(removeTestConfigs(this.context.cacheDir));
+    const removed = clearPrivateArtifacts(this.context.cacheDir, privateFs);
     this.apiSecret = '';
     AppLogger.info(TAG, `runtime artifacts cleared: ${removed.join(',')}`);
   }
@@ -5404,13 +5852,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     this.trafficTimer = UnifiedScheduler.every(() => {
       if (this.trafficPollRunning || this.state !== ConnState.CONNECTED) {
         return;
-      }
-      if (this.appInBackground) {
-        const bgNow = Date.now();
-        if (this.lastBgTrafficPollAt > 0 && bgNow - this.lastBgTrafficPollAt < BG_TRAFFIC_POLL_INTERVAL_MS) {
-          return;
-        }
-        this.lastBgTrafficPollAt = bgNow;
       }
       this.trafficPollRunning = true;
       const seq = this.connectSeq;
@@ -5489,14 +5930,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         //   ① coreAlive=true / 文件不可信 → 真 ALIVE；
         //   ② phase 在恢复中且 status 仍在更新（ts 前进 <90s）→ 扩展在自救，不抢跑；
         //   ③ 本地 API 探针（127.0.0.1 回环，不受物理断网影响）再确认一次；
-        //   ④ 连续 3 票（时间间隔与心跳死亡同口径）才升级 handleCoreLoss；
-        //      若扩展已写下 failed/stopped 终态且持久化快照也已非连接意图，则立即对齐到 DISCONNECTED。
+        //   ④ 连续 3 票（时间间隔与心跳死亡同口径）才升级 handleCoreLoss。
         const view = this.extensionStatus();
-        const terminalExtPhase = view.ok && !view.coreAlive
-          && (view.phase === 'failed' || view.phase === 'stopped');
         const stuckBlackhole = view.ok && !view.coreAlive
           && (view.phase === 'running'
-            || terminalExtPhase
             || (view.phase === 'recovering' && Date.now() - view.ts > CORE_RECOVERY_STUCK_MS));
         if (!stuckBlackhole) {
           this.coreDownStrikes = 0;
@@ -5512,15 +5949,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
           this.coreDownStrikes = 0;
           this.resetCoreDeathConfirmation();
           return;
-        }
-        if (terminalExtPhase) {
-          const snap = await SettingsService.loadSnapshot();
-          if (!this.isCurrentMonitor(generation, seq)) { return; }
-          if (!snap.desiredConnected || snap.phase === 'failed' || snap.phase === 'disconnected') {
-            this.reconcileExternalStop(`extension-terminal-${view.phase}`,
-              view.phase === 'failed' ? view.detail : '');
-            return;
-          }
         }
         const downNow = Date.now();
         if (this.coreDownStrikes > 0 && downNow - this.coreDownLastAt < CORE_LIVENESS_POLL_MS) {
@@ -5538,17 +5966,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         this.coreDownStrikes = 0;
         this.coreDownFirstAt = 0;
         this.coreDownLastAt = 0;
-        if (!this.isCurrentMonitor(generation, seq)) {
+        if (!await this.isCurrentSession(this.sessionGeneration)
+          || !this.isCurrentMonitor(generation, seq)) {
           this.resetCoreDeathConfirmation();
-          return;
-        }
-        if (!await this.isCurrentSession(this.sessionGeneration)) {
-          if (!this.isCurrentMonitor(generation, seq)) {
-            this.resetCoreDeathConfirmation();
-            return;
-          }
-          this.reconcileExternalStop('blackhole-session-ended',
-            view.ok && view.phase === 'failed' ? view.detail : '');
           return;
         }
         this.resetCoreDeathConfirmation();
@@ -5572,22 +5992,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
           + `strikes=${this.coreDeathStrikes}/${CORE_DEATH_CONFIRMATIONS}`);
         return;
       }
-      // 最后再核对持久化意图；用户或扩展进程可能已从另一进程停止/终止了 VPN。
-      // 注意：此时已跨 6s 连续 3 次确认心跳与控制接口皆死，若持久化会话已结束或换代，
-      // 必须同步将本进程状态收敛到 DISCONNECTED 并清理 AppProxyRoute，绝不可只清计数
-      // 而让 UI 永远卡在「已连接 + 没网」的死循环。
-      if (!this.isCurrentMonitor(generation, seq)) {
+      // 最后再核对持久化意图；用户可能从另一 Ability/进程停止了 VPN。
+      if (!await this.isCurrentSession(this.sessionGeneration)
+        || !this.isCurrentMonitor(generation, seq)) {
         this.resetCoreDeathConfirmation();
-        return;
-      }
-      if (!await this.isCurrentSession(this.sessionGeneration)) {
-        if (!this.isCurrentMonitor(generation, seq)) {
-          this.resetCoreDeathConfirmation();
-          return;
-        }
-        const extView = this.extensionStatus();
-        this.reconcileExternalStop('liveness-session-ended',
-          extView.ok && extView.phase === 'failed' ? extView.detail : '');
         return;
       }
       this.resetCoreDeathConfirmation();
@@ -5599,31 +6007,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     } finally {
       if (generation === this.monitorGeneration) { this.livenessPollRunning = false; }
     }
-  }
-
-  /**
-   * 跨进程会话已终结（另一 Ability 断开、扩展终态失败或会话已换代且旧核已死）时的本地收敛：
-   * 停监控、清 App HTTP 代理路由（防止 App 流量继续打向死端口导致“没网”）、推 DISCONNECTED 事件。
-   * 不覆写持久化快照（writes=0），也不触发旧会话自动修复（losses=0）。
-   */
-  private reconcileExternalStop(reason: string, errorMessage: string = ''): void {
-    this.stopMonitors();
-    this.reconnectManager().cancel('external-stop');
-    this.automaticRecoveryActive = false;
-    AppProxyRoute.clear();
-    if (typeof this.api.resetTrafficBaseline === 'function') {
-      this.api.resetTrafficBaseline();
-    }
-    this.traffic = { uploadBytes: 0, downloadBytes: 0, uploadSpeed: 0, downloadSpeed: 0 };
-    this.startedAt = 0;
-    TaskProgressUpdater.setSessionStartedAt(0);
-    if (errorMessage.length > 0) {
-      this.lastError = errorMessage;
-    }
-    AppLogger.info(TAG, `reconciled local state to DISCONNECTED (${reason})`
-      + (errorMessage.length > 0 ? `: ${errorMessage}` : ''));
-    this.setState(ConnState.DISCONNECTED);
-    this.notify();
   }
 
   private isCurrentMonitor(generation: number, seq: number): boolean {
@@ -5671,18 +6054,53 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   }
 
   formatSpeed(bytesPerSecond: number): string {
-    return OrchestratorNetChecks.formatSpeed(bytesPerSecond);
+    if (bytesPerSecond < 1024) {
+      return `${bytesPerSecond.toFixed(0)} B/s`;
+    }
+    if (bytesPerSecond < 1024 * 1024) {
+      return `${(bytesPerSecond / 1024).toFixed(1)} KB/s`;
+    }
+    return `${(bytesPerSecond / 1024 / 1024).toFixed(2)} MB/s`;
   }
 
+  /**
+   * 常驻通知栏的连接时长（H:MM:SS）。startedAt=0（未连接）时不显示时长段。
+   */
   private connDurationText(): string {
-    return OrchestratorNetChecks.connDurationText(this.startedAt);
+    if (this.startedAt <= 0) {
+      return '';
+    }
+    let s = Math.floor((Date.now() - this.startedAt) / 1000);
+    if (s < 0) {
+      s = 0;
+    }
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    const mm = m < 10 ? `0${m}` : `${m}`;
+    const ss = sec < 10 ? `0${sec}` : `${sec}`;
+    return `${h}:${mm}:${ss}`;
   }
 
+  /** 通知标题里的节点名：截断过长的名字，避免通知栏标题被挤没 */
   private notifyNodeText(name: string): string {
-    return OrchestratorNetChecks.notifyNodeText(name);
+    const n = name.trim();
+    if (n.length <= 24) {
+      return n;
+    }
+    return `${n.substring(0, 24)}…`;
   }
 
   formatBytes(total: number): string {
-    return OrchestratorNetChecks.formatBytes(total);
+    if (total < 1024) {
+      return `${total} B`;
+    }
+    if (total < 1024 * 1024) {
+      return `${(total / 1024).toFixed(1)} KB`;
+    }
+    if (total < 1024 * 1024 * 1024) {
+      return `${(total / 1024 / 1024).toFixed(1)} MB`;
+    }
+    return `${(total / 1024 / 1024 / 1024).toFixed(2)} GB`;
   }
 }

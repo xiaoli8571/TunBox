@@ -14,7 +14,7 @@
  */
 import { promptAction , LengthMetrics} from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { TunBoxColors, TunBoxGeometry, TunBoxMotion } from '../theme/TunBoxTokens';
+import { TunBoxColors, TunBoxGeometry } from '../theme/TunBoxTokens';
 import { TunBoxTextColors } from '../theme/TextColors';
 import { TopNavBar } from '../components/TopNavBar';
 import { TabLifecycleBridge } from '../commons/utils/TabLifecycleBridge';
@@ -43,12 +43,6 @@ const TICK_MS: number = 1000;
 const PERSIST_EVERY: number = 5;
 /** 内存端点轮询间隔（tick 数） */
 const MEMORY_EVERY: number = 2;
-/** 速率卡数值行的种类：TrafficMetricRow 凭它在 @Builder 内部直接读 @State（见文件头「真机踩坑」） */
-const METRIC_PEAK: number = 0;
-const METRIC_AVG: number = 1;
-const METRIC_SESSION: number = 2;
-const METRIC_LIFETIME: number = 3;
-const METRIC_TODAY: number = 4;
 
 function zeroRatePoints(): number[] {
   const out: number[] = [];
@@ -78,7 +72,6 @@ function countryCodeToFlag(code: string): string {
  */
 @Component
 struct StatsRateChart {
-  @StorageLink('theme_revision') themeRevision: number = 0;
   @Prop upPoints: number[] = [];
   @Prop downPoints: number[] = [];
 
@@ -105,55 +98,27 @@ struct StatsRateChart {
     return closed;
   }
 
-  private hasTraffic(): boolean {
-    for (let i = 0; i < this.downPoints.length; i++) {
-      if (this.downPoints[i] > 0) { return true; }
-    }
-    for (let i = 0; i < this.upPoints.length; i++) {
-      if (this.upPoints[i] > 0) { return true; }
-    }
-    return false;
-  }
-
   build() {
-    Stack({ alignContent: Alignment.Center }) {
+    Stack({ alignContent: Alignment.TopStart }) {
+      Polygon({ width: this.chartW, height: this.chartH })
+        .points(this.areaOf(this.downPoints))
+        .fill(TunBoxColors.primaryLight)
+        .stroke(Color.Transparent)
+        .strokeWidth(0)
       Polyline({ width: this.chartW, height: this.chartH })
-        .points([[0, this.chartH * 0.5], [this.chartW, this.chartH * 0.5]])
-        .stroke(TunBoxColors.cardBorder(this.themeRevision))
-        .strokeWidth(0.8)
-        .strokeDashArray([4, 4])
+        .points(this.toPoints(this.downPoints))
+        .stroke(TunBoxColors.primary)
+        .strokeWidth(2.2)
+        .strokeLineCap(LineCapStyle.Round)
+        .strokeLineJoin(LineJoinStyle.Round)
         .fill(Color.Transparent)
-
-      if (this.hasTraffic()) {
-        Polygon({ width: this.chartW, height: this.chartH })
-          .points(this.areaOf(this.downPoints))
-          .fill(TunBoxColors.primaryLightFor(this.themeRevision))
-          .stroke(Color.Transparent)
-          .strokeWidth(0)
-        Polyline({ width: this.chartW, height: this.chartH })
-          .points(this.toPoints(this.downPoints))
-          .stroke(TunBoxColors.primaryFor(this.themeRevision))
-          .strokeWidth(2.2)
-          .strokeLineCap(LineCapStyle.Round)
-          .strokeLineJoin(LineJoinStyle.Round)
-          .fill(Color.Transparent)
-        Polyline({ width: this.chartW, height: this.chartH })
-          .points(this.toPoints(this.upPoints))
-          .stroke(TunBoxColors.success)
-          .strokeWidth(2)
-          .strokeLineCap(LineCapStyle.Round)
-          .strokeLineJoin(LineJoinStyle.Round)
-          .fill(Color.Transparent)
-      } else {
-        Polyline({ width: this.chartW, height: this.chartH })
-          .points([[0, this.chartH - 4], [this.chartW, this.chartH - 4]])
-          .stroke(TunBoxColors.cardBorder(this.themeRevision))
-          .strokeWidth(1)
-          .fill(Color.Transparent)
-        Text('暂无实时速率')
-          .fontSize(11)
-          .fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
-      }
+      Polyline({ width: this.chartW, height: this.chartH })
+        .points(this.toPoints(this.upPoints))
+        .stroke(TunBoxColors.success)
+        .strokeWidth(2)
+        .strokeLineCap(LineCapStyle.Round)
+        .strokeLineJoin(LineJoinStyle.Round)
+        .fill(Color.Transparent)
     }
     .width('100%')
     .height(this.chartH)
@@ -167,87 +132,6 @@ struct StatsRateChart {
         this.chartH = h;
       }
     })
-  }
-}
-
-/** 清零日滚轮的选项：「1 日」…「28 日」（下标 = 日 - 1） */
-function resetDayLabels(): string[] {
-  const out: string[] = [];
-  for (let d = 1; d <= 28; d++) {
-    out.push(`${d} 日`);
-  }
-  return out;
-}
-
-/**
- * 每月清零日选择弹窗：滚轮滑动选 1–28 日，「确定」才生效。
- *
- * 2026-11-12 用户要求：原来是点一下加一天，想回退或跨很多天要连点十几二十次；
- * 且每点一次就立刻落盘并触发一次「是否到清零日」判定。改成弹出滚轮，一次选定。
- */
-@CustomDialog
-struct ResetDayDialog {
-  controller?: CustomDialogController;
-  /** 仅供配色 token 登记重绘依赖（themeRevision 必须在 build 表达式里被读到） */
-  @StorageLink('theme_revision') themeRevision: number = 0;
-  /** 打开时的清零日（滚轮初始位置）；每次弹出在 aboutToAppear 里从存储现读 */
-  private initialDay: number = 1;
-  /** 滚轮当前停留的日 */
-  @State day: number = 1;
-  onPick: (day: number) => void = (_day: number) => {};
-
-  aboutToAppear(): void {
-    this.initialDay = TrafficStatsStore.resetDayValue();
-    this.day = this.initialDay;
-  }
-
-  build() {
-    Column({ space: 12 }) {
-      Text('每月清零日')
-        .fontSize(16).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-        .width('100%')
-      Text(`每月 ${this.day} 日 00:00 自动清零累计总量`)
-        .fontSize(11.5).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
-        .width('100%')
-      TextPicker({ range: resetDayLabels(), selected: this.initialDay - 1 })
-        .width('100%')
-        .height(180)
-        .canLoop(true)
-        .disappearTextStyle({ color: TunBoxTextColors.mutedFor(this.themeRevision) })
-        .textStyle({ color: TunBoxTextColors.secondaryFor(this.themeRevision) })
-        .selectedTextStyle({ color: TunBoxTextColors.primaryFor(this.themeRevision) })
-        .onChange((_value: string | string[], index: number | number[]): void => {
-          if (typeof index === 'number') {
-            this.day = index + 1;
-          }
-        })
-      Row({ space: 10 }) {
-        Button('取消')
-          .layoutWeight(1).height(38).borderRadius(8)
-          .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
-          .fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).fontSize(13)
-          .borderWidth(1).borderColor(TunBoxColors.cardBorder(this.themeRevision))
-          .onClick((): void => {
-            if (this.controller !== undefined) {
-              this.controller.close();
-            }
-          })
-        Button('确定')
-          .layoutWeight(1).height(38).borderRadius(8)
-          .backgroundColor(TunBoxColors.primaryFor(this.themeRevision)).fontColor(Color.White).fontSize(13)
-          .onClick((): void => {
-            const picked: number = this.day;
-            if (this.controller !== undefined) {
-              this.controller.close();
-            }
-            this.onPick(picked);
-          })
-      }
-      .width('100%')
-    }
-    .padding(20)
-    .borderRadius(20)
-    // 沉浸光感：材质由系统托管，根容器不设不透明底色/模糊/自定义阴影（与其余弹窗一致）。
   }
 }
 
@@ -302,18 +186,11 @@ export struct StatsPage {
   private rssReadLogged: boolean = false;
   private ipQueuedTrigger: string = '';
   private ipRequestId: number = 0;
-  private ipActiveRequestId: number = 0;
   private pageMounted: boolean = false;
   private connEventToken: number = -1;
   private ready: boolean = false;
   private windowUpPeak: number = 1;
   private windowDownPeak: number = 1;
-  /** 清零日滚轮弹窗（初始位置由弹窗自己在 aboutToAppear 里读存储，不靠这里传值） */
-  private resetDayDialog: CustomDialogController = new CustomDialogController({
-    builder: ResetDayDialog({
-      onPick: (day: number): void => { this.applyResetDay(day); }
-    })
-  });
 
   aboutToAppear(): void {
     this.pageMounted = true;
@@ -561,18 +438,14 @@ export struct StatsPage {
       return;
     }
     if (this.ipBusy) {
-      // 同一会话的 shown/bootstrap 共用在飞查询；只有换会话作废旧请求后才补一轮。
-      if (this.ipActiveRequestId !== this.ipRequestId) { this.ipQueuedTrigger = trigger; }
+      this.ipQueuedTrigger = trigger;
       return;
     }
     const requestId: number = ++this.ipRequestId;
-    this.ipActiveRequestId = requestId;
     this.ipBusy = true;
     this.ipState = 1;
     try {
-      const info: PublicIpInfo = await PublicIpService.query('stats/' + trigger, true,
-        (): boolean => this.pageMounted && requestId === this.ipRequestId
-          && this.orchestrator.state === ConnState.CONNECTED);
+      const info: PublicIpInfo = await PublicIpService.query('stats/' + trigger);
       if (requestId !== this.ipRequestId) {
         return;
       }
@@ -622,27 +495,6 @@ export struct StatsPage {
 
   private formatSpeed(bps: number): string {
     return `${this.formatBytes(bps)}/s`;
-  }
-
-  /**
-   * 速率卡数值行的文本。**只能在 @Builder 内部调用**：在那里读到的 @State 才会登记成
-   * 该 Text 的依赖，数值变化才会重渲染。在调用处拼好字符串再当值参数传进 @Builder，
-   * 得到的是首帧快照（2026-11-12：峰值 / 平均 / 本次连接恒为 0 的根因）。
-   */
-  private trafficMetricText(kind: number): string {
-    if (kind === METRIC_PEAK) {
-      return `${this.formatSpeed(this.peakDown)} / ${this.formatSpeed(this.peakUp)}`;
-    }
-    if (kind === METRIC_AVG) {
-      return `${this.formatSpeed(this.avgDown)} / ${this.formatSpeed(this.avgUp)}`;
-    }
-    if (kind === METRIC_SESSION) {
-      return `↓ ${this.formatBytes(this.sessionDown)}   ↑ ${this.formatBytes(this.sessionUp)}`;
-    }
-    if (kind === METRIC_LIFETIME) {
-      return `↓ ${this.formatBytes(this.lifetimeDown)}   ↑ ${this.formatBytes(this.lifetimeUp)}`;
-    }
-    return `↓ ${this.formatBytes(this.todayDown)}   ↑ ${this.formatBytes(this.todayUp)}`;
   }
 
   private async testEntry(entry: ConnectivityEntry): Promise<void> {
@@ -723,14 +575,11 @@ export struct StatsPage {
     await this.persistHosts();
   }
 
-  /** 滚轮弹窗点「确定」后落盘清零日（1–28）。日子没变就什么都不做。 */
-  private async applyResetDay(day: number): Promise<void> {
-    if (day === this.resetDay) {
-      return;
-    }
-    await TrafficStatsStore.setResetDay(day);
+  private async cycleResetDay(): Promise<void> {
+    const next: number = this.resetDay >= 28 ? 1 : this.resetDay + 1;
+    await TrafficStatsStore.setResetDay(next);
     this.reloadStats();
-    promptAction.showToast({ message: `每月 ${this.resetDay} 日 00:00 清零累计` });
+    promptAction.showToast({ message: `每月 ${next} 日 00:00 清零累计` });
   }
 
   private probeStateText(state: ProbeState): string {
@@ -763,7 +612,7 @@ export struct StatsPage {
       return TunBoxColors.danger;
     }
     if (state === ProbeState.IDLE || state === ProbeState.TESTING) {
-      return TunBoxColors.textMutedFor(this.themeRevision);
+      return TunBoxColors.textMuted;
     }
     return TunBoxColors.danger;
   }
@@ -771,37 +620,15 @@ export struct StatsPage {
   // ───────────────────────── 卡片 ─────────────────────────
 
   @Builder
-  MetricRow(icon: Resource, label: string, value: string) {
+  MetricRow(icon: Resource, label: string, value: string, valueColor: ResourceColor) {
     Row({ space: 6 }) {
-      Image(icon).width(13).height(13).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
+      Image(icon).width(13).height(13).fillColor(TunBoxColors.textMuted)
       Text(label)
-        .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+        .fontSize(11).fontColor(TunBoxTextColors.secondary)
         .maxLines(1)
       Blank()
       Text(value)
-        .fontSize(12).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        .layoutWeight(1)
-        .textAlign(TextAlign.End)
-    }
-    .width('100%')
-    .alignItems(VerticalAlign.Center)
-  }
-
-  /**
-   * 速率卡的数值行：版式与 MetricRow 相同，但数值按 kind 在这里现读 @State。
-   * MetricRow 的 value 是值参数，只在外层重建时才会换新，每秒变化的数值不能走它。
-   */
-  @Builder
-  TrafficMetricRow(icon: Resource, label: string, kind: number) {
-    Row({ space: 6 }) {
-      Image(icon).width(13).height(13).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
-      Text(label)
-        .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
-        .maxLines(1)
-      Blank()
-      Text(this.trafficMetricText(kind))
-        .fontSize(12).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        .fontSize(12).fontWeight(FontWeight.Medium).fontColor(valueColor)
         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
         .textAlign(TextAlign.End)
@@ -816,11 +643,11 @@ export struct StatsPage {
       Row({ space: 10 }) {
         Column({ space: 2 }) {
           Row({ space: 4 }) {
-            Image($r('app.media.ic_chevron_down')).width(12).height(12).fillColor(TunBoxColors.primaryFor(this.themeRevision))
-            Text('下载').fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            Image($r('app.media.ic_chevron_down')).width(12).height(12).fillColor(TunBoxColors.primary)
+            Text('下载').fontSize(11).fontColor(TunBoxTextColors.secondary)
           }
           Text(this.formatSpeed(this.downSpeed))
-            .fontSize(18).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+            .fontSize(18).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primary)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .alignItems(HorizontalAlign.Start)
@@ -831,10 +658,10 @@ export struct StatsPage {
             Image($r('app.media.ic_chevron_down'))
               .width(12).height(12).fillColor(TunBoxColors.success)
               .rotate({ angle: 180 })
-            Text('上传').fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            Text('上传').fontSize(11).fontColor(TunBoxTextColors.secondary)
           }
           Text(this.formatSpeed(this.upSpeed))
-            .fontSize(18).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+            .fontSize(18).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primary)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .alignItems(HorizontalAlign.Start)
@@ -845,20 +672,30 @@ export struct StatsPage {
 
       StatsRateChart({ upPoints: this.upPoints, downPoints: this.downPoints })
 
-      this.TrafficMetricRow($r('app.media.ic_bolt'), '峰值', METRIC_PEAK)
-      this.TrafficMetricRow($r('app.media.ic_sort'), '平均', METRIC_AVG)
+      this.MetricRow($r('app.media.ic_bolt'), '峰值',
+        `${this.formatSpeed(this.peakDown)} / ${this.formatSpeed(this.peakUp)}`,
+        TunBoxTextColors.primary)
+      this.MetricRow($r('app.media.ic_sort'), '平均',
+        `${this.formatSpeed(this.avgDown)} / ${this.formatSpeed(this.avgUp)}`,
+        TunBoxTextColors.primary)
 
       Divider().color(TunBoxColors.cardBorder(this.themeRevision)).strokeWidth(1)
 
-      this.TrafficMetricRow($r('app.media.ic_swap'), '本次连接', METRIC_SESSION)
-      this.TrafficMetricRow($r('app.media.ic_doc'), '累计总量', METRIC_LIFETIME)
-      this.TrafficMetricRow($r('app.media.ic_globe'), '今日', METRIC_TODAY)
+      this.MetricRow($r('app.media.ic_swap'), '本次连接',
+        `↓ ${this.formatBytes(this.sessionDown)}   ↑ ${this.formatBytes(this.sessionUp)}`,
+        TunBoxTextColors.primary)
+      this.MetricRow($r('app.media.ic_doc'), '累计总量',
+        `↓ ${this.formatBytes(this.lifetimeDown)}   ↑ ${this.formatBytes(this.lifetimeUp)}`,
+        TunBoxTextColors.primary)
+      this.MetricRow($r('app.media.ic_globe'), '今日',
+        `↓ ${this.formatBytes(this.todayDown)}   ↑ ${this.formatBytes(this.todayUp)}`,
+        TunBoxTextColors.primary)
 
-      Text(`每月 ${this.resetDay} 日 00:00 自动清零累计（点按选择 1–28 日）`)
-        .fontSize(10).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+      Text(`每月 ${this.resetDay} 日 00:00 自动清零累计（点按切换 1–28 日）`)
+        .fontSize(10).fontColor(TunBoxTextColors.muted)
         .width('100%')
         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-        .onClick((): void => { this.resetDayDialog.open(); })
+        .onClick((): void => { this.cycleResetDay(); })
     }
     .width('100%')
     .padding(TunBoxGeometry.cardPaddingLarge)
@@ -874,17 +711,15 @@ export struct StatsPage {
     Row({ space: 12 }) {
       Column({ space: 6 }) {
         Row({ space: 5 }) {
-          Image($r('app.media.ic_memory')).width(14).height(14).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+          Image($r('app.media.ic_memory')).width(14).height(14).fillColor(TunBoxColors.primary)
           Text('内存占用')
-            .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            .fontSize(12).fontColor(TunBoxTextColors.secondary)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
         Text(this.memoryText)
-          .fontSize(20).fontWeight(FontWeight.Bold)
-          .fontColor(this.memoryText === '--'
-            ? TunBoxTextColors.mutedFor(this.themeRevision) : TunBoxTextColors.primaryFor(this.themeRevision))
+          .fontSize(20).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primary)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
       }
@@ -897,17 +732,15 @@ export struct StatsPage {
 
       Column({ space: 6 }) {
         Row({ space: 5 }) {
-          Image($r('app.media.ic_clock')).width(14).height(14).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+          Image($r('app.media.ic_clock')).width(14).height(14).fillColor(TunBoxColors.primary)
           Text('运行时间')
-            .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            .fontSize(12).fontColor(TunBoxTextColors.secondary)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
         Text(this.uptimeText)
-          .fontSize(20).fontWeight(FontWeight.Bold)
-          .fontColor(this.uptimeText === '--:--:--'
-            ? TunBoxTextColors.mutedFor(this.themeRevision) : TunBoxTextColors.primaryFor(this.themeRevision))
+          .fontSize(20).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primary)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
       }
@@ -926,9 +759,9 @@ export struct StatsPage {
   IpCard() {
     Column({ space: 8 }) {
       Row({ space: 6 }) {
-        Image($r('app.media.ic_globe')).width(14).height(14).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+        Image($r('app.media.ic_globe')).width(14).height(14).fillColor(TunBoxColors.primary)
         Text('出口 IP')
-          .fontSize(13).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+          .fontSize(13).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primary)
         Blank()
         if (this.ipFlag.length > 0) {
           Text(this.ipFlag).fontSize(16).margin({ right: 6 })
@@ -938,7 +771,7 @@ export struct StatsPage {
             : (this.ipText.length > 0 ? this.ipText : '--')))
           .fontSize(12)
           .fontColor(this.ipState === 3 ? TunBoxColors.danger
-            : (this.ipState === 1 ? TunBoxTextColors.mutedFor(this.themeRevision) : TunBoxTextColors.primaryFor(this.themeRevision)))
+            : (this.ipState === 1 ? TunBoxTextColors.muted : TunBoxTextColors.primary))
           .fontFamily('monospace')
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           .onClick((): void => { this.queryIp('user-retry'); })
@@ -948,19 +781,19 @@ export struct StatsPage {
 
       if (this.ipState === 2) {
         this.MetricRow($r('app.media.ic_globe'), '国家/地区',
-          this.ipCountry.length > 0 ? this.ipCountry : '--')
+          this.ipCountry.length > 0 ? this.ipCountry : '--', TunBoxTextColors.primary)
         this.MetricRow($r('app.media.ic_globe'), '城市',
-          this.ipCity.length > 0 ? this.ipCity : '--')
+          this.ipCity.length > 0 ? this.ipCity : '--', TunBoxTextColors.primary)
         this.MetricRow($r('app.media.ic_globe'), 'ISP',
-          this.ipIsp.length > 0 ? this.ipIsp : '--')
+          this.ipIsp.length > 0 ? this.ipIsp : '--', TunBoxTextColors.primary)
         this.MetricRow($r('app.media.ic_globe'), 'ASN',
-          this.ipAsn.length > 0 ? this.ipAsn : '--')
+          this.ipAsn.length > 0 ? this.ipAsn : '--', TunBoxTextColors.primary)
         this.MetricRow($r('app.media.ic_globe'), '时区',
-          this.ipTimezone.length > 0 ? this.ipTimezone : '--')
+          this.ipTimezone.length > 0 ? this.ipTimezone : '--', TunBoxTextColors.primary)
       } else {
         Text(this.ipState === 3 ? '未取得出口信息（节点可能不可用，或查询被限流）'
           : (this.isConnected ? '正在通过隧道查询出口信息…' : '连接后显示出口信息'))
-          .fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+          .fontSize(11).fontColor(TunBoxTextColors.muted)
           .width('100%')
           .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
       }
@@ -979,7 +812,7 @@ export struct StatsPage {
       Circle({ width: 7, height: 7 })
         .fill(this.probeStateColor(entry.state, entry.delayMs))
       Text(entry.host)
-        .fontSize(13).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+        .fontSize(13).fontColor(TunBoxTextColors.secondary)
         .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
       Text(entry.state === ProbeState.OK
@@ -1014,26 +847,26 @@ export struct StatsPage {
   ConnectivityCard() {
     Column({ space: 10 }) {
       Row({ space: 8 }) {
-        Image($r('app.media.ic_shield')).width(14).height(14).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+        Image($r('app.media.ic_shield')).width(14).height(14).fillColor(TunBoxColors.primary)
         Text('连通性')
-          .fontSize(13).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+          .fontSize(13).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primary)
         Blank()
         Row({ space: 4 }) {
           if (this.testingAll) {
-            LoadingProgress().width(12).height(12).color(TunBoxColors.primaryFor(this.themeRevision))
+            LoadingProgress().width(12).height(12).color(TunBoxColors.primary)
           } else {
-            Image($r('app.media.ic_bolt')).width(13).height(13).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+            Image($r('app.media.ic_bolt')).width(13).height(13).fillColor(TunBoxColors.primary)
           }
-          Text('全部测试').fontSize(11).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.accentBlueFor(this.themeRevision))
+          Text('全部测试').fontSize(11).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.accentBlue)
         }
         .padding({ left: 8, right: 8, top: 4, bottom: 4 })
         .borderRadius(TunBoxGeometry.pillRadius)
-        .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
+        .backgroundColor(TunBoxColors.primaryLight)
         .onClick((): void => { this.testAll(); })
 
         Row({ space: 4 }) {
-          Image($r('app.media.ic_plus')).width(13).height(13).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
-          Text('添加').fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+          Image($r('app.media.ic_plus')).width(13).height(13).fillColor(TunBoxColors.textMuted)
+          Text('添加').fontSize(11).fontColor(TunBoxTextColors.muted)
         }
         .padding({ left: 8, right: 8, top: 4, bottom: 4 })
         .borderRadius(TunBoxGeometry.pillRadius)
@@ -1054,16 +887,14 @@ export struct StatsPage {
             .onChange((v: string): void => { this.hostInput = v; })
             .onSubmit((_key: EnterKeyType): void => { this.addHost(); })
           Text('确定')
-            .fontSize(12).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.accentBlueFor(this.themeRevision))
+            .fontSize(12).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.accentBlue)
             .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-            .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
+            .backgroundColor(TunBoxColors.primaryLight)
             .borderRadius(10)
             .onClick((): void => { this.addHost(); })
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
-        // 「添加」输入行：淡入 + 轻落，收起原路返回（原来是直接弹出/消失，下面的列表跟着跳一下）
-        .transition(TunBoxMotion.revealDown())
       }
 
       if (this.entries.length > 0) {
@@ -1082,11 +913,11 @@ export struct StatsPage {
         .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(TunBoxGeometry.scrollFadeEdge) })
       } else {
         Text('暂无目标，点「添加」输入域名')
-          .fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).width('100%')
+          .fontSize(11).fontColor(TunBoxTextColors.muted).width('100%')
       }
 
       Text('TCP 直连目标 443；HTTP/HTTPS 在代理运行时经本机代理端口。点按单项重测，左滑删除。')
-        .fontSize(10).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+        .fontSize(10).fontColor(TunBoxTextColors.muted)
         .width('100%')
         .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
     }
@@ -1102,37 +933,26 @@ export struct StatsPage {
     // 2026-10-30：顶栏改成浮层玻璃（内容从它下面滚过去时渐变模糊，而不是被硬切），
     // 所以根节点从 Column 换成 Stack：Scroll 铺满、顶栏最后画（在最上层）。
     Stack({ alignContent: Alignment.Top }) {
-      Column() {
-        Blank().height(Math.max(36, TunBoxGeometry.headerReserve() - 36))
-        Scroll() {
-          Column() {
-          Column({ space: 14 }) {
-            this.SpeedCard()
-            this.GridCard()
-            this.IpCard()
-            this.ConnectivityCard()
-          }
-          .width('100%')
-          .constraintSize({ maxWidth: TunBoxGeometry.contentMaxWidth })
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Center)
-          .padding({
-            left: TunBoxGeometry.pagePadding,
-            right: TunBoxGeometry.pagePadding,
-            top: TunBoxGeometry.scrollFadeEdge,
-            bottom: TunBoxGeometry.dockClearance()
-          })
+      Scroll() {
+        Column({ space: 14 }) {
+          this.SpeedCard()
+          this.GridCard()
+          this.IpCard()
+          this.ConnectivityCard()
         }
-        .edgeEffect(EdgeEffect.Spring)
-        .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(TunBoxGeometry.scrollFadeEdge) })
         .width('100%')
-        .layoutWeight(1)
-        .scrollBar(BarState.Off)
-        .align(Alignment.Top)
+        .padding({
+          left: TunBoxGeometry.pagePadding,
+          right: TunBoxGeometry.pagePadding,
+          top: TunBoxGeometry.headerReserve(),
+          bottom: TunBoxGeometry.dockClearance()
+        })
       }
+      .edgeEffect(EdgeEffect.Spring)
       .width('100%')
       .height('100%')
+      .scrollBar(BarState.Off)
+      .align(Alignment.Top)
 
       TopNavBar({ title: '数据' })
     }

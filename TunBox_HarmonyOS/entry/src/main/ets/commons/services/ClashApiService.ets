@@ -41,7 +41,6 @@ export class SelectionHop {
 
 /** 内核里一个策略组的当前状态（唯一事实源，供「主组 → 当前出口」使用）。 */
 export class KernelGroupSelection {
-  dynamic: boolean = false;
   /** 实际采用的组名（指定组不存在时回退 GLOBAL / 首个 Selector）。 */
   group: string = '';
   /** 该组当前选中的条目名（可能是节点，也可能是子组）。 */
@@ -120,8 +119,7 @@ class ClashApiDelayTransport implements LatencyHttpTransport {
         header: headers,
         connectTimeout: timeoutMs,
         readTimeout: timeoutMs,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       reply.responseCode = resp.responseCode;
       if (typeof resp.result === 'string') {
@@ -248,10 +246,7 @@ export class ClashApiService {
     this.secret = secret;
   }
 
-  /**
-   * 废弃同名保留：provider 成员已同直测 /proxies（FlClash 无 provider 专属特例）。
-   * 保留仅供既有调用点查询归属，测速路径不再用它选路由。
-   */
+  /** Provider-owned proxies use the provider healthcheck route, not /proxies/{name}. */
   providerForProxy(name: string): string {
     return this.proxyProviders.get(name) ?? '';
   }
@@ -278,7 +273,7 @@ export class ClashApiService {
     return `http://127.0.0.1:${this.apiPort}`;
   }
 
-  /** 内核 REST 基址（供 FlClash 等价测速引擎直连，`TunBoxDelay` 需要裸 baseUrl）。 */
+  /** 内核 REST 基址（供 FlClash 等价测速引擎直连，`FlclashDelay` 需要裸 baseUrl）。 */
   endpointBase(): string {
     return this.baseUrl();
   }
@@ -327,8 +322,7 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 3000,
         readTimeout: 3000,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       const body: string = typeof resp.result === 'string' ? resp.result as string : '';
       if (resp.responseCode !== 200) {
@@ -378,8 +372,7 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 1500,
         readTimeout: 1500,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       return resp.responseCode === 200;
     } catch (e) {
@@ -400,21 +393,23 @@ export class ClashApiService {
    *  GLOBAL 是**尽力而为**（部分配置不声明 GLOBAL 组，PUT 会 404，属正常）。
    *  失败时重试一次：内核刚起时首个 PUT 偶发 400/超时，重试即可收敛。
    */
-  /** Resolve an exact member chain. Native SelectAble is implemented by Selector,
-   * URLTest, Fallback and Smart (adapter/outboundgroup/util.go); let PUT decide.
-   * LoadBalance has no Set method and cannot be pinned to a single member. */
+  /** Find a member chain, including intermediate groups, with cycle protection.
+   *  返回外层组→内层组的 hop 链（末个 hop 的下一跳就是目标节点）。
+   *  每个 hop 带 type：只有 Selector 可 PUT（2026-10-25 定案：URLTest/Fallback/Smart
+   *  是策略组，mihomo 对它们的 PUT 一律 400 —— 机场组结构下按整链 PUT 必挂）。 */
   private selectionPath(table: Record<string, Object>, group: string, target: string,
-    visited: string[] = []): SelectionHop[] {
+    visited: string[], selectorsOnly: boolean = false): SelectionHop[] {
     if (visited.includes(group) || visited.length > 32) { return []; }
     const entry = table[group] as Record<string, Object>;
     if (entry === undefined || entry === null || !Array.isArray(entry['all'])) { return []; }
     const type = entry['type'] as string;
     if (!['Selector', 'URLTest', 'Fallback', 'Smart'].includes(type)) { return []; }
+    if (selectorsOnly && type !== 'Selector') { return []; }
     const members = entry['all'] as string[];
     if (members.includes(target)) { return [new SelectionHop(group, type)]; }
     const next = visited.concat([group]);
     for (const member of members) {
-      const path = this.selectionPath(table, member, target, next);
+      const path = this.selectionPath(table, member, target, next, selectorsOnly);
       if (path.length > 0) { return [new SelectionHop(group, type)].concat(path); }
     }
     return [];
@@ -453,7 +448,7 @@ export class ClashApiService {
           const parsed = JSON.parse(json) as Record<string, Object>;
           const table = parsed['proxies'] as Record<string, Object>;
           const path: SelectionHop[] = table === undefined || table[nodeName] === undefined ? []
-            : this.selectionPath(table, groupName, nodeName);
+            : this.selectionPath(table, groupName, nodeName, [], true);
           let accepted = path.length > 0 || (groupName === nodeName && table !== undefined
             && table[nodeName] !== undefined);
           for (let i = path.length - 1; i >= 0 && accepted; i--) {
@@ -475,7 +470,6 @@ export class ClashApiService {
                 const selected = await this.readKernelSelection(groupName);
                 if (!current() || revision !== this.endpointRevision) { return false; }
                 const exit = selected === null ? undefined : after[selected.now] as Record<string, Object>;
-                if (selected !== null && selected.group === groupName && selected.dynamic) { return true; }
                 if (selected !== null && selected.group === groupName && selected.nowIsLeaf
                   && exit !== undefined
                   && !['Compatible', 'Reject', 'RejectDrop', 'Pass', 'PassRule'].includes(exit['type'] as string)) { return true; }
@@ -492,73 +486,50 @@ export class ClashApiService {
     return false;
   }
 
-  /** Resume native Smart policy; parent selection alone retains cached fixed pins.
-   * Uses the existing unfixedProxy route, never deletes cache.db or other choices. */
-  async selectSmartInGroup(groupName: string, smartName: string,
-    current: () => boolean = (): boolean => true,
-    timeoutMs: number = SELECT_CONVERGE_TIMEOUT_MS): Promise<boolean> {
-    if (groupName.length === 0 || smartName.length === 0 || !current()) { return false; }
-    const revision = this.endpointRevision;
-    const deadline = Date.now() + Math.max(0, Math.min(12000, timeoutMs));
-    const scopedCurrent = (): boolean => current() && revision === this.endpointRevision;
-    try {
-      const json = await this.proxiesJson();
-      if (!scopedCurrent() || json === null) { return false; }
-      const table = (JSON.parse(json) as Record<string, Object>)['proxies'] as Record<string, Object>;
-      if (table === undefined || table === null) { return false; }
-      const smart = table[smartName] as Record<string, Object>;
-      if (smart === undefined || smart === null || smart['type'] !== 'Smart'
-        || typeof smart['fixed'] !== 'string') { return false; }
-      if (groupName !== smartName && this.selectionPath(table, groupName, smartName).length === 0) { return false; }
-      if (smart['fixed'] !== '') {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0 || !scopedCurrent()) { return false; }
-        const req = http.createHttp();
-        try {
-          const response = await req.request(`${this.baseUrl()}/proxies/${encodeURIComponent(smartName)}`, {
-            method: http.RequestMethod.DELETE,
-            header: this.authHeader(),
-            connectTimeout: Math.min(SELECT_CONVERGE_TIMEOUT_MS, remaining),
-            readTimeout: Math.min(SELECT_CONVERGE_TIMEOUT_MS, remaining),
-            usingCache: false,
-            usingProxy: false
-          });
-          if (!scopedCurrent() || (response.responseCode !== 204 && response.responseCode !== 200)) { return false; }
-        } finally { req.destroy(); }
-        const clearedJson = await this.proxiesJson();
-        if (!scopedCurrent() || clearedJson === null) { return false; }
-        const clearedTable = (JSON.parse(clearedJson) as Record<string, Object>)['proxies'] as Record<string, Object>;
-        const cleared = clearedTable === undefined || clearedTable === null ? undefined
-          : clearedTable[smartName] as Record<string, Object>;
-        if (cleared === undefined || cleared === null || cleared['type'] !== 'Smart' || cleared['fixed'] !== '') { return false; }
+  async selectNode(nodeName: string): Promise<boolean> {
+    // 有界收敛窗口（0.6.3 真机实证）：隧道已通（生成侧把目标节点 unshift 到 PROXY
+    // 组首位，内核默认就走它），但冷启动头一秒 GET /proxies 可能还没列出该节点 /
+    // 首个 PUT 偶发 400 —— 旧实现只重试一次（300ms）就把瞬态判成「钉不上」，连接
+    // 被 fail-fast 拒绝，用户看到「节点选择未生效」却明明能上网，重进一次才好。
+    // 窗口内每轮先走完整钉选+读回；若 PUT 链失败但内核真相已选中目标（store-
+    // selections 恢复 / unshift 首位默认），直接认定已生效 —— 比只信 PUT 204 更强，
+    // 且 b9「选点未生效不得标记成功」契约不变：false 只在窗口耗尽后返回。
+    const deadline = Date.now() + SELECT_CONVERGE_TIMEOUT_MS;
+    while (true) {
+      if (await this.selectNodeOnce(nodeName)) {
+        return true;
       }
-      if (!scopedCurrent() || !await this.selectNodeInGroup(groupName, smartName, scopedCurrent,
-        Math.max(0, deadline - Date.now())) || !scopedCurrent()) { return false; }
-      // Verify the root path and Smart fixed state in the same authenticated snapshot.
-      const finalJson = await this.proxiesJson();
-      if (!scopedCurrent() || finalJson === null) { return false; }
-      const finalTable = (JSON.parse(finalJson) as Record<string, Object>)['proxies'] as Record<string, Object>;
-      if (finalTable === undefined || finalTable === null) { return false; }
-      const finalSmart = finalTable[smartName] as Record<string, Object>;
-      if (finalSmart === undefined || finalSmart === null || finalSmart['type'] !== 'Smart'
-        || finalSmart['fixed'] !== '') { return false; }
-      const path = this.selectionPath(finalTable, groupName, smartName);
-      if (groupName !== smartName && path.length === 0) { return false; }
-      for (let i = 0; i < path.length; i++) {
-        const entry = finalTable[path[i].name] as Record<string, Object>;
-        const member = i + 1 < path.length ? path[i + 1].name : smartName;
-        if (entry === undefined || entry['now'] !== member) { return false; }
+      if (await this.kernelAlreadySelected(nodeName)) {
+        AppLogger.info(TAG, `selectNode: PUT path failed but kernel already routes via ${nodeName}`);
+        return true;
       }
-      return scopedCurrent();
-    } catch (e) {
-      AppLogger.warn(TAG, `restore Smart automatic selection failed: ${AppLogger.errText(e)}`);
-      return false;
+      if (Date.now() >= deadline) {
+        return false;
+      }
+      await new Promise<void>((resolve) => setTimeout(() => resolve(), SELECT_CONVERGE_INTERVAL_MS));
     }
   }
 
-  /** Select only the active primary path; service groups retain their own policies. */
-  async selectNode(nodeName: string, groupName: string = 'PROXY'): Promise<boolean> {
-    return this.selectNodeInGroup(groupName, nodeName);
+  /**
+   * 内核真相兜底（2026-10-25 扩展）：任何 **Selector** 组的 `now` 已等于目标即视为
+   * 已生效。旧实现只查 PROXY/GLOBAL —— 订阅原文接管模式下组名是机场自己起的
+   * （手动选择/🚀 节点选择...），这两个名字根本不存在，兜底恒失效。
+   */
+  private async kernelAlreadySelected(nodeName: string): Promise<boolean> {
+    const json = await this.proxiesJson();
+    if (json === null) { return false; }
+    try {
+      const parsed = JSON.parse(json) as Record<string, Object>;
+      const table = parsed['proxies'] as Record<string, Object>;
+      if (table === undefined || table === null) { return false; }
+      for (const group of Object.keys(table)) {
+        const entry = table[group] as Record<string, Object>;
+        if (entry === undefined || entry === null) { continue; }
+        if ((entry['type'] as string) !== 'Selector') { continue; }
+        if ((entry['now'] as string) === nodeName) { return true; }
+      }
+    } catch (e) { return false; }
+    return false;
   }
 
   /**
@@ -638,28 +609,10 @@ export class ClashApiService {
     // now may be a child group. Follow the selected chain, never an arbitrary
     // first leaf, so the home label and live exit describe the same route.
     const selectedPath: Set<string> = new Set<string>();
-    const hasCandidate = (name: string, visited: Set<string>): boolean => {
-      if (visited.has(name)) { return false; }
-      visited.add(name);
-      const entry = table[name] as Record<string, Object>;
-      if (entry === undefined || entry === null) { return false; }
-      if (!groupNames.has(name)) {
-        return !['Compatible', 'Reject', 'RejectDrop', 'Pass', 'PassRule'].includes(entry['type'] as string);
-      }
-      const members = entry['all'];
-      if (!Array.isArray(members)) { return false; }
-      return (members as string[]).some((member: string): boolean => hasCandidate(member, visited));
-    };
-    if (groupEntry['type'] === 'Smart' && !out.members.includes(out.now)) { out.now = out.group; }
     while (groupNames.has(out.now) && !selectedPath.has(out.now)) {
       selectedPath.add(out.now);
       const child = table[out.now] as Record<string, Object>;
-      const next = typeof child['now'] === 'string' ? child['now'] as string : '';
-      if (child['type'] === 'Smart' && (!Array.isArray(child['all']) || !(child['all'] as string[]).includes(next))) {
-        out.dynamic = hasCandidate(out.now, new Set<string>());
-        break;
-      }
-      out.now = next;
+      out.now = typeof child['now'] === 'string' ? child['now'] as string : '';
     }
     for (const leaf of out.leafMembers) {
       if (leaf === out.now) { out.nowIsLeaf = true; break; }
@@ -741,7 +694,128 @@ export class ClashApiService {
       return null;
     }
     AppLogger.warn(TAG, `kernel fallback: pick "${target}" from group "${groupName}"`);
-    return (await this.selectNodeInGroup(named === undefined ? 'GLOBAL' : groupName, target)) ? target : null;
+    return (await this.selectNode(target)) ? target : null;
+  }
+
+  private async selectNodeOnce(nodeName: string): Promise<boolean> {
+    const json = await this.proxiesJson();
+    if (json === null) { return false; }
+    let table: Record<string, Object>;
+    try {
+      const parsed = JSON.parse(json) as Record<string, Object>;
+      table = parsed['proxies'] as Record<string, Object>;
+      if (table === undefined || table === null || table[nodeName] === undefined) { return false; }
+    } catch (e) { return false; }
+    // 只把 **Selector** hop 记入待钉清单；URLTest/Fallback/Smart 是策略组（内核按
+    // 延迟/评分自动切换，PUT 必 400），视为直通 —— 0.6.4 真机定案：机场组结构下
+    // 节点常只挂在自动组下，旧实现整链 PUT 永久失败 → 「节点选择未生效」。
+    const expected: Map<string, string> = new Map<string, string>();
+    let reachedViaAutoOnly = false;
+    for (const group of Object.keys(table)) {
+      const path = this.selectionPath(table, group, nodeName, []);
+      if (path.length === 0) { continue; }
+      let hasSelector = false;
+      // Pin leaves before their parents. A successful unrelated group or GLOBAL
+      // must never hide a failure in a rule-facing selector.
+      for (let i = path.length - 1; i >= 0; i--) {
+        const hop = path[i];
+        if (hop.type !== 'Selector') { continue; }
+        hasSelector = true;
+        const member = i + 1 < path.length ? path[i + 1].name : nodeName;
+        expected.set(hop.name, member);
+      }
+      if (path.length > 0 && !hasSelector) { reachedViaAutoOnly = true; }
+    }
+    if (expected.size === 0) {
+      if (reachedViaAutoOnly) {
+        // 节点只存在于策略组内：没有可钉的 Selector，内核按组策略自动调度 ——
+        // 这不是失败，诚实返回成功（连接可用性由组自身健康度保证）。
+        AppLogger.info(TAG, `selectNode: ${nodeName} only in policy groups; kernel auto-manages`);
+        return true;
+      }
+      return false;
+    }
+    // GLOBAL 必须与其他 Selector 一起钉选：mihomo 切到 global 模式后实际走 GLOBAL。
+    // 如果这里因为还存在其他 Selector 就删掉 GLOBAL，用户先选节点再切全局时 GLOBAL
+    // 会保留旧成员（甚至 DIRECT），表现为全局模式不生效。GLOBAL PUT 失败仍按下方逻辑
+    // 尽力而为，但只要组存在就必须尝试更新并在读回阶段确认。
+    for (const pair of expected) {
+      const group = pair[0];
+      const member = pair[1];
+      const ok = await this.selectInGroup(group, member);
+      if (!ok && group !== 'GLOBAL') { return false; }
+    }
+    const afterJson = await this.proxiesJson();
+    if (afterJson === null) { return false; }
+    try {
+      const parsed = JSON.parse(afterJson) as Record<string, Object>;
+      const after = parsed['proxies'] as Record<string, Object>;
+      for (const pair of expected) {
+        const entry = after[pair[0]] as Record<string, Object>;
+        if (entry === undefined || entry['now'] !== pair[1]) { return false; }
+      }
+    } catch (e) { return false; }
+    return true;
+  }
+
+  /**
+   * 从 `/proxies` 里找出**包含该节点**的组名，顺序：PROXY → 非 GLOBAL → GLOBAL。
+   * 返回空数组表示拿不到快照（调用方退回旧路径）。
+   */
+  private async groupsContaining(nodeName: string): Promise<string[]> {
+    const json = await this.proxiesJson();
+    if (json === null) {
+      return [];
+    }
+    const out: string[] = [];
+    try {
+      const parsed = JSON.parse(json) as Record<string, Object>;
+      const proxies = parsed['proxies'];
+      if (proxies === undefined || proxies === null) {
+        return [];
+      }
+      const table = proxies as Record<string, Object>;
+      const head: string[] = [];
+      const tail: string[] = [];
+      const names = Object.keys(table);
+      for (const name of names) {
+        const entry = table[name] as Record<string, Object>;
+        if (entry === null || entry === undefined) {
+          continue;
+        }
+        const all = entry['all'];
+        if (!Array.isArray(all)) {
+          continue;
+        }
+        const members = all as Object[];
+        let hit = false;
+        for (const member of members) {
+          if (typeof member === 'string' && member === nodeName) {
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) {
+          continue;
+        }
+        if (name === 'PROXY') {
+          head.push(name);
+        } else if (name === 'GLOBAL') {
+          tail.push(name);
+        } else {
+          head.push(name);
+        }
+      }
+      for (const name of head) {
+        out.push(name);
+      }
+      for (const name of tail) {
+        out.push(name);
+      }
+    } catch (e) {
+      return [];
+    }
+    return out;
   }
 
   /**
@@ -760,8 +834,7 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 1500,
         readTimeout: 2000,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       if (resp.responseCode !== 200 || typeof resp.result !== 'string') {
         return null;
@@ -780,7 +853,7 @@ export class ClashApiService {
    * 内核完整目录：合并 `GET /proxies` 与 `GET /providers/proxies`。
    *
    * FlClash 的节点/分组一律来自内核，App 不持有清单；TunBox 走同一份内核数据源，
-   * 由 `commons/tunbox/CoreCatalog` 解析成组/节点模型。
+   * 由 `commons/flclash/CoreCatalog` 解析成组/节点模型。
    *
    * 返回 null = 通道不可用（连接被拒 / 401 / 传输失败），调用方按「目录不可用」处理，
    * 绝不能当成「没有节点」。
@@ -795,8 +868,7 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2500,
         readTimeout: 6000,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       if (resp.responseCode !== 200) {
         return null;
@@ -848,18 +920,12 @@ export class ClashApiService {
               const proxy = value as Record<string, Object>;
               const name = proxy['name'];
               if (typeof name !== 'string' || name.length === 0 || typeof proxy['type'] !== 'string') { continue; }
-              if (occupied.has(name)) {
-                const existing = table[name] as Record<string, Object>;
-                if (existing !== null && typeof existing === 'object'
-                  && existing['provider-name'] === providerName) {
-                  owners.set(name, providerName);
-                }
-                continue;
-              }
+              if (occupied.has(name)) { continue; }
               table[name] = proxy;
               occupied.add(name);
               owners.set(name, providerName);
             }
+            AppLogger.info(TAG, `provider ${providerName}: nodes=${proxies.length}`);
           }
         }
       } catch (e) {
@@ -880,8 +946,7 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2500,
         readTimeout: 4000,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       if (resp.responseCode !== 200) { return null; }
       if (typeof resp.result === 'string') { return resp.result as string; }
@@ -928,8 +993,7 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2500,
         readTimeout: 6000,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       if (resp.responseCode !== 200) {
         AppLogger.warn(TAG, `testableProxyNames non-200: code=${resp.responseCode}`);
@@ -988,8 +1052,7 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2500,
         readTimeout: 6000,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       if (resp.responseCode !== 200) {
         AppLogger.warn(TAG, `proxyTableNames non-200: code=${resp.responseCode}`);
@@ -1033,8 +1096,7 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2500,
         readTimeout: 6000,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       if (resp.responseCode !== 200) {
         return null;
@@ -1107,8 +1169,7 @@ export class ClashApiService {
         extraData: JSON.stringify(payload),
         connectTimeout: 3000,
         readTimeout: 3000,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       return resp.responseCode === 204 || resp.responseCode === 200;
     } catch (e) {
@@ -1132,8 +1193,7 @@ export class ClashApiService {
         extraData: JSON.stringify(payload),
         connectTimeout: 3000,
         readTimeout: 3000,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       return resp.responseCode === 204 || resp.responseCode === 200;
     } catch (e) {
@@ -1179,8 +1239,7 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: timeoutMs,
         readTimeout: timeoutMs,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       out.reachable = true;
       out.httpCode = resp.responseCode;
@@ -1223,7 +1282,7 @@ export class ClashApiService {
     const endpoint = new LatencyKernelEndpoint();
     endpoint.baseUrl = this.baseUrl();
     endpoint.secret = this.secret;
-    // provider 成员同直测 /proxies（FlClash 无 provider 专属特例），此处不设 providerName。
+    endpoint.providerName = this.providerForProxy(nodeName);
     const transport = new ClashApiDelayTransport(this);
     // => 测速内核（commons/latency/LatencyProbe.ets）：**一次请求**语义 +
     //    单一失败分类表 + **完整失败响应体**进日志 + DNS 预检短路，
@@ -1285,8 +1344,7 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: outerTimeoutMs,
         readTimeout: outerTimeoutMs,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       out.httpCode = resp.responseCode;
       let body: string = '';
@@ -1395,8 +1453,7 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2000,
         readTimeout: 2000,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       let body: string = '';
       if (typeof resp.result === 'string') {
@@ -1459,8 +1516,7 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2000,
         readTimeout: 3000,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       if (resp.responseCode !== 200) {
         return null;
@@ -1539,8 +1595,7 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2000,
         readTimeout: 2000,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       return resp.responseCode >= 200 && resp.responseCode < 300;
     } catch (e) {
@@ -1560,8 +1615,7 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2000,
         readTimeout: 2000,
-        usingCache: false,
-        usingProxy: false
+        usingCache: false
       });
       return resp.responseCode >= 200 && resp.responseCode < 300;
     } catch (e) {

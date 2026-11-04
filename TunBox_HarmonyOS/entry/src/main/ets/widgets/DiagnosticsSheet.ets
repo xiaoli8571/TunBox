@@ -12,7 +12,6 @@
  *   - 「复制脱敏报告」：复用既有 LogRedactor 脱敏能力 + AppLogger 已脱敏日志
  */
 import { Ui } from '../theme/UiTokens';
-import { TunBoxColors, TunBoxGeometry, TunBoxGlass, TunBoxMotion } from '../theme/TunBoxTokens';
 import { AppDiagnostics } from '../commons/models/PublicIpInfo';
 import { AppLogger, LogRedactor } from '../commons/utils/AppLogger';
 import { promptAction } from '@kit.ArkUI';
@@ -347,7 +346,7 @@ export struct DiagnosticsSheet {
     if (status === HealthStatus.FAIL) {
       return Ui.error;
     }
-    return Ui.textTertiaryFor(this.themeRevision);
+    return Ui.textTertiary;
   }
 
   private overallLabel(): Resource {
@@ -386,22 +385,22 @@ export struct DiagnosticsSheet {
         Text($r('app.string.diagnostics_title'))
           .fontSize(17)
           .fontWeight(FontWeight.Bold)
-          .fontColor(Ui.textPrimaryFor(this.themeRevision))
+          .fontColor(Ui.textPrimary)
         Blank()
         Text($r('app.string.diagnostics_refresh'))
           .fontSize(14)
-          .fontColor(Ui.primaryFor(this.themeRevision))
+          .fontColor(Ui.primary)
           .onClick(() => this.onRefresh())
         Text($r('app.string.diagnostics_close'))
           .fontSize(14)
-          .fontColor(Ui.textSecondaryFor(this.themeRevision))
+          .fontColor(Ui.textSecondary)
           .onClick(() => this.onClose())
           .padding({ left: 16 })
       }
       .width('100%')
 
       Row() {
-        Text($r('app.string.diagnostics_core_running')).fontSize(14).fontColor(Ui.textSecondaryFor(this.themeRevision)).layoutWeight(1)
+        Text($r('app.string.diagnostics_core_running')).fontSize(14).fontColor(Ui.textSecondary).layoutWeight(1)
         Text(this.diag !== null && this.diag.coreRunning
           ? $r('app.string.diagnostics_core_ok') : $r('app.string.diagnostics_core_stopped'))
           .fontSize(14)
@@ -409,7 +408,7 @@ export struct DiagnosticsSheet {
       }.width('100%')
 
       Row() {
-        Text($r('app.string.diagnostics_vpn_active')).fontSize(14).fontColor(Ui.textSecondaryFor(this.themeRevision)).layoutWeight(1)
+        Text($r('app.string.diagnostics_vpn_active')).fontSize(14).fontColor(Ui.textSecondary).layoutWeight(1)
         Text(this.diag !== null && this.diag.vpnActive
           ? $r('app.string.diagnostics_vpn_on') : $r('app.string.diagnostics_vpn_off'))
           .fontSize(14)
@@ -417,7 +416,7 @@ export struct DiagnosticsSheet {
       }.width('100%')
 
       Row() {
-        Text($r('app.string.diagnostics_clash_api')).fontSize(14).fontColor(Ui.textSecondaryFor(this.themeRevision)).layoutWeight(1)
+        Text($r('app.string.diagnostics_clash_api')).fontSize(14).fontColor(Ui.textSecondary).layoutWeight(1)
         Text(this.diag !== null && this.diag.clashApiReachable
           ? $r('app.string.diagnostics_api_reachable', this.diag.clashApiPort)
           : $r('app.string.diagnostics_api_unreachable'))
@@ -426,9 +425,9 @@ export struct DiagnosticsSheet {
       }.width('100%')
 
       Row() {
-        Text($r('app.string.diagnostics_uptime')).fontSize(14).fontColor(Ui.textSecondaryFor(this.themeRevision)).layoutWeight(1)
+        Text($r('app.string.diagnostics_uptime')).fontSize(14).fontColor(Ui.textSecondary).layoutWeight(1)
         Text(`${this.diag !== null ? this.diag.uptimeSeconds : 0}s`)
-          .fontSize(14).fontColor(Ui.textPrimaryFor(this.themeRevision))
+          .fontSize(14).fontColor(Ui.textPrimary)
       }.width('100%')
 
       if (this.diag !== null && this.diag.lastError.length > 0) {
@@ -443,7 +442,7 @@ export struct DiagnosticsSheet {
       // ── 链路健康自检 ──
       Row() {
         Text($r('app.string.diagnostics_health_title'))
-          .fontSize(14).fontWeight(FontWeight.Medium).fontColor(Ui.textPrimaryFor(this.themeRevision))
+          .fontSize(14).fontWeight(FontWeight.Medium).fontColor(Ui.textPrimary)
         if (this.hasReport) {
           Text(this.overallLabel())
             .fontSize(12)
@@ -455,13 +454,14 @@ export struct DiagnosticsSheet {
           ? $r('app.string.diagnostics_health_running')
           : $r('app.string.diagnostics_health_run_now'))
           .fontSize(13)
-          .fontColor(this.running ? Ui.textTertiaryFor(this.themeRevision) : Ui.primaryFor(this.themeRevision))
+          .fontColor(this.running ? Ui.textTertiary : Ui.primary)
           .padding({ left: 8, right: 8, top: 4, bottom: 4 })
           .borderRadius(10)
-          // 面板本身已经是玻璃：里面的小按钮只用一层淡填充，不再各自开一层背板模糊
-          // （玻璃上再叠玻璃没有可折射的内容，只多一个离屏图层）。
-          .backgroundColor(TunBoxColors.chipBg(this.themeRevision))
-          .clickEffect(TunBoxMotion.pressControl())
+          .backgroundColor(Ui.surfaceTranslucent(this.themeRevision))
+          .backgroundBlurStyle(BlurStyle.COMPONENT_THICK, {
+            colorMode: ThemeColorMode.SYSTEM, adaptiveColor: AdaptiveColor.DEFAULT
+          })
+          .backgroundEffect({ radius: Ui.glassControlBlurRadius, saturation: Ui.glassControlSaturation, brightness: Ui.glassControlBrightness })
           .borderWidth(1)
           .borderColor(Ui.glassEdge(this.themeRevision))
           .onClick(() => {
@@ -471,7 +471,7 @@ export struct DiagnosticsSheet {
           })
         Text($r('app.string.diagnostics_health_copy_report'))
           .fontSize(13)
-          .fontColor(Ui.textBlueFor(this.themeRevision))
+          .fontColor(Ui.textBlue)
           .padding({ left: 8, right: 8, top: 4, bottom: 4 })
           .onClick(() => this.copyReport())
       }
@@ -480,31 +480,31 @@ export struct DiagnosticsSheet {
       if (this.hasReport) {
         Row() {
           Text($r('app.string.diagnostics_health_counts', this.passCount, this.failCount, this.skipCount))
-            .fontSize(12).fontColor(Ui.textSecondaryFor(this.themeRevision)).layoutWeight(1)
+            .fontSize(12).fontColor(Ui.textSecondary).layoutWeight(1)
           Text($r('app.string.diagnostics_health_repair_steps'))
-            .fontSize(12).fontColor(Ui.textSecondaryFor(this.themeRevision))
+            .fontSize(12).fontColor(Ui.textSecondary)
           Text(this.repairCount > 0 ? `${this.repairCount}` : $r('app.string.diagnostics_health_repair_none'))
-            .fontSize(12).fontColor(Ui.textPrimaryFor(this.themeRevision)).padding({ left: 6 })
+            .fontSize(12).fontColor(Ui.textPrimary).padding({ left: 6 })
         }.width('100%')
       } else {
         Text($r('app.string.diagnostics_health_not_run'))
-          .fontSize(12).fontColor(Ui.textTertiaryFor(this.themeRevision)).width('100%')
+          .fontSize(12).fontColor(Ui.textTertiary).width('100%')
       }
 
       Row({ space: 12 }) {
         Row({ space: 4 }) {
-          Text($r('app.string.diagnostics_health_network')).fontSize(11).fontColor(Ui.textTertiaryFor(this.themeRevision))
-          Text(this.netType.length > 0 ? this.netType : '-').fontSize(11).fontColor(Ui.textSecondaryFor(this.themeRevision))
+          Text($r('app.string.diagnostics_health_network')).fontSize(11).fontColor(Ui.textTertiary)
+          Text(this.netType.length > 0 ? this.netType : '-').fontSize(11).fontColor(Ui.textSecondary)
         }
         Row({ space: 4 }) {
-          Text($r('app.string.diagnostics_health_generation')).fontSize(11).fontColor(Ui.textTertiaryFor(this.themeRevision))
-          Text(`${this.generation}`).fontSize(11).fontColor(Ui.textSecondaryFor(this.themeRevision))
+          Text($r('app.string.diagnostics_health_generation')).fontSize(11).fontColor(Ui.textTertiary)
+          Text(`${this.generation}`).fontSize(11).fontColor(Ui.textSecondary)
         }
         Row({ space: 4 }) {
-          Text($r('app.string.diagnostics_health_reconnect')).fontSize(11).fontColor(Ui.textTertiaryFor(this.themeRevision))
+          Text($r('app.string.diagnostics_health_reconnect')).fontSize(11).fontColor(Ui.textTertiary)
           Text(this.reconnectLabel())
             .fontSize(11)
-            .fontColor(this.reconnectActive || this.reconnectConnecting ? Ui.warning : Ui.textSecondaryFor(this.themeRevision))
+            .fontColor(this.reconnectActive || this.reconnectConnecting ? Ui.warning : Ui.textSecondary)
         }
       }
       .width('100%')
@@ -520,13 +520,13 @@ export struct DiagnosticsSheet {
                     .fontColor(this.statusColor(item.status))
                     .constraintSize({ minWidth: 30 })
                   Text(item.label)
-                    .fontSize(12).fontColor(Ui.textPrimaryFor(this.themeRevision)).layoutWeight(1).maxLines(1)
+                    .fontSize(12).fontColor(Ui.textPrimary).layoutWeight(1).maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                   Text(`${item.durationMs}ms`)
-                    .fontSize(10).fontColor(Ui.textTertiaryFor(this.themeRevision))
+                    .fontSize(10).fontColor(Ui.textTertiary)
                 }.width('100%')
                 Text(item.detail.length > 0 ? item.detail : item.advice)
-                  .fontSize(10).fontColor(Ui.textSecondaryFor(this.themeRevision)).width('100%').maxLines(2)
+                  .fontSize(10).fontColor(Ui.textSecondary).width('100%').maxLines(2)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
               }
               .width('100%')
@@ -546,27 +546,27 @@ export struct DiagnosticsSheet {
         Text($r('app.string.diagnostics_log_title'))
           .fontSize(14)
           .fontWeight(FontWeight.Medium)
-          .fontColor(Ui.textPrimaryFor(this.themeRevision))
+          .fontColor(Ui.textPrimary)
         Blank()
         Text('运行日志')
           .fontSize(12)
           .fontWeight(this.logTab === LogTab.APP ? FontWeight.Bold : FontWeight.Normal)
-          .fontColor(this.logTab === LogTab.APP ? Ui.primaryFor(this.themeRevision) : Ui.textSecondaryFor(this.themeRevision))
+          .fontColor(this.logTab === LogTab.APP ? Ui.primary : Ui.textSecondary)
           .padding({ left: 10, right: 10, top: 4, bottom: 4 })
           .borderRadius(10)
           .backgroundColor(this.logTab === LogTab.APP ? Ui.selectedBackground(this.themeRevision) : Color.Transparent)
           .borderWidth(1)
-          .borderColor(this.logTab === LogTab.APP ? Ui.primaryFor(this.themeRevision) : Ui.border)
+          .borderColor(this.logTab === LogTab.APP ? Ui.primary : Ui.border)
           .onClick(() => this.switchLogTab(LogTab.APP))
         Text('内核日志')
           .fontSize(12)
           .fontWeight(this.logTab === LogTab.CORE ? FontWeight.Bold : FontWeight.Normal)
-          .fontColor(this.logTab === LogTab.CORE ? Ui.primaryFor(this.themeRevision) : Ui.textSecondaryFor(this.themeRevision))
+          .fontColor(this.logTab === LogTab.CORE ? Ui.primary : Ui.textSecondary)
           .padding({ left: 10, right: 10, top: 4, bottom: 4 })
           .borderRadius(10)
           .backgroundColor(this.logTab === LogTab.CORE ? Ui.selectedBackground(this.themeRevision) : Color.Transparent)
           .borderWidth(1)
-          .borderColor(this.logTab === LogTab.CORE ? Ui.primaryFor(this.themeRevision) : Ui.border)
+          .borderColor(this.logTab === LogTab.CORE ? Ui.primary : Ui.border)
           .onClick(() => this.switchLogTab(LogTab.CORE))
       }
       .width('100%')
@@ -578,7 +578,7 @@ export struct DiagnosticsSheet {
               Text(line)
                 .fontSize(11)
                 .fontFamily('monospace')
-                .fontColor(Ui.textSecondaryFor(this.themeRevision))
+                .fontColor(Ui.textSecondary)
                 .width('100%')
                 .padding({ top: 1, bottom: 1 })
             }
@@ -593,18 +593,18 @@ export struct DiagnosticsSheet {
               : (this.coreStreamState === 'connecting' ? '● 连接中…' : '● 未连接'))
               .fontSize(10)
               .fontColor(this.coreStreamState === 'open' ? Ui.success
-                : (this.coreStreamState === 'connecting' ? Ui.warning : Ui.textTertiaryFor(this.themeRevision)))
+                : (this.coreStreamState === 'connecting' ? Ui.warning : Ui.textTertiary))
             Blank()
             ForEach(CORE_LOG_LEVELS, (lv: string) => {
               Text(lv)
                 .fontSize(10)
                 .fontWeight(this.coreLevelFilter === lv ? FontWeight.Bold : FontWeight.Normal)
-                .fontColor(this.coreLevelFilter === lv ? Ui.primaryFor(this.themeRevision) : Ui.textTertiaryFor(this.themeRevision))
+                .fontColor(this.coreLevelFilter === lv ? Ui.primary : Ui.textTertiary)
                 .padding({ left: 6, right: 6, top: 2, bottom: 2 })
                 .borderRadius(8)
                 .backgroundColor(this.coreLevelFilter === lv ? Ui.selectedBackground(this.themeRevision) : Color.Transparent)
                 .borderWidth(1)
-                .borderColor(this.coreLevelFilter === lv ? Ui.primaryFor(this.themeRevision) : Ui.border)
+                .borderColor(this.coreLevelFilter === lv ? Ui.primary : Ui.border)
                 .onClick(() => {
                   this.coreLevelFilter = lv;
                 })
@@ -626,7 +626,7 @@ export struct DiagnosticsSheet {
               ? '暂无匹配日志。产生流量后此处会实时滚动内核日志（warning 级别优先出现）。'
               : '内核日志流未连接：连接 VPN 后打开本面板即可实时查看。')
               .fontSize(11)
-              .fontColor(Ui.textTertiaryFor(this.themeRevision))
+              .fontColor(Ui.textTertiary)
               .width('100%')
               .padding(8)
           } else {
@@ -637,12 +637,12 @@ export struct DiagnosticsSheet {
                     Text(line.level)
                       .fontSize(9)
                       .fontColor(line.level === 'error' ? Ui.error
-                        : (line.level === 'warning' ? Ui.warning : Ui.textTertiaryFor(this.themeRevision)))
+                        : (line.level === 'warning' ? Ui.warning : Ui.textTertiary))
                       .constraintSize({ minWidth: 44 })
                     Text(line.text)
                       .fontSize(10.5)
                       .fontFamily('monospace')
-                      .fontColor(Ui.textSecondaryFor(this.themeRevision))
+                      .fontColor(Ui.textSecondary)
                       .layoutWeight(1)
                   }.width('100%').padding({ top: 1, bottom: 1 })
                 }
@@ -657,22 +657,18 @@ export struct DiagnosticsSheet {
       }
     }
     .padding(20)
-    // ── 玻璃材质（2026-11-11 与底栏同一套口径，见 TunBoxGlass）──
-    // 之前这里叠了三层：半透明填充（浅色 82% 白）+ `backgroundBlurStyle(COMPONENT_THICK)` +
-    // `backgroundEffect`。COMPONENT_THICK 自带一层近乎不透明的填充，把后面的模糊与饱和度
-    // 提升整个盖掉 —— 所以这块弹层实际是一张实心板，和旁边的底栏不是同一种材质。
-    // 现在只留一层 `backgroundEffect`：背后内容被模糊并提饱和度，再压一层能保证小字
-    // 对比度的染色（面板里是密集的 10~13fp 日志，染色不能像底栏那么薄）。
-    .backgroundEffect({
-      radius: TunBoxGlass.BLUR_SHEET,
-      saturation: TunBoxGlass.saturation(this.themeRevision),
-      brightness: TunBoxGlass.brightness(this.themeRevision),
-      color: TunBoxColors.sheetGlassTint(this.themeRevision)
+    .backgroundColor(Ui.surfaceTranslucent(this.themeRevision))
+    .backgroundBlurStyle(BlurStyle.COMPONENT_THICK, {
+      colorMode: ThemeColorMode.SYSTEM, adaptiveColor: AdaptiveColor.DEFAULT
     })
-    // 上沿受光棱线：与底栏镜面高光同一组颜色
+    .backgroundEffect({
+      radius: Ui.glassBlurRadius,
+      saturation: Ui.glassSaturationSoft,
+      brightness: Ui.glassBrightnessSoft
+    })
     .borderWidth({ top: 1 })
-    .borderColor(TunBoxGlass.rimLight(this.themeRevision))
+    .borderColor(Ui.glassEdge(this.themeRevision))
     .shadow({ radius: 32, color: Ui.shadow, offsetY: -10 })
-    .borderRadius({ topLeft: TunBoxGeometry.cardRadius, topRight: TunBoxGeometry.cardRadius })
+    .borderRadius({ topLeft: 20, topRight: 20 })
   }
 }

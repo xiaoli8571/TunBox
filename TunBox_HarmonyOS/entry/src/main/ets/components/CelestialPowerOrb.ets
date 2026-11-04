@@ -35,7 +35,7 @@
 import { curves } from '@kit.ArkUI';
 import { UnifiedScheduler } from '../commons/services/UnifiedScheduler';
 import { vibrator } from '@kit.SensorServiceKit';
-import { TunBoxColors, TunBoxGeometry, TunBoxGlass } from '../theme/TunBoxTokens';
+import { TunBoxColors, TunBoxGeometry } from '../theme/TunBoxTokens';
 import { ThemeService } from '../theme/ThemeService';
 import { OrbLayout } from './CelestialOrbLayout';
 
@@ -96,8 +96,7 @@ const ARC_IP_SPAN_MAX_DEG = 180;
 
 @Component
 export struct CelestialPowerOrb {
-  /** 仅用于按钮展示；父页面可提前点亮，不向真实连接状态反写。 */
-  @Prop @Watch('onConnectionChanged') isConnected: boolean = false;
+  @Link @Watch('onConnectionChanged') isConnected: boolean;
   @Prop isConnecting: boolean = false;
   /** 当前节点名：显示在启动按钮内部（空则显示占位，同旧 StatusRing 行为） */
   @Prop nodeName: string = '';
@@ -216,7 +215,7 @@ export struct CelestialPowerOrb {
         Text(ch)
           .fontSize(this.arcFontSize(this.ipChars().length))
           .fontFamily('monospace')
-          .fontColor(TunBoxColors.textSecondaryFor(this.themeRevision))
+          .fontColor(TunBoxColors.textSecondary)
           .rotate({ angle: this.arcAngleDeg(idx, this.ipChars().length) - 90 })
           .position({ x: this.arcPosX(idx, this.ipChars().length), y: this.arcPosY(idx, this.ipChars().length) })
       }, (ch: string, idx: number) => `${this.ipText.length}:${idx}:${ch}`)
@@ -276,9 +275,13 @@ export struct CelestialPowerOrb {
     return ThemeService.isDark() ? '#3B82F6' : '#0A59F7';
   }
 
+  private greenHex(): string {
+    return ThemeService.isDark() ? '#10B981' : '#00BA66';
+  }
+
   /** 当前强调色：连接态转翡翠绿，其余品牌蓝 */
   private accent(): ResourceColor {
-    return this.isConnected ? TunBoxColors.success : TunBoxColors.primaryFor(this.themeRevision);
+    return this.isConnected ? TunBoxColors.success : TunBoxColors.primary;
   }
 
   // ── 文案状态机 ──
@@ -609,11 +612,7 @@ export struct CelestialPowerOrb {
           .height(this.discSize)
           .borderRadius(this.discSize / 2)
           .backgroundEffect({
-            radius: TunBoxGlass.BLUR_ORB,
-            // 与底栏同一组饱和度/亮度：圆盘背后是呼吸光晕，把它的颜色「吸」上来才像玻璃，
-            // 只模糊不提饱和度的话，盘面是一片发灰的雾。
-            saturation: TunBoxGlass.saturation(this.themeRevision),
-            brightness: TunBoxGlass.brightness(this.themeRevision),
+            radius: 40,
             // 2026-10-21 二次收敛：绿色只留在**最内圈**（电源徽标小圆），
             // 盘面保持原玻璃色，避免整个按钮泛绿。
             color: ThemeService.isDark() ? 'rgba(30, 41, 66, 0.55)' : 'rgba(255, 255, 255, 0.52)'
@@ -681,12 +680,12 @@ export struct CelestialPowerOrb {
           Text(this.titleText())
             .fontSize(18)
             .fontWeight(FontWeight.Bold)
-            .fontColor(TunBoxColors.textPrimaryFor(this.themeRevision))
+            .fontColor(TunBoxColors.textPrimary)
             .maxLines(1)
           // 当前节点名（按钮内部，原 StatusRing 位置语义）
           Text(this.nodeName.length > 0 ? this.nodeName : '暂无可用节点')
             .fontSize(12)
-            .fontColor(TunBoxColors.textMutedFor(this.themeRevision))
+            .fontColor(TunBoxColors.textMuted)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .constraintSize({ maxWidth: this.discSize - 40 })
