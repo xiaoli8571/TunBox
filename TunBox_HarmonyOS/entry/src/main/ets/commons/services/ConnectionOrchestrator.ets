@@ -524,6 +524,14 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private pendingProfileId: string = '';
   private pendingProfileRevision: string = '';
   private appliedProfileRevision: string = '';
+  /**
+   * 「内核接受了一份配置」的序号：隧道起核 / 热重载 / 测速核就绪 / 热重载回滚各 +1。
+   *
+   * 供界面判断「内核节点目录是否可能已变」。只看 profile id 与出口名不够：同一份订阅
+   * 刷新后热重载、或只改规则的热重载，id 与出口名都不变，但内核里的节点与各组的当前
+   * 选择已经换了一批。
+   */
+  private kernelConfigSeqValue: number = 0;
   private recoveryAttempts: number = 0; // 内核恢复退避计数（对应 core_recovery_policy）
   private lastNodeName: string = '';
 
@@ -1359,6 +1367,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       if (!this.isRuleSessionCurrent(seq, generation)) { return false; }
       if (!pinned) {
         const restored = await this.api.reloadFromPath(rollbackPath);
+        // 回滚成功同样是「内核换了一份配置」（暂存配置已被它加载过，各组选择已重置）。
+        if (restored) { this.kernelConfigSeqValue++; }
         if (!this.isRuleSessionCurrent(seq, generation)) { return false; }
         if (restored) { await this.api.selectNode(this.lastNodeName, this.kernelSelection.groupName()); }
         AppLogger.warn(TAG, `[hot-reload] selection failed; rollback accepted=${restored}`);
@@ -1450,6 +1460,11 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return this.appliedProfileId;
   }
 
+  /** 内核接受配置的序号（见 `kernelConfigSeqValue`）；只增不减，变了说明节点目录可能已变。 */
+  kernelConfigSeq(): number {
+    return this.kernelConfigSeqValue;
+  }
+
   /**
    * 内核确认配置生效时调用（connect readiness / reloadFromPath 成功 / 测速核 ready）。
    *
@@ -1458,6 +1473,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    * （用户实锤：来回切订阅后节点串到别的订阅下面）。
    */
   private confirmProfileApplied(stage: string): void {
+    // 先记序号再判空：内核已经换了配置这件事，不取决于我们手里有没有待确认的 profile id。
+    this.kernelConfigSeqValue++;
     if (this.pendingProfileId.length === 0) {
       return;
     }

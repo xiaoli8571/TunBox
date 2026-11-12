@@ -684,9 +684,15 @@ export struct SubscriptionSection {
   private nodeSetBound: boolean = false;
   private readonly orchListener: () => void = (): void => {
     this.reload();
-    this.refreshCoreCatalog();
+    this.syncCoreCatalog();
   };
   private orchBound: boolean = false;
+  /** 最近一次**成功落地**的内核目录对应的变化戳（见 `coreCatalogStamp`）；空串 = 还没落地过。 */
+  private coreCatalogSyncedStamp: string = '';
+  /** 正在拉取的那一戳；空串 = 没有在途拉取。 */
+  private coreCatalogPendingStamp: string = '';
+  /** 上次渲染所依据的共享快照时间（别处刷新了快照时用它发现并重绘）。 */
+  private coreCatalogSeenAt: number = 0;
 
   aboutToAppear(): void {
     this.profileRevisions.clear();
@@ -703,7 +709,7 @@ export struct SubscriptionSection {
       ConnectionOrchestrator.instance().addListener(this.orchListener);
     }
     this.reload();
-    this.refreshCoreCatalog();
+    this.syncCoreCatalog();
     this.measureStatusBar();
     if (this.subs.length === 0) {
       // 冷启动时订阅 hydrate 可能还没完成：补两次重载。句柄要留着 —— 组件在这 1.6s 内
@@ -732,6 +738,8 @@ export struct SubscriptionSection {
       this.orchBound = false;
       ConnectionOrchestrator.instance().removeListener(this.orchListener);
     }
+    // 让在途拉取的结果作废（组件已销毁，不能再写状态）。
+    this.coreCatalogPendingStamp = '';
   }
 
   /** 取系统状态栏高度（px → vp），失败保持默认 24vp */
@@ -906,17 +914,74 @@ export struct SubscriptionSection {
    * 内核对不上当前选择时不刷新：快照保持旧戳，`coreCatalogFor` 判假，UI 自动退回
    * 「本订阅本地节点」这条已经写好且绝对隔离的分支。
    */
-  private async refreshCoreCatalog(): Promise<void> {
+  private async refreshCoreCatalog(): Promise<boolean> {
     const orch: ConnectionOrchestrator = ConnectionOrchestrator.instance();
     if (orch.state !== ConnState.CONNECTED && orch.state !== ConnState.CONNECTING) {
-      return;
+      // 没有可问的内核：不拉，旧快照原样保留（它的归属戳自己会挡住别的订阅）。
+      return true;
     }
     const appliedId: string = orch.appliedProfile();
     const profileId: string = appliedId.length > 0 ? appliedId : ProfileRepository.currentId();
     const model = await CoreCatalogService.refresh(orch.api, false, profileId);
-    if (model !== null) {
-      this.coreRevision = this.coreRevision + 1;
+    if (model === null) {
+      return false;
     }
+    this.coreCatalogSeenAt = CoreCatalogService.fetchedAtMs();
+    this.coreRevision = this.coreRevision + 1;
+    return true;
+  }
+
+  /**
+   * 「内核节点目录可能已变」的变化戳：连接状态、内核实例、生效的订阅、内核接受配置的
+   * 序号、当前出口，任一变化即视为可能已变。全部是内存读取，不碰内核。
+   */
+  private coreCatalogStamp(): string {
+    const orch: ConnectionOrchestrator = ConnectionOrchestrator.instance();
+    return `${orch.state}|${orch.startedAt}|${orch.appliedProfile()}|${ProfileRepository.currentId()}`
+      + `|${orch.kernelConfigSeq()}|${orch.connectionTargetLabel()}`;
+  }
+
+  /**
+   * 编排器通知的统一入口：**只在节点数据真的可能变了**时才去拉内核目录。
+   *
+   * 2026-11-12 真机取证：编排器的流量轮询每 2 秒成功一次就 `notify()` 一次，而这里原来
+   * 每次通知都无条件刷新目录 —— 连接期间每 2 秒 `GET /proxies` + `GET /providers/proxies`、
+   * 两次 JSON 解析、一次序列化、再解析成模型，并逐 provider 打一行日志；`app.log` 约
+   * 30 分钟写满 1MB，三个轮转文件里 99% 是 `provider X: nodes=N`。
+   *
+   * 现在按变化戳去重：戳没变就不拉。戳只在**拉取成功后**才记为已同步，所以内核还没
+   * 就绪、或本次拉取被别处的刷新顶掉时，下一次通知会重试，不会停在旧目录上。
+   */
+  private syncCoreCatalog(): void {
+    const stamp: string = this.coreCatalogStamp();
+    if (stamp === this.coreCatalogSyncedStamp) {
+      // 目录没变。但共享快照可能被别处刷新过（节点页选点、测速前取目录）—— 只重绘，不再拉。
+      const at: number = CoreCatalogService.fetchedAtMs();
+      if (at !== this.coreCatalogSeenAt) {
+        this.coreCatalogSeenAt = at;
+        this.coreRevision = this.coreRevision + 1;
+      }
+      return;
+    }
+    if (this.coreCatalogPendingStamp.length > 0) {
+      // 已有在途拉取：等它落定。期间戳若又变了，落定后的下一次通知会发现并再拉。
+      return;
+    }
+    this.coreCatalogPendingStamp = stamp;
+    this.refreshCoreCatalog().then((landed: boolean): void => {
+      if (this.coreCatalogPendingStamp !== stamp) {
+        return;
+      }
+      this.coreCatalogPendingStamp = '';
+      if (landed) {
+        this.coreCatalogSyncedStamp = stamp;
+      }
+    }).catch((e: Error): void => {
+      if (this.coreCatalogPendingStamp === stamp) {
+        this.coreCatalogPendingStamp = '';
+      }
+      AppLogger.warn(TAG, `core catalog refresh failed: ${AppLogger.errText(e)}`);
+    });
   }
 
   private activeGroupOf(subId: string): ProxyGroup | null {
