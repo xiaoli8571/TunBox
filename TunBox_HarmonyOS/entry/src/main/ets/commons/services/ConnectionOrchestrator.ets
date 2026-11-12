@@ -1433,11 +1433,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return task;
   }
 
-  /** 热重载后尽力把运行时模式对齐持久化设置，忽略单次失败（不影响隧道连续性）。 */
-  private applyProxyModeSilent(mode: string): void {
-    this.api.setMode(mode).catch((): void => {});
-  }
-
   /**
    * 规则变更统一入口：优先热重载，失败回退完整重连（保证最终生效）。
    * 应用排除/白名单（包名级）变更仍需重建 TUN，不走此路径。
@@ -1542,29 +1537,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     // 这里统一要求 profile 发生切换时执行完整 reconnect，
     // 让当前出口、内核选择、主页显示、订阅页状态始终收敛到同一事实来源。
     return true;
-  }
-
-  /**
-   * 当前出口节点是否属于指定 profile。
-   *
-   * 名字是跨数据源唯一稳定的节点标识（内核影子节点 id 是 `core:<name>`，与解析节点 id
-   * 不同），因此按名字 + 订阅作用域判定，而不是比 id。
-   */
-  private exitBelongsToProfile(profileId: string): boolean {
-    if (profileId.length === 0) {
-      return false;
-    }
-    const target: ConnectionTarget | null = this.kernelSelection.current();
-    const name: string = target !== null && target.nodeName.length > 0
-      ? target.nodeName : this.lastNodeName;
-    if (name.length === 0) {
-      // 没有可靠出口记录：按「不属于」处理，重连一次把事实落定，别让显示层继续挂旧值。
-      return false;
-    }
-    const subs: SubscriptionService = this.lastSubs !== null
-      ? this.lastSubs : SubscriptionService.instance();
-    return subs.nodes.some((n: ProxyNode): boolean =>
-      n.subscriptionId === profileId && n.name === name);
   }
 
   /**

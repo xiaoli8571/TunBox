@@ -818,17 +818,6 @@ export class RuntimeConfigBuilder {
     return '';
   }
 
-  /** 在候选名集合里找用户所选节点（FlClash 同构：精确名匹配，无命中即空）。 */
-  private static pickExisting(pool: string[], groupNames: Set<string>, preferred: string,
-    leafOnly: boolean): string {
-    if (pool.length === 0 || preferred.length === 0) { return ''; }
-    for (const name of pool) {
-      if (leafOnly && RuntimeConfigBuilder.isInfoOrGroup(name, groupNames)) { continue; }
-      if (name === preferred) { return name; }
-    }
-    return '';
-  }
-
   private static isInfoOrGroup(name: string, groupNames: Set<string>): boolean {
     if (name.length === 0 || name.startsWith('__')) { return true; }
     if (groupNames.has(name)) { return true; }

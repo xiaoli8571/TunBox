@@ -276,10 +276,6 @@ export struct CelestialPowerOrb {
     return ThemeService.isDark() ? '#3B82F6' : '#0A59F7';
   }
 
-  private greenHex(): string {
-    return ThemeService.isDark() ? '#10B981' : '#00BA66';
-  }
-
   /** 当前强调色：连接态转翡翠绿，其余品牌蓝 */
   private accent(): ResourceColor {
     return this.isConnected ? TunBoxColors.success : TunBoxColors.primaryFor(this.themeRevision);

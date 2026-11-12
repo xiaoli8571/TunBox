@@ -59,8 +59,6 @@ function fileNameFromUri(uri: string): string {
     return raw;
   }
 }
-/** 节点行高（vp） */
-const NODE_ROW_H: number = 52;
 
 /** 仅在原生校验明确要求密钥时打开，取消不会修改旧配置。 */
 @CustomDialog

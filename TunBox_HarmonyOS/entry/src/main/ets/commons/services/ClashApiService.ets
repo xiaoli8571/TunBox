@@ -678,66 +678,6 @@ export class ClashApiService {
   }
 
   /**
-   * 从 `/proxies` 里找出**包含该节点**的组名，顺序：PROXY → 非 GLOBAL → GLOBAL。
-   * 返回空数组表示拿不到快照（调用方退回旧路径）。
-   */
-  private async groupsContaining(nodeName: string): Promise<string[]> {
-    const json = await this.proxiesJson();
-    if (json === null) {
-      return [];
-    }
-    const out: string[] = [];
-    try {
-      const parsed = JSON.parse(json) as Record<string, Object>;
-      const proxies = parsed['proxies'];
-      if (proxies === undefined || proxies === null) {
-        return [];
-      }
-      const table = proxies as Record<string, Object>;
-      const head: string[] = [];
-      const tail: string[] = [];
-      const names = Object.keys(table);
-      for (const name of names) {
-        const entry = table[name] as Record<string, Object>;
-        if (entry === null || entry === undefined) {
-          continue;
-        }
-        const all = entry['all'];
-        if (!Array.isArray(all)) {
-          continue;
-        }
-        const members = all as Object[];
-        let hit = false;
-        for (const member of members) {
-          if (typeof member === 'string' && member === nodeName) {
-            hit = true;
-            break;
-          }
-        }
-        if (!hit) {
-          continue;
-        }
-        if (name === 'PROXY') {
-          head.push(name);
-        } else if (name === 'GLOBAL') {
-          tail.push(name);
-        } else {
-          head.push(name);
-        }
-      }
-      for (const name of head) {
-        out.push(name);
-      }
-      for (const name of tail) {
-        out.push(name);
-      }
-    } catch (e) {
-      return [];
-    }
-    return out;
-  }
-
-  /**
    * 读回某代理组当前选中的成员（GET /proxies/{group} 的 `now` 字段）。
    * 返回 null 表示内核不可达/组不存在；空串表示组存在但没有选中项。
    * 用途：连接后确认「选点真的生效了」，而不是只信 PUT 的 204。

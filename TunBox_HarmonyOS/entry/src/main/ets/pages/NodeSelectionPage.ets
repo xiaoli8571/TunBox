@@ -177,8 +177,6 @@ struct NodeSelectionPage {
    * 被取消"，所以取消动作在这里记账：被取消的批次不是完整结论 → 不落盘、不弹完成 toast。
    */
   private batchCancelled: boolean = false;
-  /** 组测速的 api 引用（供「取消」abort 组测请求） */
-  private groupTestApi: ClashApiService | null = null;
   /** 排序模式: default 订阅顺序 / auto 按持久化的最近测速结果 / manual 手动固定顺序。
    *  进页面时由 AppSettings.nodeSortMode + nodeSortSnapshot 恢复，测速完成后落盘。 */
   @State sortMode: string = NodeSortModes.DEFAULT;
@@ -961,42 +959,6 @@ struct NodeSelectionPage {
       // The shared service persists each result with its exact test context.
     } finally {
       this.testingName = '';
-    }
-  }
-
-  /**
-   * 进页面自动补测：force=false，只补没有新鲜结果的节点。
-   *
-   * 不 await（不能阻塞首屏渲染）、不弹任何 toast：全部新鲜时引擎立刻以
-   * skipped === total 结束，绝不能再出现「全部节点使用缓存，无需重新测速」这种
-   * 让用户以为点坏了的提示。已有批次在跑就直接让位（引擎是单航班）。
-   */
-  private async autoTestMissing(): Promise<void> {
-    if (BackgroundLatencyService.isRunning()) {
-      return;
-    }
-    // ── 频率闸门 ────────────────────────────────────────────────────
-    // 旧行为：每次进页面都补测（onPageShow → bootstrap → 这里）。用户明确要求
-    // 「只在软件重新启动时测一次，或导入订阅时自动测一次」。
-    //
-    // AppStorage 只在**进程内存**里，app 冷启动即清空 —— 正好表达"本次启动还没测过"。
-    // 订阅变化用 subscriptionRevision 表达（导入/刷新会 +1），它变了就再测一次。
-    const testedStamp = AppStorage.get<string>('latency_session_stamp') ?? '';
-    const stamp = `${AppStorage.get<number>('subscription_revision') ?? 0}`;
-    if (testedStamp === stamp) {
-      return;
-    }
-    // 先占位再测：autoTestMissing 可能被并发触发（快速切页），
-    // 不先写入会出现两轮同时启动。
-    AppStorage.setOrCreate('latency_session_stamp', stamp);
-    const list = this.targetNodes();
-    if (list.length === 0) {
-      return;
-    }
-    try {
-      await this.runLatency(list, false, true);
-    } catch (e) {
-      AppLogger.warn(TAG, `auto latency failed: ${AppLogger.errText(e)}`);
     }
   }
 

@@ -110,7 +110,7 @@
 | 连接视图 | `connection/requests.dart` | `ConnectionsPage` | ✅ |
 | 日志 | ✅ | `PersistentLogStore` + `DiagnosticsSheet` | ✅ |
 | DNS 查询视图 | ✅ | ✅ `DnsQueryPage`（`/logs` 过滤 DNS 行，暂停/清空/检索） | ✅ |
-| 流量图表 | ✅ | `StatsPage` + `RateChart` | ✅ |
+| 流量图表 | ✅ | `StatsPage`（页内 `StatsRateChart`） | ✅ |
 | 诊断导出 | 日志 | ✅ `DiagnosticExportService` | ✅ 额外 |
 | 服务卡片 | — | ✅ FormKit 卡片 + 快捷开关 | ✅ 额外 |
 

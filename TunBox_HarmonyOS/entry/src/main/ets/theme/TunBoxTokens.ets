@@ -190,16 +190,8 @@ export class TunBoxColors {
     return ThemeService.semanticPalette(rev).brandPrimary;
   }
 
-  static primaryHoverFor(rev: number): ResourceColor {
-    return ThemeService.semanticPalette(rev).brandHover;
-  }
-
   static primaryLightFor(rev: number): ResourceColor {
     return ThemeService.semanticPalette(rev).brandLight;
-  }
-
-  static primaryBorderFor(rev: number): ResourceColor {
-    return ThemeService.semanticPalette(rev).brandBorder;
   }
 
   static dockPillFillFor(rev: number): ResourceColor {
@@ -337,24 +329,6 @@ export class TunBoxColors {
   }
 
   // ── 底栏底部渐隐底（2026-10-26 二次修正）──
-  /** 底栏下方一条全宽、无模糊的底部渐隐：从页面底色 0 透明度渐变到接近不透明，让滚到底的
-   *  内容文字自然淡出。基色跟随当前背景配色（浅色三套 / 深色一套），与页面无缝衔接。
-   *  2026-10-28 用户要求：去掉原来那条实化的渐隐条（内容直接透到栏体下方），
-   *  MainPage 不再挂 dockScrim；这里保留以免其它页面/后续入口引用时再次手写颜色。 */
-  static dockScrimTop(rev: number): ResourceColor {
-    TunBoxColors.syncPalette(rev);
-    return TunBoxColors.rgba(TunBoxColors.paletteEndHex, 0.0);
-  }
-
-  static dockScrimMid(rev: number): ResourceColor {
-    TunBoxColors.syncPalette(rev);
-    return TunBoxColors.rgba(TunBoxColors.paletteEndHex, 0.62);
-  }
-
-  static dockScrimBottom(rev: number): ResourceColor {
-    TunBoxColors.syncPalette(rev);
-    return TunBoxColors.rgba(TunBoxColors.paletteEndHex, 0.97);
-  }
 
   /** 卡片表面：浅色=纯白高光卡片（2026-10-17 用户浅色规范「核心卡片容器 #FFFFFF」+ 1px #E5EDF8 内描边）。
    *  2026-10-17 性能修正：不再逐卡挂 blur（30+ 离屏模糊层拖慢切页/滚动），玻璃感靠半透明填充+渐变底；Dock/弹层等背后有滚动内容的组件才保留 blur */
@@ -428,28 +402,12 @@ export class TunBoxColors {
     return TunBoxColors.lightSurface(0.34, '#E9EFF9', rev);
   }
 
-  /** 分段器选中块（文档：纯白） */
-  static controlThumb(rev: number): ResourceColor {
-    if (ThemeService.isDark()) {
-      return '#3A4453';
-    }
-    return TunBoxColors.lightSurface(0.86, '#FFFFFF', rev);
-  }
-
   /** 协议/类型标签底（文档 §3.2 #EFF3F9 / §3.3 #EEF2F8 / §3.5 #EFF4FD） */
   static chipBg(rev: number): ResourceColor {
     if (ThemeService.isDark()) {
       return '#2A323F';
     }
     return TunBoxColors.lightSurface(0.44, '#EFF3F9', rev);
-  }
-
-  /** 弹窗内选项行底（文档 §3.4 #F8FAFD） */
-  static rowFill(rev: number): ResourceColor {
-    if (ThemeService.isDark()) {
-      return '#232A35';
-    }
-    return TunBoxColors.lightSurface(0.74, '#F8FAFD', rev);
   }
 
   /** 代码/等宽容器底与描边（文档 §3.6 #F8FAFC / #E2E8F0） */
@@ -471,32 +429,6 @@ export class TunBoxColors {
     return ThemeService.isDark() ? '#D7DEE8' : '#1E293B';
   }
 
-  /** 速率曲线容器底（文档 §3.1 #F0F4FC） */
-  static chartBox(rev: number): ResourceColor {
-    if (ThemeService.isDark()) {
-      return '#0C1220';
-    }
-    return TunBoxColors.lightSurface(0.42, '#F0F4FC', rev);
-  }
-
-  // ── 顶部导航栏 / 底部悬浮栏（文档 §2.1 / §2.2）──
-  static navFill(rev: number): ResourceColor {
-    TunBoxColors.syncPalette(rev);
-    if (ThemeService.isDark()) {
-      return 'rgba(18, 21, 28, 0.90)';
-    }
-    return TunBoxColors.rgba(TunBoxColors.paletteStartHex, 0.90);
-  }
-
-  /** 底栏填充：半透明底，配合 FloatingBottomBar 的渐变与毛玻璃使用。 */
-  static dockFill(rev: number): ResourceColor {
-    TunBoxColors.syncPalette(rev);
-    if (ThemeService.isDark()) {
-      return 'rgba(15, 19, 29, 0.50)';
-    }
-    return TunBoxColors.rgba(TunBoxColors.paletteStartHex, 0.50);
-  }
-
   /**
    * 底栏渐变两端色 —— 液态玻璃的「染色层」。
    *
@@ -508,21 +440,6 @@ export class TunBoxColors {
    *
    * 终点色仍跟当前背景配色走（薄荷/暖米/暮蓝），否则选了彩色背景后底栏还留在蓝灰系，边边会脱开。
    */
-  /**
-   * 顶栏玻璃染色（2026-10-31 七修）。
-   *
-   * 前几版给的 alpha 是 0.22/0.05 这种量级，实测顶栏内部像素 (243,246,253)、页面底色
-   * (243,246,251) —— **差 0~2 级**，用户看到的就是「没有任何变化」。而底部 Dock 之所以明显，
-   * 是它比页面亮 15 级（内部 252 vs 页面 237）还带一道白光边。
-   * 这里直接按 Dock 的实测亮度反推 alpha：浅色要 ~0.55 才够，深色 ~0.34。
-   */
-  static headerGlassTop(rev: number): ResourceColor {
-    return ThemeService.isDark() ? 'rgba(38, 46, 66, 0.42)' : 'rgba(255, 255, 255, 0.62)';
-  }
-
-  static headerGlassBottom(rev: number): ResourceColor {
-    return ThemeService.isDark() ? 'rgba(24, 32, 48, 0.30)' : 'rgba(255, 255, 255, 0.34)';
-  }
 
   static dockGradientTop(rev: number): ResourceColor {
     TunBoxColors.syncPalette(rev);
@@ -679,17 +596,6 @@ export class TunBoxColors {
   }
 
   // ── 顶部浮动提示胶囊（2026-10-18 用户要求：不要黑色底，跟软件整体配色一致）──
-  /**
-   * 底色：浅色=卡片白（与订阅卡/概览卡同一种表面），深色=半透明深卡底。
-   * 旧实现是写死的 rgba(15,23,42,0.92) 黑底 —— 在浅色主题里像一块外来的黑膏药，
-   * 用户明确要求换成与整体配色一致的底与字色。
-   */
-  static toastBg(rev: number): ResourceColor {
-    if (ThemeService.isDark()) {
-      return 'rgba(20, 28, 46, 0.94)';
-    }
-    return TunBoxColors.lightSurface(0.80, '#FFFFFF', rev);
-  }
 
   /** 文字：跟随正文色（浅色墨黑 / 深色近白），不再一律白字 */
   static get toastText(): ResourceColor {
@@ -714,13 +620,10 @@ export class TunBoxGeometry {
   /** 卡片曲率 20~24vp（标准卡 22 / 次级卡 20 / 大卡 26） */
   static readonly cardRadius: number = 22;
   static readonly cardRadiusSmall: number = 20;
-  static readonly cardRadiusLarge: number = 26;
   /** 胶囊/小组件圆角 100vp（Full Pill） */
   static readonly pillRadius: number = 100;
   /** 控件圆角 14vp（按钮/输入框） */
   static readonly controlRadius: number = 14;
-  /** 列表间距 12vp */
-  static readonly listGap: number = 12;
   /**
    * 滚动容器两端「渐隐」长度 vp（2026-10-30 用户：往上滑动会被顶栏完全遮挡，要渐变模糊）。
    *
@@ -768,8 +671,6 @@ export class TunBoxGeometry {
     return SafeArea.dockSink();
   }
 
-  /** 底栏底部渐隐底高度：盖住底栏本体 + 上方一段过渡，让内容在进入底栏前淡出 */
-  static readonly dockScrimHeight: number = 170;
   /**
    * 页面底部为悬浮栏留白（栏高 + 下边距 + 余量）。
    *
