@@ -34,7 +34,7 @@ function load(file,names,h) {
 function setup() {
   const h=sandbox();
   const {NetworkStateWatcher:W,NetworkSnapshot:S}=load('commons/services/NetworkStateWatcher.ets','NetworkStateWatcher,NetworkSnapshot,NetTypes',h);
-  load('commons/services/VpnRecoveryPolicy.ets','BASE_MTU,RECOVERY_STABLE_MS,mtuForNetType,coreRecoveryDelayMs,tunnelRebuildDelayMs,MAX_CORE_RECOVERY_ATTEMPTS,MAX_TUNNEL_REBUILDS',h);
+  load('commons/services/VpnRecoveryPolicy.ets','BASE_MTU,RECOVERY_STABLE_MS,mtuForNetType,coreRecoveryDelayMs,tunnelRebuildDelayMs,MAX_CORE_RECOVERY_ATTEMPTS,MAX_TUNNEL_REBUILDS,CORE_START_TIMEOUT_MS',h);
   const {TunBoxVpnExtension:E}=load('vpnability/VpnExtensionAbility.ets','TunBoxVpnExtension',h);
   const snap=(id,type='wifi',dns=['1.1.1.1'])=>Object.assign(new S(),{netId:id,netType:type,dnsServers:dns,interfaceName:type==='wifi'?'wlan0':'rmnet0',addresses:['192.0.2.1/24'],validated:true});
   const ext=()=>{
@@ -143,7 +143,7 @@ await test('network update cannot run before Core startup completes',async()=>{
   await flush();assert.equal(h.calls.length,0);e.networkReady=true;e.flushNetworkUpdate();await flush();assert.equal(h.calls.length,1);
 });
 const h=setup();load('commons/services/YamlMerger.ets','YamlMerger',h);
-const {ProfileConfigMerger:M}=load('commons/flclash/ProfileConfigMerger.ets','ProfileConfigMerger',h);
+const {ProfileConfigMerger:M}=load('commons/tunbox/ProfileConfigMerger.ets','ProfileConfigMerger',h);
 await test('final contract restores missing IPv6 pool without replacing subscription DNS',()=>{
   const yaml='ipv6: true\ntun:\n  mtu: 9000\n  enable: true\ndns:\n  enable: true\n  enhanced-mode: fake-ip\n  ipv6: true\n  nameserver: [https://example.com/dns-query]\n';
   const out=M.enforceTunnelContract(yaml,1360,true);

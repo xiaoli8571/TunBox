@@ -41,7 +41,10 @@ const ets = path.join(root, 'entry/src/main/ets');
 const read = (rel) => fs.readFileSync(path.join(ets, rel), 'utf8');
 const PAGE_FILES = [
   'pages/AppRoutingPage.ets', 'pages/ConnectionsPage.ets', 'pages/NodeEditPage.ets',
-  'pages/NodeSelectionPage.ets', 'pages/RulesPage.ets', 'pages/SiteRoutingPage.ets'
+  'pages/NodeSelectionPage.ets', 'pages/RulesPage.ets', 'pages/SiteRoutingPage.ets',
+  // 2026-11-11：这三张推入式子页原来没有声明 pageTransition（走系统默认转场，
+  // 与其它子页观感不一致，也不受分档时长下限约束），现已补齐并一并锁住。
+  'pages/BackupPage.ets', 'pages/DnsQueryPage.ets', 'pages/ProfileEditorPage.ets'
 ];
 
 let passed = 0;

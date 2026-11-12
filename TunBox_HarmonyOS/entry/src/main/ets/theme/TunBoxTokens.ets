@@ -13,16 +13,23 @@
  */
 import { AppBgTheme, ThemeService } from './ThemeService';
 import { SafeArea } from './SafeArea';
-import { LatencyRecord, LatencyPolicy, LatencyState } from '../commons/services/LatencyState';
+import { LatencyRecord, LatencyState } from '../commons/services/LatencyState';
 import { LatencyStore, LatencyViewLevel } from '../commons/latency/LatencyStore';
 
 /**
  * 页面级动效参数（2026-10-17 用户规格：水平滑动 + 淡入淡出，时长 220–300ms，
  * 位移取屏宽 4%–8%；新页沿水平方向轻进入，旧页同步退出）。页签切换与路由推入式子页共用同一套。
+ *
+ * 2026-11-11 补齐两档节奏，组件不再各写各的毫秒数：
+ *  · `stateChange()` —— 颜色/选中态这类「原地变化」（胶囊高亮、按下反馈），180ms；
+ *  · `spatial()`     —— 出现/消失/位移这类「空间变化」（页面、面板、展开行），即原有基线 `ms`。
+ * 新增项一律用**方法/访问器**惰性取值：门禁脚本会在没有 ArkUI 全局量的沙箱里加载本文件。
  */
 export class TunBoxMotion {
   /** 设计基线时长（ms）—— 手机档（<8.5 英寸）实测观感定版值 */
   static readonly BASE_MS: number = 260;
+  /** 原地状态变化的时长（ms）：比空间位移短一档，颜色跟手、不拖泥带水 */
+  static readonly FAST_MS: number = 180;
 
   /**
    * 转场时长（ms）——按屏幕对角线英寸分档，且不低于设计基线。
@@ -46,6 +53,95 @@ export class TunBoxMotion {
   static readonly slideVp: number = 48;
   /** 转场曲线 */
   static readonly curve: Curve = Curve.Friction;
+
+  /** 原地状态变化（选中胶囊换色、按下高亮）的动画参数 */
+  static stateChange(): AnimateParam {
+    return { duration: TunBoxMotion.FAST_MS, curve: Curve.EaseOut };
+  }
+
+  /** 出现/消失/位移的动画参数（与页面转场同一条曲线、同一时长） */
+  static spatial(): AnimateParam {
+    return { duration: TunBoxMotion.ms, curve: TunBoxMotion.curve };
+  }
+
+  /** 内容出现：淡入 + 从上方 8vp 轻落（展开行、提示条） */
+  static revealDown(): TransitionEffect {
+    return TransitionEffect.OPACITY
+      .combine(TransitionEffect.translate({ y: -8 }))
+      .animation(TunBoxMotion.spatial());
+  }
+
+  /** 纯淡入淡出（蒙层） */
+  static fade(): TransitionEffect {
+    return TransitionEffect.OPACITY.animation(TunBoxMotion.spatial());
+  }
+
+  /** 底部弹层：从底边升起，离场按同一路径落回 */
+  static sheetRise(): TransitionEffect {
+    return TransitionEffect.move(TransitionEdge.BOTTOM).animation(TunBoxMotion.spatial());
+  }
+
+  /**
+   * 全屏面板（订阅节点面板）：淡入 + 由 0.92 放大到位，离场原路返回。
+   * 交给系统转场驱动（`bindContentCover` 的 `transition`），展开与收起是同一条曲线 ——
+   * 旧实现用 `setTimeout(24ms)` 翻标志位做假动画，只有展开、没有收起。
+   */
+  static panelZoom(): TransitionEffect {
+    return TransitionEffect.OPACITY
+      .combine(TransitionEffect.scale({ x: 0.92, y: 0.92 }))
+      .animation(TunBoxMotion.spatial());
+  }
+
+  /**
+   * 按压反馈（系统 clickEffect：按下缩、松手弹回，由渲染线程驱动）。
+   * 整张卡片用 `card`（几乎看不出缩放，只给一点「按到了」的手感），
+   * 小胶囊/圆按钮用 `control`。
+   */
+  static pressCard(): ClickEffect {
+    return { level: ClickEffectLevel.LIGHT, scale: 0.985 };
+  }
+
+  static pressControl(): ClickEffect {
+    return { level: ClickEffectLevel.LIGHT, scale: 0.94 };
+  }
+}
+
+/**
+ * 玻璃材质参数的唯一真源（2026-11-11）。
+ *
+ * 之前底栏、快捷启动钮、首页圆盘、诊断面板各写各的模糊半径与饱和度
+ * （26 / 22 / 40 / 28，饱和度有的写有的不写），同一块屏上的几片「玻璃」折射力度不一样，
+ * 看起来像几种不同的材料。这里按「面积越大、离内容越远，模糊越重」分四档，
+ * 饱和度/亮度全应用只有一组（数值就是底栏真机调定的那组，底栏观感不变）。
+ *
+ * 口径沿用 FloatingBottomBar 头注释的真机结论：
+ *  · 玻璃感来自 `backgroundEffect` 的**模糊 + 饱和度提升**，染色层必须极淡；
+ *  · 不要再叠 `backgroundBlurStyle(COMPONENT_*)`：它自带近乎不透明的填充，会把上面两样整个盖掉。
+ */
+export class TunBoxGlass {
+  /** 小控件（圆按钮） */
+  static readonly BLUR_CONTROL: number = 22;
+  /** 底栏 */
+  static readonly BLUR_DOCK: number = 26;
+  /** 底部弹层 */
+  static readonly BLUR_SHEET: number = 28;
+  /** 首页圆盘（背后是光晕，要化得最开） */
+  static readonly BLUR_ORB: number = 40;
+
+  /** 饱和度提升：把背后的颜色「吸上来」。深色下收一档，避免暗部发脏 */
+  static saturation(_rev: number): number {
+    return ThemeService.isDark() ? 1.18 : 1.28;
+  }
+
+  /** 亮度：浅色不动，深色略压，防止玻璃在暗背景上泛灰 */
+  static brightness(_rev: number): number {
+    return ThemeService.isDark() ? 0.98 : 1.0;
+  }
+
+  /** 弹层上沿的受光棱线：与底栏镜面高光同一组颜色，深色只留一线微光 */
+  static rimLight(rev: number): ResourceColor {
+    return TunBoxColors.dockSheenStrong(rev);
+  }
 }
 
 export class TunBoxColors {
@@ -88,6 +184,34 @@ export class TunBoxColors {
 
   static get modeChipBorder(): ResourceColor {
     return ThemeService.isDark() ? 'rgba(59, 130, 246, 0.60)' : '#BACFFA';
+  }
+
+  static primaryFor(rev: number): ResourceColor {
+    return ThemeService.semanticPalette(rev).brandPrimary;
+  }
+
+  static primaryHoverFor(rev: number): ResourceColor {
+    return ThemeService.semanticPalette(rev).brandHover;
+  }
+
+  static primaryLightFor(rev: number): ResourceColor {
+    return ThemeService.semanticPalette(rev).brandLight;
+  }
+
+  static primaryBorderFor(rev: number): ResourceColor {
+    return ThemeService.semanticPalette(rev).brandBorder;
+  }
+
+  static dockPillFillFor(rev: number): ResourceColor {
+    return ThemeService.semanticPalette(rev).dockPillFill;
+  }
+
+  static modeChipFillFor(rev: number): ResourceColor {
+    return ThemeService.semanticPalette(rev).modeChipFill;
+  }
+
+  static modeChipBorderFor(rev: number): ResourceColor {
+    return ThemeService.semanticPalette(rev).modeChipBorder;
   }
 
   // ── 语义状态色 ──
@@ -275,6 +399,18 @@ export class TunBoxColors {
     return '#FFFFFF';
   }
 
+  static textPrimaryFor(rev: number): ResourceColor {
+    return ThemeService.semanticPalette(rev).textPrimary;
+  }
+
+  static textSecondaryFor(rev: number): ResourceColor {
+    return ThemeService.semanticPalette(rev).textSecondary;
+  }
+
+  static textMutedFor(rev: number): ResourceColor {
+    return ThemeService.semanticPalette(rev).textMuted;
+  }
+
   // ── 文档未逐字给出的控件底色（同设计语言派生，供分段器/标签/代码容器复用）──
   /** 分段器轨道（文档 §3.1 智能/全局 #EDF2FA） */
   static controlTrack(rev: number): ResourceColor {
@@ -437,6 +573,22 @@ export class TunBoxColors {
     return ThemeService.isDark() ? 'rgba(20, 26, 40, 0.10)' : 'rgba(255, 255, 255, 0.06)';
   }
 
+  /**
+   * 底部弹层（诊断面板）的玻璃染色。
+   *
+   * 与 `dockGlassTint` 同一种材质，但 alpha 高得多：底栏上只有三个 12fp 的页签，
+   * 弹层里是成屏的 10~13fp 文字，背后内容透得太多就读不清。
+   * 取值让「模糊后的背景」仍占约三成，既看得出是玻璃，又不牺牲正文对比度；
+   * 基色跟当前背景配色走（薄荷/暖米/暮蓝下不会冒出一块蓝灰板）。
+   */
+  static sheetGlassTint(rev: number): ResourceColor {
+    TunBoxColors.syncPalette(rev);
+    if (ThemeService.isDark()) {
+      return 'rgba(18, 24, 38, 0.74)';
+    }
+    return TunBoxColors.rgba(TunBoxColors.mixToWhite(TunBoxColors.paletteStartHex, 0.55), 0.72);
+  }
+
   // ── 顶栏玻璃（2026-10-30 二修：用户「往上滑动被上面完全遮挡」+「感觉不够透明」）────────────
 
 
@@ -588,38 +740,6 @@ export class TunBoxGeometry {
     return SafeArea.topPad() + TunBoxGeometry.navHeight;
   }
 
-  /**
-   * 顶栏「渐变模糊」的半径上限（vp）—— 2026-10-31 十三修。
-   *
-   * 走的是官方 `linearGradientBlur(radius, { fractionStops, direction })`：
-   * 系统按停靠点插值算模糊，天生连续，**不会**出现分带拼接出来的条块/马赛克
-   * （那是逐条 `backgroundEffect` 各自取样才有的毛病，见 docs/HEADER_GRADIENT_BLUR_2026-10-31.md）。
-   * 渐变模糊作用在滚动容器的内容上：越靠顶越糊，到顶栏下沿附近归零。
-   */
-  static topBlurRadius(): number {
-    return 16;
-  }
-
-  /**
-   * 渐变模糊停靠点 `[模糊度, 位置]`，位置按**滚动容器高度**归一化（0=顶部，1=底部）。
-   *
-   * 关键约束（2026-10-31 十五修，用户报「点订阅后第一个节点变模糊了」）：
-   * 模糊区**必须收在 `headerReserve()` 以内**。列表静止时的首项正好从
-   * `headerReserve()` 这一行开始，一旦把收口点放到 1.15×，首项顶边就落进模糊区
-   * —— 于是静止状态也糊，看起来像坏了。现在收到 1.0×（再留 2% 余量防取整）：
-   *   - 静止：首项完全在清晰区；
-   *   - 滚动：内容进入顶栏那一段才逐渐糊，出顶栏即清晰。
-   * 位置必须严格递增，否则系统按非法值记日志并忽略。
-   */
-  static topBlurStops(): Array<[number, number]> {
-    const measured: number = AppStorage.get<number>(SafeArea.KEY_SCREEN_VP) ?? 0;
-    const base: number = measured > 200 ? measured : 800;
-    const reserve: number = TunBoxGeometry.headerReserve();
-    const solid: number = Math.min(0.85, (reserve * 0.50) / base);
-    const clear: number = Math.min(0.95, (reserve * 0.98) / base);
-    return [[1, 0], [1, solid], [0, clear]];
-  }
-
 
   /** 卡片内边距 16~20vp */
   static readonly cardPadding: number = 16;
@@ -696,9 +816,9 @@ export class TunBoxPing {
     return latencyMs !== null && (latencyMs <= 0 || latencyMs >= TunBoxPing.TIMEOUT_MS);
   }
 
-  static color(latencyMs: number | null): ResourceColor {
+  static color(latencyMs: number | null, rev: number = -1): ResourceColor {
     if (latencyMs === null) {
-      return TunBoxColors.textMuted;
+      return rev >= 0 ? TunBoxColors.textMutedFor(rev) : TunBoxColors.textMuted;
     }
     if (TunBoxPing.isTimeout(latencyMs)) {
       return TunBoxColors.danger;
@@ -730,6 +850,7 @@ export class TunBoxPing {
    * 用户明确要求「要么显示延迟多少、要么显示超时，不要第三种结果」——已经测出结论
    * 却显示成"没测过"，比显示超时更让人误会（用户会以为根本没测速）。
    */
+  /** 缓存结论直接显示，不附加旧标记；时间戳仍由调度/重测策略使用。 */
   static recordText(rec: LatencyRecord | null, nowMs: number): string {
     if (rec === null) {
       return '--';
@@ -739,12 +860,8 @@ export class TunBoxPing {
       if (rec.state === LatencyState.OFFLINE) {
         return `≈${body}`;
       }
-      return LatencyPolicy.isStale(rec, nowMs) ? `${body}·旧` : body;
+      return body;
     }
-    // 失败结论也可能是**上一轮**的（冷启动从持久化快照恢复）。
-    // 2026-10-20 真机反馈「刚打开软件还没测速就显示超时，测完发现节点是好的」：
-    // 旧结论不能顶着一颗新鲜的红「超时」出现在列表里 → 标「·旧」并灰显，
-    // 与「123ms·旧」的既有口径一致（过期 = 中性，不是当前结论）。
     // 瞬态（测试中 / 已取消）不是结论 —— 用状态词，不查结论表。
     if (rec.state === LatencyState.TESTING) {
       return '测试中';
@@ -756,33 +873,23 @@ export class TunBoxPing {
     // 旧实现在这里另有一份 stateText 包装（两份一模一样 ⇒ 审计 LP05），
     // 现在只认内核那一张表：同一个 failKind 在任何来源都得到同一个文案与级别。
     const view = LatencyStore.describe(rec.failKind, rec.delayMs, rec.atMs, nowMs);
-    // 失败结论也可能是**上一轮**的（冷启动从持久化快照恢复）。
-    // 2026-10-20 真机反馈「刚打开软件还没测速就显示超时，测完发现节点是好的」：
-    // 旧结论不能顶着一颗新鲜的红「超时」出现在列表里 → 标「·旧」并灰显，
-    // 与「123ms·旧」的既有口径一致（过期 = 中性，不是当前结论）。
-    if (LatencyPolicy.isStaleConclusion(rec, nowMs)) {
-      return `${view.text}·旧`;
-    }
     return view.text;
   }
 
   /**
-   * 状态化配色：实测走阈值；过期结果中性；失败一律红（与 recordText 同口径）。
+   * 状态化配色：缓存与本次实测都走延迟阈值；失败一律红（与 recordText 同口径）。
    *
    * 例外：「节点未生效」（内核代理表里没有它 = 节点根本没进配置）用**警告色**而不是红 ——
    * 红=「节点坏了」，但这种情况节点可能是好的、只是配置生成把它丢了（真机 2026-10-19：
    * 36 个 anytls 被丢弃导致全红，用户以为节点坏了，实际可用）。用警告色把
    * 「配置问题」与「节点问题」在视觉上分开。
    */
-  static recordColor(rec: LatencyRecord | null, nowMs: number): ResourceColor {
+  static recordColor(rec: LatencyRecord | null, nowMs: number, rev: number = -1): ResourceColor {
     if (rec === null) {
-      return TunBoxColors.textMuted;
+      return rev >= 0 ? TunBoxColors.textMutedFor(rev) : TunBoxColors.textMuted;
     }
     if (rec.hasValue()) {
-      if (LatencyPolicy.isStale(rec, nowMs)) {
-        return TunBoxColors.textSecondary;
-      }
-      return TunBoxPing.color(rec.delayMs);
+      return TunBoxPing.color(rec.delayMs, rev);
     }
     // 结论的**级别**（严重程度）同样归真源：describe().level
     // WARN = 「未生效」（内核表里没有它 = 配置把它丢了，节点可能是好的）→ 警告色；
@@ -792,12 +899,8 @@ export class TunBoxPing {
       return TunBoxColors.warning;
     }
     if (view.level === LatencyViewLevel.BAD) {
-      // 陈旧的失败结论（上一轮的）→ 中性灰，不顶红字（与 recordText 同口径）
-      if (LatencyPolicy.isStaleConclusion(rec, nowMs)) {
-        return TunBoxColors.textSecondary;
-      }
       return TunBoxColors.danger;
     }
-    return TunBoxColors.textMuted;
+    return rev >= 0 ? TunBoxColors.textMutedFor(rev) : TunBoxColors.textMuted;
   }
 }

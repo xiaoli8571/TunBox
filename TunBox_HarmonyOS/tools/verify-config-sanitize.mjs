@@ -252,13 +252,16 @@ await check('SOURCE orchestrator backgrounds the missing ruleset download (never
 });
 
 await check('SOURCE core start is wrapped in a hard timeout that reports actionable text', () => {
-  assert.match(ext, /const CORE_START_TIMEOUT_MS = \d+/, 'timeout constant');
+  // 超时取值从内核原生时限派生（VpnRecoveryPolicy.CORE_START_TIMEOUT_MS），不再写死 20s
+  assert.match(pol, /export const CORE_START_TIMEOUT_MS: number =\s*\n?\s*CORE_PROVIDER_FETCH_TIMEOUT_MS \* CORE_PROVIDER_LOAD_PHASES/,
+    'timeout derived from kernel constants');
+  assert.match(ext, /CORE_START_TIMEOUT_MS\s*\n?\} from '\.\.\/commons\/services\/VpnRecoveryPolicy'/, 'timeout constant imported');
   assert.match(ext, /private async runStage\(label: string, stage: Promise<boolean>, timeoutMs: number\): Promise<StageOutcome>/);
   const so = grab(ext, 'class StageOutcome {', 'stageOutcome');
   assert.match(so, /timedOut: boolean = false/, 'distinguishes hang from failure');
   assert.match(ext, /startCoreWithTimeout\(configPath\)/, 'tunnel path uses the wrapper');
   assert.match(ext, /runStage\('headless startCore'/, 'headless path uses the wrapper');
-  assert.match(ext, /内核启动超时（20s 无响应）/, 'actionable tunnel error');
+  assert.match(ext, /内核启动超时（\$\{[^}]+\}s 无响应）/, 'actionable tunnel error');
   assert.match(ext, /测速内核启动超时/, 'actionable headless error');
   assert.match(pol, /内核启动超时'\) >= 0 \|\| rawMessage\.indexOf\('测速内核启动超时'\) >= 0/,
     'friendly mapping for both');

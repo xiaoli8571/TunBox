@@ -19,8 +19,9 @@ import { ProxyGroup } from '../../../main/ets/commons/models/ProxyGroup';
 import { AppSettings, AppSettingsJson } from '../../../main/ets/commons/models/AppSettings';
 import {
   MAX_STATE_FILE_BYTES, PRIVATE_CONFIG_FILE, PRIVATE_TEST_CONFIG_FILE, PrivateFs,
-  SyncReadResult, clearPrivateArtifacts, heartbeatAgeFromText, parseHeartbeatTimestamp,
-  removeFilesIndependently
+  SyncReadResult, TUNNEL_STATE_FILES, clearPrivateArtifacts, heartbeatAgeFromText,
+  isTestConfigFileName, isTestConfigPath, parseHeartbeatTimestamp,
+  removeFilesIndependently, testConfigFileName
 } from '../../../main/ets/commons/services/RuntimeFilePolicy';
 import {
   SingleFlightTestCore, TestCoreStatus
@@ -429,7 +430,9 @@ export default function logicTest() {
     it('subscription_http_requires_explicit_risk_and_drops_sensitive_header', 0, () => {
       expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('http://a.com/x')).assertFalse();
       expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('http://a.com/x', true)).assertTrue();
-      expect(SubscriptionFetchPolicy.maySendCustomHeader('https://a.com/x', 'Authorization')).assertTrue();
+      // 自定义请求头透传已整体删除（FlClash 同构：唯一放行的是 URL userinfo 派生的 Basic）。
+      // 旧断言要求 https 下返回 true，与现实现恒为 false 矛盾，本用例每次必挂。
+      expect(SubscriptionFetchPolicy.maySendCustomHeader('https://a.com/x', 'Authorization')).assertFalse();
       expect(SubscriptionFetchPolicy.maySendCustomHeader('http://a.com/x', 'Authorization')).assertFalse();
     });
 
@@ -692,8 +695,29 @@ export default function logicTest() {
       expect(removed.length).assertEqual(1);
       expect(removed[0]).assertEqual(PRIVATE_CONFIG_FILE);
       expect(mem.exists('/cache/mihomo_config.yaml')).assertFalse();
-      // 每个目标文件都被尝试过（缺失也要尝试，才能覆盖后续创建的文件）
-      expect(mem.removeCalls).assertEqual(5);
+      // 每个目标文件都被尝试过（缺失也要尝试，才能覆盖后续创建的文件）：
+      // 主配置 + 旧版固定名测速配置 + 6 个隧道状态文件
+      expect(mem.removeCalls).assertEqual(2 + TUNNEL_STATE_FILES.length);
+    });
+
+    // 2026-11-11 真机：测速配置共用一个文件名时，退出中的旧扩展会删掉新一轮刚写的配置
+    it('test_config_name_is_per_launch_and_recognised', 0, () => {
+      const a = testConfigFileName('mhw3k2a1-1-9zz');
+      const b = testConfigFileName('mhw3k2a1-2-a01');
+      expect(a).assertEqual('mihomo_test_config.mhw3k2a1-1-9zz.yaml');
+      expect(a === b).assertFalse();
+      // 路径字符一律清洗掉；清洗后为空退回旧固定名
+      expect(testConfigFileName('A/../b c')).assertEqual('mihomo_test_config.abc.yaml');
+      expect(testConfigFileName('../')).assertEqual(PRIVATE_TEST_CONFIG_FILE);
+      // 新旧两种名字都认；隧道配置及其 .next/.lastgood 绝不能被认成测速配置
+      expect(isTestConfigFileName(a)).assertTrue();
+      expect(isTestConfigFileName(PRIVATE_TEST_CONFIG_FILE)).assertTrue();
+      expect(isTestConfigPath(`/data/storage/el2/base/haps/entry/cache/${a}`)).assertTrue();
+      expect(isTestConfigFileName(PRIVATE_CONFIG_FILE)).assertFalse();
+      expect(isTestConfigFileName('mihomo_config.yaml.next')).assertFalse();
+      expect(isTestConfigFileName('mihomo_config.yaml.lastgood')).assertFalse();
+      expect(isTestConfigFileName('mihomo_test_config.yaml.bak')).assertFalse();
+      expect(isTestConfigPath('/cache/mihomo_config.yaml')).assertFalse();
     });
 
     it('cleanup_continues_when_one_delete_fails', 0, () => {

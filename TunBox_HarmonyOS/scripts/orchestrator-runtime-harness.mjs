@@ -63,6 +63,7 @@ export function harness() {
     return { ok: text.length > 0, text, truncated: false };
   }
   const subs = { nodes: [{ id: 'fixture-node', name: 'test-node' }], async init() {},
+    nodesOf() { return this.nodes; },
     fallbackConnectionNode() { return this.nodes[0] ?? null; } };
   const context = vm.createContext({
     Date: Clock, Math, Promise, Map, Set, Number,
@@ -215,10 +216,31 @@ export function harness() {
   Object.assign(context, load('commons/services/LatencyState.ets', '({ LatencyContext })', context));
   Object.assign(context, load('commons/services/TunnelAuthority.ets',
     '({ resolveAuthority, parseExtensionStatus, deriveUiPhase })', context));
-  Object.assign(context, load('commons/services/RuntimeFilePolicy.ets', '({ heartbeatAgeFromText })', context));
+  // testConfigFileName（2026-11-11）：测速配置每次启动一个文件名。--baseline 跑旧源码时
+  // 该符号不存在，用 typeof 探测（同下面 CORE_READY_WAIT_MS 的处理）。
+  Object.assign(context, load('commons/services/RuntimeFilePolicy.ets', '({ heartbeatAgeFromText, '
+    + "testConfigFileName: typeof testConfigFileName === 'undefined' ? undefined : testConfigFileName, "
+    + "isTestConfigFileName: typeof isTestConfigFileName === 'undefined' ? undefined : isTestConfigFileName, "
+    + "PRIVATE_TEST_CONFIG_FILE })", context));
+  // 目录扫描属于平台边界（fileIo.listFileSync）：默认空目录，用例按需替换。
+  context.removeTestConfigs = () => [];
   // Phase 3（2026-10-28）：退避策略与重连链路已独立成模块，门禁必须跑**真实**实现。
   // 用桩会让「用户断开后旧定时器不得复活」「作废尝试不得排重试」这类断言失去意义。
   Object.assign(context, load('commons/services/ReconnectPolicy.ets', '({ ReconnectPolicy })', context));
+  Object.assign(context, load('commons/services/NetworkStateWatcher.ets', '({ NetTypes })', context));
+  Object.assign(context, load('commons/services/connection/ConnState.ets', '({ ConnState, connStateName })', context));
+  Object.assign(context, load('commons/services/connection/ConnectionStateMachine.ets', '({ ConnectionStateMachine })', context));
+  // CORE_READY_WAIT_MS：编排器的模块级常量由它派生；--baseline 跑旧源码时该符号不存在，
+  // 用 typeof 探测，避免把「旧版本没有这个常量」变成加载期 ReferenceError。
+  Object.assign(context, load('commons/services/VpnRecoveryPolicy.ets',
+    '({ isNonRetryableStartupError, friendlyVpnStartError, '
+    + "CORE_READY_WAIT_MS: typeof CORE_READY_WAIT_MS === 'undefined' ? undefined : CORE_READY_WAIT_MS, "
+    + "CORE_START_TIMEOUT_MS: typeof CORE_START_TIMEOUT_MS === 'undefined' ? undefined : CORE_START_TIMEOUT_MS })",
+    context));
+  Object.assign(context, load('commons/services/LinkHealthChecker.ets',
+    '({ ProbeOutcome, runLinkHealthCheck, summarize, repairSteps, RepairActions })', context));
+  Object.assign(context, load('commons/services/OrchestratorHealthProbes.ets',
+    '({ OrchestratorHealthProbes })', context));
   Object.assign(context, load('commons/services/connection/ReconnectManager.ets',
     '({ ReconnectManager, ReconnectHost, ReconnectAttemptOutcome, ReconnectRuntimeState, ReconnectTelemetry })',
     context));
