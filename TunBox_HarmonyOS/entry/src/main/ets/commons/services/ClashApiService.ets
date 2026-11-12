@@ -784,7 +784,6 @@ export class ClashApiService {
               occupied.add(name);
               owners.set(name, providerName);
             }
-            AppLogger.info(TAG, `provider ${providerName}: nodes=${proxies.length}`);
           }
         }
       } catch (e) {
