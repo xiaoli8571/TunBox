@@ -28,7 +28,7 @@
 ### 1.2 VPN 内核（关键）
 
 - 内核为 **Mihomo（Clash Meta）**，以 Go 共享库 `libgojni.so` 形式嵌入（build mode `c-shared`，tags `with_gvisor,cmfa`，仅 arm64）。
-- 内核来源：**`vernesong/mihomo`（分支 `Alpha`，commit `462455136157a760937c666bba71afe33b1a809e`）** —— 该 commit 合入了上游 mihomo `v1.19.33` 稳定版代码，并保留 Smart 策略组层；Go 模块 `github.com/metacubex/mihomo`，源码树在仓库内 `mihomo-build/mihomo-smart-4624551…/`（含 TunBox 集成层与 gvisor 补丁）。已弃用停更的 `lux5am/mihomo-smart`（其最后提交停留在 2026-07-12）。upstream Android 版仍用 `zeyugao/mihomo@7031b75…`（见 `TunBox_Android/assets/libgojni-source.txt`），鸿蒙端已按需求替换为该内核，桥接 ABI 保持不变。
+- 内核来源：**`vernesong/mihomo`（分支 `Alpha`，commit `2e6fc107c403ca607714f1613a758e66f12d16e9`）** —— 该 commit 包含上游 mihomo `v1.19.34` 稳定版代码，并保留 Smart 策略组层；Go 模块 `github.com/metacubex/mihomo`，源码树在仓库内 `mihomo-build/mihomo-smart-4624551…/`（目录名仅保留为历史集成路径，精确当前来源见 `scripts/smart-core-source.json`；含 TunBox 集成层与 gvisor 补丁）。已弃用停更的 `lux5am/mihomo-smart`（其最后提交停留在 2026-07-12）。upstream Android 版仍用 `zeyugao/mihomo@7031b75…`（见 `TunBox_Android/assets/libgojni-source.txt`），鸿蒙端已按需求替换为该内核，桥接 ABI 保持不变。
 - 鸿蒙端**必须自行交叉编译**出 ohos-arm64 版本（见 §3.2），不得直接复用 Android .so。
 - 运行时为 **IPv4-only**：DNS 不解析 AAAA，TUN 层拦截并丢弃 IPv6 流量（Android/Windows 均如此，鸿蒙必须一致）。
 - 应用与内核通过 Clash RESTful API（外部控制器 + `apiSecret`）通信：改选节点、测延迟、读流量统计。
