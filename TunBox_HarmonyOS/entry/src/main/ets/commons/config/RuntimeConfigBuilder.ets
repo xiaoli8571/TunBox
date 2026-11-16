@@ -569,6 +569,7 @@ export class RuntimeConfigBuilder {
       const input = new TunBoxProfileInput();
       input.profileId = profile.profileId;
       input.profilePath = ProfileRepository.pathOf(profile.profileId);
+      input.profileYaml = profile.profileYaml;
       input.profilesDir = ProfileRepository.dir();
       input.overlayYaml = yaml;
       input.overrideYaml = effectiveOverride;
