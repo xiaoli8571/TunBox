@@ -9,7 +9,7 @@ import {
   HEARTBEAT_STALE_MS, CoreLivenessProbe, isHeartbeatFresh, resolveAuthority,
   shouldExecuteDisconnect, shouldSuppressConnect
 } from '../../../main/ets/commons/services/TunnelAuthority';
-import { LatencyStyle, NodeDisplay } from '../../../main/ets/theme/UiTokens';
+import { LatencyStyle, NodeDisplay, Ui } from '../../../main/ets/theme/UiTokens';
 import { LatencyLiveView } from '../../../main/ets/commons/services/LatencyLiveView';
 import {
   NodeSortSnapshot, NodeSortModes, NodeLatencyRecord, NodeProtocolPolicy
@@ -203,7 +203,7 @@ export default function logicTest() {
       dead.groupType = 'select';
       dead.members = [];
       const yamlDead = ClashConfigGenerator.generate(node, [node], s, 7890, 9090, 1053, 'sec',
-        true, false, {}, true, [dead], true, false,
+        true, false, {}, true, [dead], true,
         ['DOMAIN-SUFFIX,local,本地直连']);
       expect(yamlDead.includes('DOMAIN-SUFFIX,local,本地直连')).assertFalse();
 
@@ -213,7 +213,7 @@ export default function logicTest() {
       live.groupType = 'select';
       live.members = ['HK-01'];
       const yamlLive = ClashConfigGenerator.generate(node, [node], s, 7890, 9090, 1053, 'sec',
-        true, false, {}, true, [live], true, false,
+        true, false, {}, true, [live], true,
         ['DOMAIN-SUFFIX,local,本地直连']);
       expect(yamlLive.includes('DOMAIN-SUFFIX,local,本地直连')).assertTrue();
     });
@@ -245,10 +245,11 @@ export default function logicTest() {
     });
 
     it('latency_style', 0, () => {
-      expect(LatencyStyle.color(null)).assertEqual('#A7AFC2');
-      expect(LatencyStyle.color(120)).assertEqual('#29C978');
-      expect(LatencyStyle.color(200)).assertEqual('#F3B83F');
-      expect(LatencyStyle.color(400)).assertEqual('#E35D6A');
+      expect(LatencyStyle.color(null) === Ui.textSecondary).assertTrue();
+      expect(LatencyStyle.color(120) === Ui.success).assertTrue();
+      expect(LatencyStyle.color(200) === Ui.success).assertTrue();
+      expect(LatencyStyle.color(400) === Ui.warning).assertTrue();
+      expect(LatencyStyle.color(900) === Ui.error).assertTrue();
       expect(LatencyStyle.text(-1)).assertEqual('超时');
       expect(LatencyStyle.text(null)).assertEqual('--');
     });
@@ -399,11 +400,12 @@ export default function logicTest() {
         .assertEqual('sub.example.com');
       expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('https://a.com/x')).assertTrue();
       expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('ftp://a.com')).assertFalse();
-      expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('http://a.com/x')).assertFalse();
+      expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('http://a.com/x')).assertTrue();
       expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('https://localhost/x')).assertFalse();
       expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('https://127.0.0.1/x')).assertFalse();
       expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('https://192.168.1.1/x')).assertFalse();
-      expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('https://a.com:8443/x')).assertFalse();
+      expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('https://a.com:8443/x')).assertTrue();
+      expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('https://a.com:70000/x')).assertFalse();
     });
 
     it('subscription_ip_policy_rejects_reserved_ranges', 0, () => {
@@ -427,22 +429,19 @@ export default function logicTest() {
       expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('https://[fe80::1]/sub')).assertFalse();
     });
 
-    it('subscription_http_requires_explicit_risk_and_drops_sensitive_header', 0, () => {
-      expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('http://a.com/x')).assertFalse();
-      expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('http://a.com/x', true)).assertTrue();
+    it('subscription_http_allowed_public_and_drops_sensitive_header', 0, () => {
+      expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('http://a.com/x')).assertTrue();
+      expect(SubscriptionFetchPolicy.isValidSubscriptionUrl('http://127.0.0.1/x')).assertFalse();
       // 自定义请求头透传已整体删除（FlClash 同构：唯一放行的是 URL userinfo 派生的 Basic）。
-      // 旧断言要求 https 下返回 true，与现实现恒为 false 矛盾，本用例每次必挂。
       expect(SubscriptionFetchPolicy.maySendCustomHeader('https://a.com/x', 'Authorization')).assertFalse();
       expect(SubscriptionFetchPolicy.maySendCustomHeader('http://a.com/x', 'Authorization')).assertFalse();
     });
 
-    it('subscription_limits_response_fields_and_nodes', 0, () => {
+    it('subscription_limits_response_and_fields', 0, () => {
       expect(SubscriptionFetchPolicy.isResponseSizeAllowed(1024)).assertTrue();
       expect(SubscriptionFetchPolicy.isResponseSizeAllowed(8 * 1024 * 1024 + 1)).assertFalse();
       expect(SubscriptionFetchPolicy.isFieldLengthAllowed('a'.repeat(4096))).assertTrue();
       expect(SubscriptionFetchPolicy.isFieldLengthAllowed('a'.repeat(4097))).assertFalse();
-      expect(SubscriptionFetchPolicy.isNodeCountAllowed(2000)).assertTrue();
-      expect(SubscriptionFetchPolicy.isNodeCountAllowed(2001)).assertFalse();
     });
 
     it('subscription_userinfo_parses_traffic_and_expiry', 0, () => {

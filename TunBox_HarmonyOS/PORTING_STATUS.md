@@ -10,12 +10,11 @@
 ## 构建方法（本机已验证）
 
 ```powershell
-cd C:\Users\Administrator\Downloads\zcode-worker\TunBox-HM\TunBox_HarmonyOS
+cd C:\Worker\TunBox\TunBox_HarmonyOS
 $env:DEVECO_SDK_HOME = 'C:\Program Files\Huawei\DevEco Studio\sdk'
-$env:Path = 'C:\Program Files\Huawei\DevEco Studio\jbr\bin;' + $env:Path
-& 'C:\Program Files\Huawei\DevEco Studio\tools\hvigor\bin\hvigorw.bat' --mode module -p module=entry@default -p product=default assembleHap --no-daemon
+$env:Path = 'C:\Program Files\Huawei\DevEco Studio\jbr\bin;C:\Program Files\Huawei\DevEco Studio\tools\node;' + $env:Path
+& 'C:\Program Files\Huawei\DevEco Studio\tools\hvigor\bin\hvigorw.bat' --mode module -p module=entry@default -p product=default -p buildMode=debug clean assembleHap --no-daemon
 # 产物: entry\build\default\outputs\default\entry-default-unsigned.hap
-# 已复制: C:\Users\Administrator\Downloads\zcode-worker\TunBox_HarmonyOS.hap (未签名, ~1.6MB)
 ```
 
 - SDK：本机 DevEco Studio SDK **API 26**（`compatibleSdkVersion: "26.0.0"`，注意新版本号格式不带 `(N)` 括号后缀）
@@ -29,7 +28,7 @@ $env:Path = 'C:\Program Files\Huawei\DevEco Studio\jbr\bin;' + $env:Path
   TunBoxInit/TunBoxStart/TunBoxStop/TunBoxIsRunning/TunBoxVersion/TunBoxLastError），
   复制 upstream `TunBox_Android/native/bridge/bridge.go`（package bridge）到 mihomo 源码 `bridge/` 子目录，
   `GOOS=linux GOARCH=arm64 CGO_ENABLED=1 CC=<OHOS NDK clang --target=aarch64-linux-ohos --sysroot=...>` 编译。
-- 本机构建脚本：`C:\Users\Administrator\Downloads\zcode-worker\build_core.ps1`（产物应放 `entry\libs\arm64-v8a\libgojni.so`）
+- 本机构建脚本：`scripts/build-ohos-core.ps1`（产物应放 `entry\libs\arm64-v8a\libgojni.so`）
 - protect 机制：cshared_main.go 内置 auto-approve 守护（读 pipe fd → 自动 SetProtectResult(true)）。
   **API21/26 核对点**：真机上若出现流量回环，需把该 fd 真正绑定到底层物理网络。
 - 注意：本机 8GB 内存，编译 mihomo 峰值内存大，需关闭 DevEco/浏览器等大户，`-p 1` 降低并行度。
@@ -61,7 +60,7 @@ $env:Path = 'C:\Program Files\Huawei\DevEco Studio\jbr\bin;' + $env:Path
 > - **代理模式**：规则/全局（AppSettings.proxyMode → 配置生成 mode 字段 + 节点选择页 chips 运行时 PATCH /configs）
 > - **常驻通知速率**：TunBoxNotifier（isOngoing，每秒随流量轮询刷新，节流 900ms，授权未开静默降级）
 > - **订阅删除撤销条**：删除后 5 秒内可撤销（undoRemove 已有事务快照）
-> - **更新检查**：UpdateChecker 查 GitHub latest release，关于对话框"检查更新"按钮接线
+> - **更新检查**：早期规划的 `UpdateChecker` 模块已在 0.9.0 死代码清理中移除（应用发布/升级以正式分发渠道为主）。
 > - 注：errorManager 崩溃钩子在本 SDK（API26）的 ErrorObserver 类型不可公开导入，已移除（诊断面板日志仍可用）
 
 > **2026-09-06 UI 大版本更新**：读 upstream 共享 widgets 源码后发现安卓版真实 UI 使用 `TunBoxUiTokens`
@@ -443,3 +442,19 @@ $env:Path = 'C:\Program Files\Huawei\DevEco Studio\jbr\bin;' + $env:Path
 - 设置名称改为「备份与恢复」，删除「查看隐私政策」入口及 AppGallery 链接逻辑，更新背景配色说明。
 - ArkTS 仓库类型/配对检查、快捷卡片生命周期检查、15 个启动反馈用例及主题对比度用例通过。当前环境未提供构建技能要求的 CodeGenie MCP，因此本轮未执行 clean HAP 构建或装机；真机屏幕关闭，未作视觉验收。
 - 记录：[桌面卡片与主题修复](docs/UI_WIDGET_THEME_FIX_2026-11-04.md)。
+
+## 2026-11-17：0.9.0 / 577 修复、性能优化与测试/门禁收敛
+
+- **问题修复（Part 1）**：
+  - `BackupCrypto.ets` 与 `BackupPage.ets`：修正 `AES256|GCM|NoPadding` / `GcmParamsSpec` 16 字节 `authTag` 拼接与拆分，并通过 `@Concurrent` + `taskpool` 异步加解密与异步文件读取避免大备份阻塞 UI 线程。
+  - `CoreLogStream.ets` 与 `DnsQueryPage.ets`：新增 `listenerCount()`；`aboutToDisappear()` 仅在仍有监听者时维持 `'info'` 日志流，否则显式 `close()` 避免页面退出后 WebSocket 泄漏。
+  - `mihomo-build/.../cshared_main.go` + 重编 `entry/libs/arm64-v8a/libgojni.so`（`66,182,560` 字节，SHA256 `E6973D88...FB903BC`）：移除 `TunBoxInit` 中的 `redirectCoreLogs`，改为仅由 `TunBoxStart` 将 `coreLogOnce` 绑定到配置目录 `core.log`，消除多进程/测速核日志竞争；`DiagnosticExportService.ets` 补充 `isolated-latency/core.log*` 导出。
+- **性能与模块化（Part 4）**：
+  - 新增 `ArrayDataSource.ets`，将 `DnsQueryPage.ets`、`ConnectionsPage.ets`、`NodeSelectionPage.ets`、`SubscriptionSection.ets` 的长列表迁移为 `LazyForEach` + `ArrayDataSource` + `.cachedCount(6)`。
+  - 删除未使用 ArkTS 模块 `UpdateChecker.ets`、`ProxyProviderParser.ets`、`RuntimeProfile.ets`、`LatencyEngine.ets` 及对应过期脚本；将 `LatencyProgress` 迁入 `LatencyState.ets`。
+  - 从 `ConnectionOrchestrator.ets` 拆出 `GeoAssetManager.ets` 与 `OrchestratorNetChecks.ets`（后者统一复用 `LatencyTestUrl.DEFAULT_URL`）。
+- **一致性修复**：
+  - `ClashApiService.ets` 的 `withProviderProxies` 在 `/proxies` 已包含 provider 节点且 `provider-name` 匹配时补全 `owners` 归属映射，避免漏记 provider 归属。
+  - `SettingsPage.ets` 补充进入 `ProfileEditorPage`（配置编辑与覆写）的设置入口。
+- **测试、门禁与构建状态**：
+  - 修复 `ohosTest` `LogicTest.ets` 过时调用/断言并新增 `Feature090Test.ets`（已注册于 `List.test.ets`），同步 `scripts/verify-*.mjs` 至 0.9.0 设计；本轮因无物理设备接入（`hdc list targets` 为空），未执行真机装包冒烟与真机 `ohosTest` 运行。

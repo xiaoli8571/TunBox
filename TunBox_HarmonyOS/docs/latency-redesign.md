@@ -610,3 +610,8 @@ provider 声明段），与延迟判定口径无关：
 - 删除生成器中对 `tailscale`、`zerotier`、`easytier` 的专门拦截，交由当前协议白名单统一判定，避免生成侧保留与内核裁剪策略重复的特殊分支。
 
 这次同步指纹是为了让测速回归门禁只关注测速契约，同时如实记录配置生成器的独立变更。
+
+## 2026-11-17 指纹变更说明（同步 `3c758b4` / `0.9.0` 生成器签名）
+
+- 指纹 `8685bc31ed1c18f2` → `82b2097b78ee43af`。
+- commit `3c758b4`（v0.8.3）移除了 `ClashConfigGenerator.generate()` 中已废弃的 `useSmart` / `smartTestUrl` 参数及内置 `♻️ 自动选择` Smart 组注入逻辑，统一由当前 `generate()` 签名（含 `useDefaultRouting`）产出配置；测速链路本身完全由 `TunBoxLatencyService` / `TunBoxDelay` 承担，与本次指纹同步无测速行为变化。

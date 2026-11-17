@@ -4,10 +4,14 @@
 > 本工程 **已经可以完整编译出 HAP**（ArkTS + 原生 NAPI 全部通过，BUILD SUCCESSFUL）。
 > 开始任何修改前，先读完本文件和 `PORTING_STATUS.md`（真实进度账本）、`SPEC.md`（完整规格书：§1.4 功能清单、§1.5 UI 色值、§4 验收标准）。
 
-## 工程现状（一句话）
+## GitHub 推送边界
 
-TunBox（Flutter/Mihomo 客户端，upstream 在 `..\..\TunBox-upstream\`）已按 ArkTS + ArkUI（Stage 模型）1:1 移植出可编译骨架：
-三个页面 + widgets + 订阅解析/UA 协商/配置生成/Clash API/连接编排/国家策略等逻辑层 + VpnExtensionAbility（真实 vpnExtension API）+ NAPI 内核桥 + 服务卡片 + zh/en 资源。
+GitHub 发布前必须遵守 [`docs/GITHUB_PUSH_BOUNDARY.md`](docs/GITHUB_PUSH_BOUNDARY.md)：禁止推送敏感数据、任何脚本和签名文件/安装包；检查整个待推送历史；只从目标远程基线创建明确白名单提交。
+
+## 工程现状（当前 0.9.0 / versionCode 577）
+
+TunBox（Flutter/Mihomo 客户端）已在 HarmonyOS NEXT（ArkTS + ArkUI / Stage 模型 / API 26）完成完整客户端实现：
+11 个路由页面（主页含订阅/数据/规则/设置标签页、节点选择、节点编辑、分流、实时连接、加密备份、配置编辑与覆写、DNS 诊断）+ widgets + 核心逻辑层 + `VpnExtensionAbility` + NAPI 内核桥（`libgojni.so`）+ 服务卡片 + `ohosTest` + zh/en 资源。
 
 ## 构建（命令行已验证，DevEco IDE 内直接 Run 即可）
 
@@ -24,13 +28,13 @@ $env:Path = 'C:\Program Files\Huawei\DevEco Studio\jbr\bin;' + $env:Path   # 打
 ## 最优先的下一步（按顺序）
 
 1. ~~内核 libgojni.so~~ **已完成**，且**已换成 lux5am/mihomo-smart 内核**：`entry\libs\arm64-v8a\libgojni.so`
-   （46.9MB，ELF64 AArch64，SHA256=F197E5F7…F01F63F）已就位。
+   （63.1MB，ELF64 AArch64，SHA256=E6973D88…FB903BC）已就位。
    仅当需要改 Go 内核代码时才重编：`powershell -ExecutionPolicy Bypass -File scripts\build-ohos-core.ps1`
    （脚本会在 `mihomo-build\mihomo-smart-*` 中自动选中内核源码树，GOPROXY 已设为 goproxy.cn；
    链接期约需 4GB+ 提交内存，脚本已用 `-p 1`）。换内核的完整记录见 `docs/KERNEL_UPGRADE_2026-10-23.md`。
-2. **真机冒烟**（需先在 File > Project Structure 配置签名）：订阅导入 → 连接 → Clash API 9090 → TUN 流量 → 断开/恢复。
-3. **P2 功能补全清单**：见 `PORTING_STATUS.md`「剩余工作」P2-4 至 P2-16（设置页、批量测延迟、apiSecret 加密、连接快照、开机自启、应用分流、通知速率、撤销 UI、更新检查、崩溃报告、启动编排、内核恢复策略）。
-4. **P3 质量项**：hypium 单测、THIRD_PARTY_NOTICES 补 ohos 构建来源、对照 SPEC §1.5/§4 逐项复核。
+2. **真机冒烟**（使用 `device-debug` 签名安装调试包后验证）：订阅导入 → 连接 → Clash API 9090 → TUN 流量（含 IPv6 双栈）→ 断开/恢复，并在设备上运行 `ohosTest`（`LogicTest`、`VpnArchTest`、`Feature090Test`）。
+3. **当前实现状态**：见 `PORTING_STATUS.md`；已落地设置页、32 并发测速、TaskPool AES-256-GCM 加密备份、连接快照与恢复、应用/网站分流、配置编辑与覆写（`SettingsPage` → `ProfileEditorPage`）、内核资产与恢复编排；已移除 `UpdateChecker` 等未使用模块并拆出 `GeoAssetManager.ets` / `OrchestratorNetChecks.ets`。
+4. **源码提交边界**：提交前遵守 [`docs/GITHUB_PUSH_BOUNDARY.md`](docs/GITHUB_PUSH_BOUNDARY.md)，只暂存白名单源码/资源/Clean 文档，禁止提交 `scripts/`、`docs/evidence/`、`.hap`/`.app` 与签名文件，保持 `build-profile.json5` 中 `"signingConfigs": []`。
 
 ## 硬性规则
 
@@ -46,7 +50,10 @@ $env:Path = 'C:\Program Files\Huawei\DevEco Studio\jbr\bin;' + $env:Path   # 打
 | `entry/src/main/ets/vpnability/VpnExtensionAbility.ets` | VPN TUN 建立（vpnExtension.create→fd）→ 注入内核 |
 | `entry/src/main/ets/core/CoreBridge.ets` + `cpp/tunbox_core_napi.cpp` | ArkTS ↔ libgojni.so 的 NAPI 桥（dlsym 符号见 cpp/types/） |
 | `entry/src/main/cpp/bridge/bridge.go` | Go 桥占位说明（真实 bridge 包在 mihomo-build 源码树内） |
-| `entry/src/main/ets/commons/services/ConnectionOrchestrator.ets` | 连接状态机：写配置→拉起 VPN→等 Clash API→选节点 |
-| `entry/src/main/ets/commons/services/` 其余 | 订阅解析/UA 协商/配置生成/设置/公网IP/国家策略 |
-| `entry/src/main/ets/pages/` | 主页/订阅/节点编辑 |
+| `entry/src/main/ets/commons/services/ConnectionOrchestrator.ets` | 连接状态机：写配置 → 拉起 VPN/测速核 → Clash API → 恢复 |
+| `entry/src/main/ets/commons/services/GeoAssetManager.ets` / `OrchestratorNetChecks.ets` | GeoIP / LightGBM Model.bin / MRS 资产管理与网络自检/格式化 |
+| `entry/src/main/ets/commons/utils/ArrayDataSource.ets` | `IDataSource` 封装（供大列表 `LazyForEach` + `cachedCount(6)`） |
+| `entry/src/main/ets/commons/services/` 其余 | 订阅解析/UA 协商/配置生成/设置/公网 IP/国家策略/加密备份 |
+| `entry/src/main/ets/pages/` | 主页（含组件）/ 节点 / 编辑 / 分流 / 连接 / 备份 / 配置覆写 / DNS 诊断 |
+| `entry/src/ohosTest/ets/test/` | hypium 单元测试（`LogicTest` / `VpnArchTest` / `Feature090Test`） |
 | `scripts/build-ohos-core.ps1` | 内核交叉编译脚本（本机已验证路径） |

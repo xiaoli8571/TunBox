@@ -4,19 +4,18 @@ TunBox 的 HarmonyOS NEXT 移植版（1:1 复刻 upstream Android 版的 UI 与�
 
 ## 构建
 
-1. DevEco Studio 5.0+，HarmonyOS NEXT API 12+，真机 arm64。
-2. 编译内核（先做一次）：
-   ```bash
-   # 先用 upstream 原文件覆盖占位桥接层
-   cp ../TunBox-upstream/TunBox_Android/native/bridge/bridge.go entry/src/main/cpp/bridge/bridge.go
-   OHOS_NDK=/path/to/ohos-sdk/native ./scripts/build-ohos-core.sh /path/to/mihomo-src
+1. DevEco Studio 5.0+（自带 Node 24 与 JBR）、HarmonyOS NEXT SDK（`compatibleSdkVersion: "26.0.0"`）、真机 arm64。
+2. 如需重编 Go 内核（仓内 `entry/libs/arm64-v8a/libgojni.so` 已就位，通常无需重编）：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\build-ohos-core.ps1
    ```
-   产物 `entry/libs/arm64-v8a/libgojni.so`。详见 `PORTING_STATUS.md` P1-2。
-3. DevEco Studio 打开工程 → File > Project Structure > Signing Configs 配置签名 → Run。
-4. 注意事项：
-   - `ohos.permission.VPN` 为受限开放权限，需在 AppGallery Connect 申请 ACL。
-   - IPv4-only：与 upstream 一致，DNS 不解析 AAAA，TUN 只配 IPv4。
-   - 详细剩余工作与移植映射表见 `PORTING_STATUS.md`。
+   脚本默认从 `..\mihomo-build\mihomo-smart-*` 交叉编译产物至 `entry/libs/arm64-v8a/libgojni.so`。
+3. 命令行干净构建需设置 `DEVECO_SDK_HOME`、将 `DevEco Studio\jbr\bin` 加入 `PATH`，并使用 DevEco 自带 Node 24 执行 `hvigorw.bat --mode module -p module=entry@default -p product=default clean assembleHap --no-daemon`；IDE 调试请在 Project Structure 配置本地签名后 Run（请勿提交签名配置）。
+4. 说明：
+   - 本工程使用 `ohos.permission.MANAGE_VPN`（无 `ohos.permission.VPN` ACL 申请需求）。
+   - 网络栈默认开启 IPv6 双栈（可在设置页关闭），TUN 与 `fake-ip` /规则联动。
+   - 节点列表、订阅节点、实时连接与 DNS 日志等长列表采用 `ArrayDataSource` + `LazyForEach` + `cachedCount(6)`。
+   - 详细演进记录与状态见 `PORTING_STATUS.md`。
 
 ### 一键推真机
 
@@ -39,12 +38,12 @@ powershell -ExecutionPolicy Bypass -File scripts\push-device.ps1 -CopyToDist    
 
 ## 目录
 
-- `entry/src/main/ets/pages/` — 三个主页面（主页/订阅/节点编辑）
-- `entry/src/main/ets/commons/` — 与 upstream `packages/tunbox_shared` 一一对应的逻辑层
+- `entry/src/main/ets/pages/` — 路由页面（`MainPage`、`NodeSelectionPage`、`NodeEditPage`、`RulesPage`、`SettingsPage`、`AppRoutingPage`、`SiteRoutingPage`、`ConnectionsPage`、`BackupPage`、`ProfileEditorPage`、`DnsQueryPage` 等）
+- `entry/src/main/ets/components/` — 主页/订阅交互组件（含 `SubscriptionSection`）
+- `entry/src/main/ets/commons/` — 模型、配置生成、测速引擎、连接编排（含 `GeoAssetManager`、`OrchestratorNetChecks`）及工具（`ArrayDataSource`）
 - `entry/src/main/ets/vpnability/` — VPN 扩展能力（TUN、长时任务）
-- `entry/src/main/cpp/` — NAPI 内核桥（dlopen libgojni.so）
-- `scripts/build-ohos-core.sh` — Mihomo 内核交叉编译脚本
-- `scripts/push-device.ps1` — 一键构建 + 覆盖安装到真机
+- `entry/src/main/cpp/` — NAPI 内核桥（`dlopen libgojni.so`）
+- `entry/src/ohosTest/ets/test/` — hypium 单元测试（`LogicTest`、`VpnArchTest`、`Feature090Test`）
 
 ## 许可
 

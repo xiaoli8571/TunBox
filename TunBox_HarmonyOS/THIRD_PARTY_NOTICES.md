@@ -12,11 +12,11 @@
     已含 TunBox 集成层（`bridge/`、`cshared_main.go`、REALITY legacy 协商补丁、
     sniffer/tuic 补丁、`replace .../gvisor => ../gvisor-patched`）——
     构建期不注入任何文件，`go build` 该目录即可复现产物。
-  - **鸿蒙构建（2026-11-12 交叉编译、静态 ABI 及设备覆盖安装已验证；用户已验收）**：
+  - **鸿蒙构建（2026-11-17 交叉编译、静态 ABI 及核心契约验证；移除 `TunBoxInit` `core.log` 重定向竞争）**：
     - 方式：`scripts/build-ohos-core.ps1`（c-shared，GOOS=openharmony GOARCH=arm64 + OHOS NDK 26.0.0 clang，
       `-tags with_gvisor,cmfa`，OpenHarmony Go 1.24.5，GOPROXY=goproxy.cn）
-    - 产物：`entry/libs/arm64-v8a/libgojni.so`（ELF64 AArch64，66,182,112 bytes）
-    - SHA-256：`9F8E484E4C61A1A737954DA08C81D83C8248DCD3C8329A29509341E5C97872C6`（另见 libgojni.sha256）
+    - 产物：`entry/libs/arm64-v8a/libgojni.so`（ELF64 AArch64，66,182,560 bytes）
+    - SHA-256：`E6973D88581EFDE5E6B3436BF5FEEFC75A2432A4D73A490ED60071998FB903BC`（另见 libgojni.sha256）
     - 原有 18 个 TunBox C 导出全部保留；生成的 C 头补齐了源码中已有的 profile/fetch 等声明，旧声明未改变
     - 包装层：内核源码树内 `cshared_main.go`（导出 TunBoxInit/TunBoxStart/TunBoxInitProtect/
       TunBoxSetProtectResult/TunBoxSetProtectResultForFd/TunBoxStop/TunBoxIsRunning/TunBoxVersion/TunBoxLastError）；
