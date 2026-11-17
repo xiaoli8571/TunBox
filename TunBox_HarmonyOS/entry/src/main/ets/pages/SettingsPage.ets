@@ -22,7 +22,7 @@
 import { router, promptAction, LengthMetrics } from '@kit.ArkUI';
 import { RulesEditorSnapshot, RulesPageParams } from '../commons/models/RulesEditorSnapshot';
 import { TabLifecycleBridge } from '../commons/utils/TabLifecycleBridge';
-import { TunBoxColors, TunBoxGeometry } from '../theme/TunBoxTokens';
+import { TunBoxColors, TunBoxGeometry, TunBoxMotion } from '../theme/TunBoxTokens';
 import { TunBoxTextColors } from '../theme/TextColors';
 import { ThemeService, AppThemeMode, AppBgTheme, BgThemeColors } from '../theme/ThemeService';
 import { TopNavBar } from '../components/TopNavBar';
@@ -453,6 +453,29 @@ export struct SettingsView {
             .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
             .onClick(() => router.pushUrl({ url: 'pages/SiteRoutingPage' }))
 
+            // ── 配置与覆写编辑（YAML 原文校验保存 + 每订阅独立 Override）──
+            Column({ space: 6 }) {
+              Row({ space: 8 }) {
+                Row() {
+                  Image($r('app.media.ic_doc'))
+                    .width(16).height(16).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+                }
+                .width(28).height(28).borderRadius(8)
+                .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
+                .justifyContent(FlexAlign.Center)
+                Text('配置编辑与覆写').fontSize(15).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                Blank()
+                Image($r('app.media.ic_arrow_right'))
+                  .width(16).height(16).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
+              }.width('100%').alignItems(VerticalAlign.Center)
+              Text('编辑当前订阅 YAML 与每订阅独立覆盖规则').fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
+            }
+            .width('100%').padding(TunBoxGeometry.cardPadding)
+            .borderRadius(TunBoxGeometry.cardRadius)
+            .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+            .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+            .onClick(() => router.pushUrl({ url: 'pages/ProfileEditorPage' }))
+
             // ── DNS 查询：实时解析日志（FlClash DNS 查询页等价物）──
             Column({ space: 6 }) {
               Row({ space: 8 }) {
@@ -753,6 +776,13 @@ struct SettingsPage {
 
   onPageShow(): void {
     this.bridge.notifyShown();
+  }
+
+  pageTransition() {
+    PageTransitionEnter({ duration: TunBoxMotion.ms, curve: TunBoxMotion.curve })
+      .translate({ x: TunBoxMotion.slidePercent, y: 0 }).opacity(0)
+    PageTransitionExit({ duration: TunBoxMotion.ms, curve: TunBoxMotion.curve })
+      .translate({ x: `-${TunBoxMotion.slidePercent}`, y: 0 }).opacity(0)
   }
 
   build() {

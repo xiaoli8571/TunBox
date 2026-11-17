@@ -489,6 +489,69 @@ export class ClashApiService {
     return false;
   }
 
+  /** Resume native Smart policy; parent selection alone retains cached fixed pins.
+   * Uses the existing unfixedProxy route, never deletes cache.db or other choices. */
+  async selectSmartInGroup(groupName: string, smartName: string,
+    current: () => boolean = (): boolean => true,
+    timeoutMs: number = SELECT_CONVERGE_TIMEOUT_MS): Promise<boolean> {
+    if (groupName.length === 0 || smartName.length === 0 || !current()) { return false; }
+    const revision = this.endpointRevision;
+    const deadline = Date.now() + Math.max(0, Math.min(12000, timeoutMs));
+    const scopedCurrent = (): boolean => current() && revision === this.endpointRevision;
+    try {
+      const json = await this.proxiesJson();
+      if (!scopedCurrent() || json === null) { return false; }
+      const table = (JSON.parse(json) as Record<string, Object>)['proxies'] as Record<string, Object>;
+      if (table === undefined || table === null) { return false; }
+      const smart = table[smartName] as Record<string, Object>;
+      if (smart === undefined || smart === null || smart['type'] !== 'Smart'
+        || typeof smart['fixed'] !== 'string') { return false; }
+      if (groupName !== smartName && this.selectionPath(table, groupName, smartName).length === 0) { return false; }
+      if (smart['fixed'] !== '') {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0 || !scopedCurrent()) { return false; }
+        const req = http.createHttp();
+        try {
+          const response = await req.request(`${this.baseUrl()}/proxies/${encodeURIComponent(smartName)}`, {
+            method: http.RequestMethod.DELETE,
+            header: this.authHeader(),
+            connectTimeout: Math.min(SELECT_CONVERGE_TIMEOUT_MS, remaining),
+            readTimeout: Math.min(SELECT_CONVERGE_TIMEOUT_MS, remaining),
+            usingCache: false
+          });
+          if (!scopedCurrent() || (response.responseCode !== 204 && response.responseCode !== 200)) { return false; }
+        } finally { req.destroy(); }
+        const clearedJson = await this.proxiesJson();
+        if (!scopedCurrent() || clearedJson === null) { return false; }
+        const clearedTable = (JSON.parse(clearedJson) as Record<string, Object>)['proxies'] as Record<string, Object>;
+        const cleared = clearedTable === undefined || clearedTable === null ? undefined
+          : clearedTable[smartName] as Record<string, Object>;
+        if (cleared === undefined || cleared === null || cleared['type'] !== 'Smart' || cleared['fixed'] !== '') { return false; }
+      }
+      if (!scopedCurrent() || !await this.selectNodeInGroup(groupName, smartName, scopedCurrent,
+        Math.max(0, deadline - Date.now())) || !scopedCurrent()) { return false; }
+      // Verify the root path and Smart fixed state in the same authenticated snapshot.
+      const finalJson = await this.proxiesJson();
+      if (!scopedCurrent() || finalJson === null) { return false; }
+      const finalTable = (JSON.parse(finalJson) as Record<string, Object>)['proxies'] as Record<string, Object>;
+      if (finalTable === undefined || finalTable === null) { return false; }
+      const finalSmart = finalTable[smartName] as Record<string, Object>;
+      if (finalSmart === undefined || finalSmart === null || finalSmart['type'] !== 'Smart'
+        || finalSmart['fixed'] !== '') { return false; }
+      const path = this.selectionPath(finalTable, groupName, smartName);
+      if (groupName !== smartName && path.length === 0) { return false; }
+      for (let i = 0; i < path.length; i++) {
+        const entry = finalTable[path[i].name] as Record<string, Object>;
+        const member = i + 1 < path.length ? path[i + 1].name : smartName;
+        if (entry === undefined || entry['now'] !== member) { return false; }
+      }
+      return scopedCurrent();
+    } catch (e) {
+      AppLogger.warn(TAG, `restore Smart automatic selection failed: ${AppLogger.errText(e)}`);
+      return false;
+    }
+  }
+
   /** Select only the active primary path; service groups retain their own policies. */
   async selectNode(nodeName: string, groupName: string = 'PROXY'): Promise<boolean> {
     return this.selectNodeInGroup(groupName, nodeName);
@@ -779,7 +842,14 @@ export class ClashApiService {
               const proxy = value as Record<string, Object>;
               const name = proxy['name'];
               if (typeof name !== 'string' || name.length === 0 || typeof proxy['type'] !== 'string') { continue; }
-              if (occupied.has(name)) { continue; }
+              if (occupied.has(name)) {
+                const existing = table[name] as Record<string, Object>;
+                if (existing !== null && typeof existing === 'object'
+                  && existing['provider-name'] === providerName) {
+                  owners.set(name, providerName);
+                }
+                continue;
+              }
               table[name] = proxy;
               occupied.add(name);
               owners.set(name, providerName);

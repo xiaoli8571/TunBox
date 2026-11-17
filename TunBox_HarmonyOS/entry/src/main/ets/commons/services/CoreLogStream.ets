@@ -75,6 +75,10 @@ export class CoreLogStream {
     }
   }
 
+  listenerCount(): number {
+    return this.listeners.length;
+  }
+
   private emit(): void {
     // 拷贝一份当前缓冲，避免监听方直接持有内部数组
     const snap = this.snapshot();

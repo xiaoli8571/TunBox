@@ -42,6 +42,7 @@ import { CoreGroup, CoreCatalogModel } from '../commons/tunbox/CoreCatalog';
 import { LatencyContext, LatencyRecord, LatencyState } from '../commons/services/LatencyState';
 import { ProxyPanelMembers } from '../commons/tunbox/ProxyPanelMembers';
 import { AppLogger } from '../commons/utils/AppLogger';
+import { ArrayDataSource } from '../commons/utils/ArrayDataSource';
 
 const TAG = 'SubscriptionSection';
 
@@ -497,42 +498,47 @@ function withExportSkeleton(profileYaml: string): string {  if (profileYaml.incl
 
 @Component
 export struct SubscriptionSection {
-  @StorageLink('theme_revision') themeRevision: number = 0;
+  @StorageLink('theme_revision') @Watch('syncPanelRowsSource') themeRevision: number = 0;
   @StorageLink('smart_model_seq') @Watch('refreshSmartEntry') smartModelSeq: number = 0;
   @State private smartVisible: boolean = false;
   @State private smartSelected: boolean = false;
   private smartRefreshRevision: number = 0;
-  @State private subs: Subscription[] = [];
-  @State private showPanel: boolean = false;
-  @State private panelSubId: string = '';
-  @State private selectedGroup: string = '';
+  @State @Watch('syncPanelRowsSource') private subs: Subscription[] = [];
+  @State @Watch('syncPanelRowsSource') private showPanel: boolean = false;
+  @State @Watch('syncPanelRowsSource') private panelSubId: string = '';
+  @State @Watch('syncPanelRowsSource') private selectedGroup: string = '';
   @State private currentProfileId: string = '';
-  @State private currentNodeName: string = '';
-  @State private coreRevision: number = 0;
-  @State private latencyRevision: number = 0;
+  @State @Watch('syncPanelRowsSource') private currentNodeName: string = '';
+  @State @Watch('syncPanelRowsSource') private coreRevision: number = 0;
+  @State @Watch('syncPanelRowsSource') private latencyRevision: number = 0;
   @State private refreshingIds: string[] = [];
   @State private testingIds: string[] = [];
-  @State private sortByDelay: boolean = true;
+  @State @Watch('syncPanelRowsSource') private sortByDelay: boolean = true;
   /**
    * 节点列表排布（2026-11-03 用户要求：「按延迟」左边加一个双列 / 单列切换按钮）。
    * false = 单列（沿用原来一行一节点），true = 双列紧凑单元格（一行两个）。
    * 与 `sortByDelay` 一样是面板内的即时状态，不进 AppSettings。
    */
-  @State private gridMode: boolean = false;
+  @State @Watch('syncPanelRowsSource') private gridMode: boolean = false;
   @State private selectingMember: string = '';
   /**
    * 「长按删除节点」底部弹层（2026-10-29 用户要求：“长按任意节点底部弹删除框，
    * 可以多选也可以单独删除”）。
    * 长按时只勾中该节点（= 单独删除），再点其它行就变成多选，最后一次性提交。
    */
-  @State private deleteSheetOn: boolean = false;
-  @State private deleteSheetIds: string[] = [];
+  @State @Watch('syncPanelRowsSource') private deleteSheetOn: boolean = false;
+  @State @Watch('syncPanelRowsSource') private deleteSheetIds: string[] = [];
   /**
    * 节点集合变更计数。
    * 真删后 `service.nodes` 是内部数组变更，只调 `reload()` 拿到的是「同内容新数组」，
    * ForEach 的 key 拼了它才能判定「这一行真的没了」——否则删完列表还看得见。
    */
-  @State private nodeRevision: number = 0;
+  @State @Watch('syncPanelRowsSource') private nodeRevision: number = 0;
+  private panelRowsSource: ArrayDataSource<ProxyNode[]> = new ArrayDataSource<ProxyNode[]>();
+
+  private syncPanelRowsSource(): void {
+    this.panelRowsSource.replaceAll(this.showPanel ? this.panelNodeRows() : []);
+  }
   /**
    * 面板顶部「♻️ 自动选择」入口（2026-10-29 用户口径：
    * **每个订阅展开后都要有自己的自动选择行**）。
@@ -560,8 +566,6 @@ export struct SubscriptionSection {
    */
   /** 状态栏高度（vp）：全屏覆盖层内容要从状态栏之下起排 */
   @State private statusBarH: number = 24;
-  /** 冷启动补重载的定时器句柄（aboutToDisappear 里统一取消） */
-  private reloadTimers: number[] = [];
 
   // ── 长按拖动排序（2026-10-30 用户要求：长按订阅可以拖动排序）──
   /** 正在拖动的订阅 id（'' = 未拖动）；同时用作「是否处于拖动中」的总闸门 */
@@ -711,19 +715,17 @@ export struct SubscriptionSection {
     this.reload();
     this.syncCoreCatalog();
     this.measureStatusBar();
-    if (this.subs.length === 0) {
-      // 冷启动时订阅 hydrate 可能还没完成：补两次重载。句柄要留着 —— 组件在这 1.6s 内
-      // 被销毁（切走页签前的重建）时必须取消，否则 reload() 会跑在已销毁的组件上。
-      this.reloadTimers.push(setTimeout((): void => { this.reload(); }, 600));
-      this.reloadTimers.push(setTimeout((): void => { this.reload(); }, 1600));
-    }
+    // 复用订阅服务的初始化 Promise，数据一就绪就刷新，不猜测 600/1600ms 等待窗口。
+    this.service.init(getContext(this) as Context).then((): void => {
+      if (!this.nodeSetBound) { return; }
+      this.reload();
+      this.syncCoreCatalog();
+    }).catch((e: Object): void => {
+      AppLogger.warn(TAG, `subscription initialization failed: ${AppLogger.errText(e)}`);
+    });
   }
 
   aboutToDisappear(): void {
-    for (const id of this.reloadTimers) {
-      clearTimeout(id);
-    }
-    this.reloadTimers = [];
     this.finishAgeKey('');
     this.ageKeyDialog.close();
     if (this.latencyBound) {
@@ -782,6 +784,7 @@ export struct SubscriptionSection {
     // 偏好必须从磁盘读：本组件此前从未 load 过 AppSettings，
     // 导致「选完节点→重进面板」时 preferredNodeName 恒为空 → 勾选丢失（真机复现）。
     SettingsService.load().then((loaded: AppSettings): void => {
+      if (!this.nodeSetBound) { return; }
       this.settings = loaded;
       this.sortByDelay = loaded.nodeListSortMode !== 'default';
       // 间隔是全局设置（2026-10-29）：跟着 settings 一起刷新，弹窗打开时就能看到真值
@@ -1080,8 +1083,13 @@ export struct SubscriptionSection {
     for (let i = 0; i < row.length; i++) {
       ids += `${row[i].id}:${this.isDeleteChecked(row[i].id)},`;
     }
+    const act: string = row.map((n: ProxyNode): string => this.isActiveNode(n) ? '1' : '0').join('');
+    const del: string = this.deleteSheetOn
+      ? row.map((n: ProxyNode): string => this.isDeleteChecked(n.id) ? '1' : '0').join('')
+      : '';
     return `${ids}|${this.gridMode ? 'g' : 'l'}|${this.selectedGroup}|${this.latencyRevision}`
-      + `|${this.coreRevision}|${this.sortByDelay}|${this.nodeRevision}|${this.deleteSheetOn}`;
+      + `|${this.coreRevision}|${this.sortByDelay}|${this.nodeRevision}|${this.deleteSheetOn}`
+      + `|${act}|${del}|${this.themeRevision}`;
   }
 
   /**
@@ -2533,7 +2541,7 @@ export struct SubscriptionSection {
           }
           // 2026-11-03 用户第二轮口径（对齐 FlClash）：组行就是可选项，点一下直接选中，
           // 不展开、不下钻，所以列表里没有「上级：xxx」这一行（ClashPlus/FlClash 都没有）。
-          ForEach(this.panelNodeRows(), (row: ProxyNode[]) => {
+          LazyForEach(this.panelRowsSource, (row: ProxyNode[]) => {
             ListItem() {
               if (this.gridMode) {
                 // 双列：一行两个紧凑单元格；节点总数为奇数时最后一行只占左半边。
@@ -2553,6 +2561,7 @@ export struct SubscriptionSection {
             }
           }, (row: ProxyNode[]): string => this.panelRowKey(row))
         }
+        .cachedCount(6)
         .width('100%')
         .layoutWeight(1)
         .padding({ left: 24, right: 24 })

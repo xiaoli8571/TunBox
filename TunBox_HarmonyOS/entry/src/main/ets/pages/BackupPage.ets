@@ -42,7 +42,7 @@ struct BackupPasswordDialog {
           .fontSize(16).fontWeight(FontWeight.Bold).fontColor(TunBoxColors.textPrimaryFor(this.themeRevision)).layoutWeight(1)
       }.width('100%')
       if (this.mode === 'export') {
-        Text('使用 AES-256-GCM 加密备份。留空则导出明文；密码至少 4 个字符，遗忘后无法恢复。')
+        Text(this.attemptHint.length > 0 ? this.attemptHint : '使用 AES-256-GCM 加密备份。留空则导出明文；密码至少 4 个字符，遗忘后无法恢复。')
           .fontSize(11.5).fontColor(TunBoxColors.textMutedFor(this.themeRevision)).width('100%')
       } else {
         Text(this.attemptHint.length > 0 ? this.attemptHint : '此备份已加密，请输入导出时设置的密码。')
@@ -70,7 +70,7 @@ struct BackupPasswordDialog {
           .layoutWeight(1).height(38).borderRadius(8)
           .backgroundColor(TunBoxColors.primaryFor(this.themeRevision)).fontColor(Color.White).fontSize(13)
           .onClick(() => {
-            if (this.mode === 'import' && this.password.length < 4) {
+            if ((this.mode === 'import' || this.password.length > 0) && this.password.length < 4) {
               this.attemptHint = '密码至少 4 个字符，请重新输入。';
               return;
             }
@@ -147,6 +147,10 @@ struct BackupPage {
   private async doExport(): Promise<void> {
     try {
       const password = this.exportPassword;
+      if (password.length > 0 && password.length < 4) {
+        promptAction.showToast({ message: '密码至少 4 个字符，请重新输入。' });
+        return;
+      }
       const docPicker = new picker.DocumentViewPicker(getContext(this) as Context);
       const opts = new picker.DocumentSaveOptions();
       opts.newFileNames = [BackupRestoreService.defaultFileName()];
@@ -157,7 +161,7 @@ struct BackupPage {
       }
       let json = await BackupRestoreService.exportJsonWithSettings(this.settings);
       if (password.length >= 4) {
-        const enc = BackupCrypto.encrypt(json, password);
+        const enc = await BackupCrypto.encryptAsync(json, password);
         if (!enc.ok) {
           promptAction.showToast({ message: enc.message });
           return;
@@ -211,7 +215,7 @@ struct BackupPage {
         const buf = new ArrayBuffer(Number(stat.size));
         let readLen = 0;
         while (readLen < Number(stat.size)) {
-          const chunk = fs.readSync(file.fd, buf, { offset: readLen, length: Number(stat.size) - readLen });
+          const chunk = await fs.read(file.fd, buf, { offset: readLen, length: Number(stat.size) - readLen });
           if (chunk <= 0) {
             break;
           }
@@ -235,8 +239,8 @@ struct BackupPage {
   }
 
   /** 对导入文本尝试解密：成功→继续导入；失败→重开密码弹窗（最多 3 次） */
-  private decryptImportedBackup(text: string, password: string): void {
-    const dec = BackupCrypto.decrypt(text, password);
+  private async decryptImportedBackup(text: string, password: string): Promise<void> {
+    const dec = await BackupCrypto.decryptAsync(text, password);
     if (dec.ok) {
       this.importPendingText = '';
       this.importAttempt = 0;
