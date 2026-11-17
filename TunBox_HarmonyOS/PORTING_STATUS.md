@@ -447,7 +447,7 @@ $env:Path = 'C:\Program Files\Huawei\DevEco Studio\jbr\bin;' + $env:Path
 
 - **问题修复（Part 1）**：
   - `BackupCrypto.ets` 与 `BackupPage.ets`：修正 `AES256|GCM|NoPadding` / `GcmParamsSpec` 16 字节 `authTag` 拼接与拆分，并通过 `@Concurrent` + `taskpool` 异步加解密与异步文件读取避免大备份阻塞 UI 线程。
-  - `CoreLogStream.ets` 与 `DnsQueryPage.ets`：新增 `listenerCount()`；`aboutToDisappear()` 仅在仍有监听者时维持 `'info'` 日志流，否则显式 `close()` 避免页面退出后 WebSocket 泄漏。
+  - `CoreLogStream.ets` 与 `DnsQueryPage.ets`：新增 `listenerCount()`；`aboutToDisappear()` 仅在仍有监听者时维持 `'info'` 日志流，否则显式 `close()` 避免页面退出后 WebSocket 泄漏；并修复真机巡检发现的 `ws.connect` 传参未按 `WebSocketRequestOptions` 包装 `{ header, proxy: 'no-proxy' }` 导致「DNS 查询」始终显示未连接内核、`on('error')` 日志 `undefined` 的问题。
   - `mihomo-build/.../cshared_main.go` + 重编 `entry/libs/arm64-v8a/libgojni.so`（`66,182,560` 字节，SHA256 `E6973D88...FB903BC`）：移除 `TunBoxInit` 中的 `redirectCoreLogs`，改为仅由 `TunBoxStart` 将 `coreLogOnce` 绑定到配置目录 `core.log`，消除多进程/测速核日志竞争；`DiagnosticExportService.ets` 补充 `isolated-latency/core.log*` 导出。
 - **性能与模块化（Part 4）**：
   - 新增 `ArrayDataSource.ets`，将 `DnsQueryPage.ets`、`ConnectionsPage.ets`、`NodeSelectionPage.ets`、`SubscriptionSection.ets` 的长列表迁移为 `LazyForEach` + `ArrayDataSource` + `.cachedCount(6)`。
@@ -457,4 +457,7 @@ $env:Path = 'C:\Program Files\Huawei\DevEco Studio\jbr\bin;' + $env:Path
   - `ClashApiService.ets` 的 `withProviderProxies` 在 `/proxies` 已包含 provider 节点且 `provider-name` 匹配时补全 `owners` 归属映射，避免漏记 provider 归属。
   - `SettingsPage.ets` 补充进入 `ProfileEditorPage`（配置编辑与覆写）的设置入口。
 - **测试、门禁与构建状态**：
-  - 修复 `ohosTest` `LogicTest.ets` 过时调用/断言并新增 `Feature090Test.ets`（已注册于 `List.test.ets`），同步 `scripts/verify-*.mjs` 至 0.9.0 设计；本轮因无物理设备接入（`hdc list targets` 为空），未执行真机装包冒烟与真机 `ohosTest` 运行。
+  - 修复 `ohosTest` `LogicTest.ets` 与 `VpnArchTest.ets` 过时调用/断言并新增 `Feature090Test.ets`（已注册于 `List.test.ets`），同步 `scripts/verify-*.mjs` 至 0.9.0 设计。
+  - **真机实测与日志验证（2026-11-17，`MLR-AL00` / `192.168.10.7:39933`）**：
+    - 真机运行 `aa test -b com.tunbox.client -m entry_test -s unittest OpenHarmonyTestRunner`：`Tests run: 79, Failure: 0, Error: 0, Pass: 79, Ignore: 0`（`LogicTest` + `VpnArchTest` + `Feature090Test` 全部通过）。
+    - 真机 `uitest` + `app.log`/`vpn.log` 巡检：覆盖安装 `0.9.0 (577)` 后，VPN 双栈隧道重连自愈成功（1.22s，PSS 内存 70–79 MB，今日 `app.log` 0 条 ERROR），「数据」页 `google.com`（1398 ms）/ `github.com`（931 ms）经代理握手通过，「设置 → 配置编辑与覆写 (`ProfileEditorPage`)」、「备份与恢复 (`BackupPage`)」、「DNS 查询 (`DnsQueryPage`)」（确认 `CoreLogStream: log stream open (level=debug)` 及状态“实时”）与主页订阅展开面板（`LazyForEach`）均实测正常。

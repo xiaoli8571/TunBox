@@ -170,6 +170,7 @@ export function vpnArchTest() {
       const settings = new AppSettings();
       const node = new ProxyNode();
       node.name = 'UT-HK';
+      node.proxyType = 'ss';
       node.server = 'h.example.com';
       node.port = 443;
       node.method = 'aes-128-gcm';
