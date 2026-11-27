@@ -23,6 +23,11 @@
       // 启动按钮按下触觉反馈（CelestialPowerOrb）：system_grant 普通权限，安装即授予
       { "name": "ohos.permission.VIBRATE" },
       { "name": "ohos.permission.KEEP_BACKGROUND_RUNNING", "reason": "$string:bg_task_reason", "usedScene": { "abilities": ["EntryAbility", "VpnExtensionAbility"], "when": "inuse" } }
+      // 2026-11-27 真机取证：声明 ohos.permission.KEEP_BACKGROUND_RUNNING_SYSTEM 后安装被拒
+      // （code:9568289 grant request permissions failed），故不得声明。该权限是 taskKeeping 在非 PC
+      // 设备上的前置条件；同机 FlClash 0.8.99 因签名 profile 含该权限才拿到 :vpn 回收权重 100，
+      // 本应用仅有 dataTransfer 时为 500。代码侧已改为优先申请 taskKeeping、失败回落 dataTransfer，
+      // 待 AGC 授予该权限后无需再改代码即可生效。
       // 权限最小化（2026-10-07 评审）：GET_BUNDLE_INFO 已移除 —— 唯一消费方 AppInfo 使用
       // bundleManager.getBundleInfoForSelfSync 读取自身版本号（官方未标注需要权限，官方示例均不声明）。
       // 权限红线（安装 ACL 校验会失败的受限权限，一律不得声明）：

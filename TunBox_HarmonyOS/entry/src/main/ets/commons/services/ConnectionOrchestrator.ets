@@ -42,7 +42,7 @@ import { TaskProgressUpdater } from './TaskProgressUpdater';
 import { TunnelAuthorityState, resolveAuthority, parseExtensionStatus, ExtensionStatusView, deriveUiPhase } from './TunnelAuthority';
 import {
   MAX_STATE_FILE_BYTES,
-  SyncReadResult, clearPrivateArtifacts, heartbeatAgeFromText, testConfigFileName
+  SyncReadResult, clearPrivateArtifacts, heartbeatAgeFromText, parseHeartbeatTimestamp, testConfigFileName
 } from './RuntimeFilePolicy';
 import { chmodPrivate, ensurePrivateDir, privateFs, removeTestConfigs } from './PrivateFileStore';
 import { ConnState } from './connection/ConnState';
@@ -179,6 +179,29 @@ const READINESS_INITIAL_DELAY_MS = 40;
 const READINESS_MAX_DELAY_MS = 300;
 /** Two-second traffic sampling reduces /connections allocations and UI redraws. */
 const TRAFFIC_POLL_INTERVAL_MS = 2000;
+/** 应用退到后台后的流量轮询间隔（ms）：降低 /connections 与通知 IPC 唤醒频率，回前台立即恢复 2s */
+const BG_TRAFFIC_POLL_INTERVAL_MS = 15000;
+/** 运行时配置文件最大读取字节数（与扩展侧 readConfigText 8MB 上限一致，覆盖大型 JSON/YAML 配置） */
+const MAX_CONFIG_READ_BYTES = 8 * 1024 * 1024;
+
+export type SubscriptionApplyState = 'offline' | 'pending' | 'applied' | 'unconfirmed' | 'rolled-back';
+
+/** Existing hot reload outcome, scoped to the submitted profile and tunnel session. */
+class HotProfileApplyEvidence {
+  profileId: string = '';
+  revision: string = '';
+  connectSeq: number = -1;
+  generation: number = -1;
+  rolledBack: boolean = false;
+}
+
+/** 从运行配置（JSON 或 YAML）解析出的本地控制器与端口元数据（ArkTS 显式类型类） */
+class RuntimeEndpoint {
+  public apiPort: number = 0;
+  public mixedPort: number = 0;
+  public dnsPort: number = 0;
+  public mode: string = '';
+}
 /** 测速内核停扩展的重试次数与间隔：停失败必须重试，或至少让下次启动能正确重建 */
 const TEST_CORE_STOP_ATTEMPTS = 2;
 const TEST_CORE_STOP_RETRY_DELAY_MS = 300;
@@ -323,6 +346,16 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private trafficTimer: number = -1;
   /** Prevent overlapping requests when a traffic poll is slow. */
   private trafficPollRunning: boolean = false;
+  /** 应用处于后台时降频轮询流量，避免 2s 一次的 /connections 与实况窗 IPC 持续唤醒。 */
+  private appInBackground: boolean = false;
+  private lastBgTrafficPollAt: number = 0;
+
+  setAppBackground(inBackground: boolean): void {
+    this.appInBackground = inBackground;
+    if (!inBackground) {
+      this.lastBgTrafficPollAt = 0;
+    }
+  }
   private connectSeq: number = 0; // 进程内启动序列，仅用于取消同进程旧连接流程
   /**
    * 持久化 VPN 会话代次。每次用户连接或主动停止前递增并写入 ConnectionSnapshot；
@@ -416,6 +449,12 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private pendingProfileId: string = '';
   private pendingProfileRevision: string = '';
   private appliedProfileRevision: string = '';
+  /** Only tunnel acknowledgements, never the headless latency core. */
+  private tunnelProfileSeq: number = -1;
+  private tunnelProfileGeneration: number = -1;
+  private hotProfileApply: HotProfileApplyEvidence | null = null;
+  private lastGoodConfigSeq: number = -1;
+  private lastGoodConfigFingerprint: string = '';
   /**
    * 「内核接受了一份配置」的序号：隧道起核 / 热重载 / 测速核就绪 / 热重载回滚各 +1。
    *
@@ -470,6 +509,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private coreDownLastAt: number = 0;
   private monitorGeneration: number = 0;
   private livenessPollRunning: boolean = false;
+  private trafficConsecutiveFailures: number = 0;
   private inRepairConnect: boolean = false;
 
   // ── 第二阶段：连续失败 → 自动切换节点 ──────────────────────────────
@@ -665,9 +705,19 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       this.init(context);
       const snap = await SettingsService.loadSnapshot();
       if (!snap.desiredConnected) {
+        if (this.state === ConnState.CONNECTED || this.state === ConnState.RECOVERING) {
+          const view = this.extensionStatus();
+          this.reconcileExternalStop('restore-no-intent',
+            view.ok && view.phase === 'failed' ? view.detail : '');
+        }
         return 'no-intent';
       }
       if (snap.phase !== 'connecting' && snap.phase !== 'connected' && snap.phase !== 'recovering') {
+        if (this.state === ConnState.CONNECTED || this.state === ConnState.RECOVERING) {
+          const view = this.extensionStatus();
+          this.reconcileExternalStop(`restore-phase-${snap.phase}`,
+            view.ok && view.phase === 'failed' ? view.detail : '');
+        }
         AppLogger.info(TAG, `restore skipped: snapshot phase=${snap.phase}`);
         return `phase-${snap.phase}`;
       }
@@ -686,9 +736,11 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         const changedSession = this.sessionGeneration !== snap.sessionGeneration;
         this.sessionGeneration = snap.sessionGeneration;
         if (changedSession || this.startedAt <= 0) { this.startedAt = snap.startedAt; }
+        this.lastError = '';
         this.lastNodeName = snap.nodeName;
         this.lastSubs = SubscriptionService.instance();
         this.lastNode = this.lastSubs.nodes.find((node: ProxyNode): boolean => node.name === snap.nodeName) ?? null;
+        TaskProgressUpdater.setSessionStartedAt(this.startedAt);
         if (this.state === ConnState.DISCONNECTED || this.state === ConnState.ERROR) {
           this.setState(ConnState.RECOVERING);
         }
@@ -792,7 +844,95 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return ready;
   }
 
-  /** 恢复真实隧道的 controller；只读本机配置头，凭据仍只从 AssetStore 获取。 */
+  /**
+   * 仅接纳绑定在 127.0.0.1 回环地址上的合法端口（1..65535）；任何非回环地址一律返回 0。
+   */
+  private static parseLoopbackPort(raw: string): number {
+    const trimmed = raw.trim().replace(/^['"]|['"]$/g, '').trim();
+    const m = /^127\.0\.0\.1:(\d{1,5})$/.exec(trimmed);
+    if (m === null) {
+      return 0;
+    }
+    const port = Number(m[1]);
+    return Number.isFinite(port) && port > 0 && port <= 65535 ? port : 0;
+  }
+
+  /**
+   * 从运行配置文件（支持 TunBoxProfileBuilder 的单行 JSON 与历史多行 YAML）提取控制器与端口。
+   *
+   * 2026-11-19 修复：TunBoxProfileBuilder 输出的是单行压缩 JSON，`external-controller` 常位于
+   * 4KB 之后，且原多行 YAML 正则对 JSON 恒不匹配 —— 导致 UI 重启或回前台时 `restoreTunnelController`
+   * 恒返回 false，误判存活隧道已死或无法接管。
+   */
+  private static parseRuntimeEndpointFromConfig(text: string): RuntimeEndpoint | null {
+    const trimmed = text.trimStart();
+    if (trimmed.length === 0) {
+      return null;
+    }
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed) as Object;
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const map = parsed as Record<string, Object>;
+          const extRaw = map['external-controller'];
+          const apiPort = typeof extRaw === 'string'
+            ? ConnectionOrchestrator.parseLoopbackPort(extRaw) : 0;
+          if (apiPort <= 0) {
+            return null;
+          }
+          const out = new RuntimeEndpoint();
+          out.apiPort = apiPort;
+          const modeRaw = map['mode'];
+          if (modeRaw === 'rule' || modeRaw === 'global' || modeRaw === 'direct') {
+            out.mode = modeRaw as string;
+          }
+          const mixedRaw = map['mixed-port'];
+          const mixedNum = typeof mixedRaw === 'number' ? mixedRaw
+            : (typeof mixedRaw === 'string' ? Number(mixedRaw) : 0);
+          if (Number.isFinite(mixedNum) && mixedNum > 0 && mixedNum <= 65535) {
+            out.mixedPort = Math.floor(mixedNum);
+          }
+          const dnsObj = map['dns'];
+          if (dnsObj !== null && dnsObj !== undefined && typeof dnsObj === 'object' && !Array.isArray(dnsObj)) {
+            const dnsMap = dnsObj as Record<string, Object>;
+            const listenRaw = dnsMap['listen'];
+            const dnsPort = typeof listenRaw === 'string'
+              ? ConnectionOrchestrator.parseLoopbackPort(listenRaw) : 0;
+            if (dnsPort > 0) {
+              out.dnsPort = dnsPort;
+            }
+          }
+          return out;
+        }
+      } catch (_jsonErr) {
+        // JSON 解析失败（如半截文本）不回落伪造端口
+        return null;
+      }
+      return null;
+    }
+    const match = /^external-controller:[ \t]*['"]?127\.0\.0\.1:(\d{1,5})['"]?[ \t]*\r?$/m.exec(text);
+    const port = match === null ? 0 : Number(match[1]);
+    if (port <= 0 || port > 65535) {
+      return null;
+    }
+    const out = new RuntimeEndpoint();
+    out.apiPort = port;
+    const mode = /^mode:[ \t]*['"]?(rule|global|direct)['"]?[ \t]*\r?$/m.exec(text);
+    if (mode !== null) {
+      out.mode = mode[1];
+    }
+    const mixed = /^mixed-port:[ \t]*(\d{1,5})[ \t]*\r?$/m.exec(text);
+    if (mixed !== null && Number(mixed[1]) > 0 && Number(mixed[1]) <= 65535) {
+      out.mixedPort = Number(mixed[1]);
+    }
+    const dns = /^  listen:[ \t]*['"]?127\.0\.0\.1:(\d{1,5})['"]?[ \t]*\r?$/m.exec(text);
+    if (dns !== null && Number(dns[1]) > 0 && Number(dns[1]) <= 65535) {
+      out.dnsPort = Number(dns[1]);
+    }
+    return out;
+  }
+
+  /** 恢复真实隧道的 controller；支持 YAML 头部快速读取与 JSON 完整配置解析，凭据只从 AssetStore 获取。 */
   private async restoreTunnelController(snapshot: ConnectionSnapshot, verifyResponse: boolean,
     applyRoute: boolean = true): Promise<boolean> {
     if (this.context === null || !snapshot.desiredConnected
@@ -803,12 +943,22 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
     const seq = this.connectSeq;
     try {
-      // 生成器把 external-controller 放在第二行；只取 4 KiB，不扫描/记录整份订阅配置。
-      const header = await privateFs.readCappedAsync(`${this.context.cacheDir}/${CONFIG_FILE}`, 4096);
-      const match = header.ok
-        ? /^external-controller:[ \t]*127\.0\.0\.1:(\d{1,5})[ \t]*\r?$/m.exec(header.text) : null;
-      const port = match === null ? 0 : Number(match[1]);
-      if (port <= 0 || port > 65535) { return false; }
+      const configFile = `${this.context.cacheDir}/${CONFIG_FILE}`;
+      let raw = await privateFs.readCappedAsync(configFile, 4096);
+      if (!raw.ok) {
+        return false;
+      }
+      let endpoint = ConnectionOrchestrator.parseRuntimeEndpointFromConfig(raw.text);
+      if (endpoint === null && raw.truncated) {
+        const full = await privateFs.readCappedAsync(configFile, MAX_CONFIG_READ_BYTES);
+        if (full.ok && !full.truncated) {
+          endpoint = ConnectionOrchestrator.parseRuntimeEndpointFromConfig(full.text);
+        }
+      }
+      if (endpoint === null || endpoint.apiPort <= 0 || endpoint.apiPort > 65535) {
+        return false;
+      }
+      const port = endpoint.apiPort;
       const secret = await SettingsService.getApiSecret();
       if (secret.length === 0) { return false; }
       const probe = new ClashApiService();
@@ -819,16 +969,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         return false;
       }
       this.apiPort = port;
-      const mode = /^mode:[ \t]*(rule|global|direct)[ \t]*\r?$/m.exec(header.text);
-      if (mode !== null) { this.runtimeProxyMode = mode[1]; }
-      const mixed = /^mixed-port:[ \t]*(\d{1,5})[ \t]*\r?$/m.exec(header.text);
-      const dns = /^  listen:[ \t]*127\.0\.0\.1:(\d{1,5})[ \t]*\r?$/m.exec(header.text);
-      if (mixed !== null && Number(mixed[1]) > 0 && Number(mixed[1]) <= 65535) {
-        this.mixedPort = Number(mixed[1]);
-      }
-      if (dns !== null && Number(dns[1]) > 0 && Number(dns[1]) <= 65535) {
-        this.dnsPort = Number(dns[1]);
-      }
+      if (endpoint.mode.length > 0) { this.runtimeProxyMode = endpoint.mode; }
+      if (endpoint.mixedPort > 0) { this.mixedPort = endpoint.mixedPort; }
+      if (endpoint.dnsPort > 0) { this.dnsPort = endpoint.dnsPort; }
       this.apiSecret = secret;
       this.api.setEndpoint(port, secret);
       if (applyRoute) { await this.activateAppHttpProxy('restore'); }
@@ -1096,6 +1239,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       privateFs.writePrivate(`${dst}.tmp`, snapshot);
       fs.renameSync(`${dst}.tmp`, dst);
       chmodPrivate(dst, 0o600);
+      if (this.appliedProfileId.length > 0 && this.appliedProfileRevision.length > 0) {
+        this.lastGoodConfigFingerprint = ProfileRepository.fingerprint(snapshot);
+        this.lastGoodConfigSeq = this.kernelConfigSeqValue;
+      }
     } catch (e) {
       AppLogger.warn(TAG, `last-good snapshot failed: ${AppLogger.errText(e)}`);
     }
@@ -1132,6 +1279,25 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 代价只是「下次冷启动的基准配置」仍是旧的一份（并且 last-good 会照常更新）。
       AppLogger.warn(TAG, `staged config promote failed: ${AppLogger.errText(e)}`);
     }
+  }
+
+  /**
+   * 暂存配置（`.next`）提升为正式 `mihomo_config.yaml` 后，把启动参数回退文件与
+   * Preferences 里的分流快照路径同步为正式路径：避免系统在无 want 参数下重启扩展时，
+   * 扩展按 mtime 选出 `mihomo_config.yaml` 却与快照里的 `.next` 路径不匹配而被拒。
+   */
+  private syncPromotedStartParams(configPath: string, mode: string, needsReview: boolean,
+    packagesJson: string): void {
+    this.writeStartParamsFile(configPath, mode, needsReview, packagesJson);
+    const routingSnap = new AppRoutingSnapshot();
+    routingSnap.appRoutingMode = mode;
+    routingSnap.appRoutingPackagesJson = packagesJson;
+    routingSnap.appRoutingNeedsReview = needsReview;
+    routingSnap.configPath = configPath;
+    routingSnap.ts = Date.now();
+    SettingsService.saveAppRoutingSnapshot(routingSnap).catch((e: Error): void => {
+      AppLogger.warn(TAG, `promoted app routing snapshot persist failed: ${AppLogger.errText(e)}`);
+    });
   }
 
   /**
@@ -1191,6 +1357,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     this.reloading = true;
     const seq = this.connectSeq;
     const generation = this.sessionGeneration;
+    let receipt: HotProfileApplyEvidence | null = null;
     try {
       const settings: AppSettings = await SettingsService.load();
       let target = node;
@@ -1224,6 +1391,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       hotPorts.dnsPort = this.dnsPort;
       const hotProfile = await this.hydrateAndBuildProfile(subs, settings, target.name, hotPorts, this.apiSecret,
         this.lastProxyHosts, this.lastSmartModelReady, this.lastGeoipReady, ruleProviderFileReady);
+      const submittedId = this.pendingProfileId;
+      const submittedRevision = this.pendingProfileRevision;
+      receipt = new HotProfileApplyEvidence();
+      receipt.profileId = submittedId;
+      receipt.revision = submittedRevision;
+      receipt.connectSeq = seq;
+      receipt.generation = generation;
       const hotBuilt = await RuntimeConfigBuilder.buildRuntimeConfig(hotProfile, RuntimeConfigMode.TUNNEL);
       // 与 connect 同口径：钉选必须钉最终 YAML 的 PROXY 组首成员，否则 PUT 400 →
       // 回滚热重载（节点被 validNodes 过滤 / 原文接管时尤其常见）。
@@ -1248,6 +1422,11 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 内核拒载时磁盘上那份「上次能用的配置」保持原样 —— 否则一次坏规则就是重启即整份拒载。
       const stagedPath = `${configPath}.next`;
       privateFs.writePrivate(stagedPath, safeYaml);
+      const hadConfirmedTunnel = this.isRuleSessionCurrent(this.tunnelProfileSeq, this.tunnelProfileGeneration);
+      const priorConfigSeq = this.kernelConfigSeqValue;
+      this.hotProfileApply = receipt;
+      // A PUT in flight makes the previous running revision uncertain.
+      this.tunnelProfileSeq = -1;
       const reloaded = await this.api.reloadFromPath(stagedPath);
       if (!this.isRuleSessionCurrent(seq, generation)) {
         return false;
@@ -1267,15 +1446,26 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         || await this.api.selectNode(hotEffectiveName, this.kernelSelection.groupName());
       if (!this.isRuleSessionCurrent(seq, generation)) { return false; }
       if (!pinned) {
+        const knownPrevious = hadConfirmedTunnel && rollbackPath === lastGoodPath
+          && this.hasKnownLastGoodConfig(lastGoodPath, priorConfigSeq);
         const restored = await this.api.reloadFromPath(rollbackPath);
         // 回滚成功同样是「内核换了一份配置」（暂存配置已被它加载过，各组选择已重置）。
         if (restored) { this.kernelConfigSeqValue++; }
         if (!this.isRuleSessionCurrent(seq, generation)) { return false; }
-        if (restored) { await this.api.selectNode(this.lastNodeName, this.kernelSelection.groupName()); }
+        if (restored) {
+          await this.api.selectNode(this.lastNodeName, this.kernelSelection.groupName());
+          if (knownPrevious && this.isRuleSessionCurrent(seq, generation)) {
+            this.lastGoodConfigSeq = this.kernelConfigSeqValue;
+            this.tunnelProfileSeq = seq;
+            this.tunnelProfileGeneration = generation;
+            receipt.rolledBack = true;
+          }
+        }
         AppLogger.warn(TAG, `[hot-reload] selection failed; rollback accepted=${restored}`);
         return false;
       }
       this.confirmProfileApplied('hot-reload');
+      if (!this.hasAppliedProfileRevision(submittedId, submittedRevision)) { this.tunnelProfileSeq = -1; }
       // 内核已接受暂存配置 → 原子替换正式配置（同目录 rename）。
       // 即便这一步失败，内核已按暂存文件生效，本轮功能不受影响，只是下次连接会重写。
       try {
@@ -1296,6 +1486,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       this.notify();
       return true;
     } catch (e) {
+      if (receipt !== null && this.isRuleSessionCurrent(seq, generation)) { this.hotProfileApply = receipt; }
       AppLogger.warn(TAG, `[hot-reload] exception: ${AppLogger.errText(e)} (${reason})`);
       return false;
     } finally {
@@ -1361,9 +1552,41 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return this.appliedProfileId;
   }
 
+  /** Read-only identity of the profile revision acknowledged by the core. */
+  hasAppliedProfileRevision(profileId: string, revision: string): boolean {
+    return profileId.length > 0 && revision.length > 0 && this.appliedProfileId === profileId
+      && this.appliedProfileRevision === revision;
+  }
+
   /** 内核接受配置的序号（见 `kernelConfigSeqValue`）；只增不减，变了说明节点目录可能已变。 */
   kernelConfigSeq(): number {
     return this.kernelConfigSeqValue;
+  }
+
+  subscriptionApplyState(profileId: string, revision: string): SubscriptionApplyState {
+    if (profileId.length === 0 || revision.length === 0) { return 'unconfirmed'; }
+    if (this.state === ConnState.DISCONNECTED) { return 'offline'; }
+    if (this.disconnectRequested || this.state === ConnState.DISCONNECTING || this.state === ConnState.ERROR) {
+      return 'unconfirmed';
+    }
+    if (this.state !== ConnState.CONNECTED) { return 'pending'; }
+    const confirmed = this.isRuleSessionCurrent(this.tunnelProfileSeq, this.tunnelProfileGeneration);
+    if (confirmed && this.hasAppliedProfileRevision(profileId, revision)) { return 'applied'; }
+    const receipt = this.hotProfileApply;
+    if (receipt !== null && receipt.profileId === profileId && receipt.revision === revision
+      && this.isRuleSessionCurrent(receipt.connectSeq, receipt.generation)) {
+      return confirmed && receipt.rolledBack ? 'rolled-back' : 'unconfirmed';
+    }
+    return confirmed ? 'pending' : 'unconfirmed';
+  }
+
+  private hasKnownLastGoodConfig(path: string, configSeq: number): boolean {
+    if (this.lastGoodConfigSeq !== configSeq || this.lastGoodConfigFingerprint.length === 0) { return false; }
+    try {
+      const prior = privateFs.readCapped(path, MAX_CONFIG_READ_BYTES);
+      return prior.ok && !prior.truncated && prior.text.length > 0
+        && ProfileRepository.fingerprint(prior.text) === this.lastGoodConfigFingerprint;
+    } catch (_error) { return false; }
   }
 
   /**
@@ -1376,6 +1599,11 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private confirmProfileApplied(stage: string): void {
     // 先记序号再判空：内核已经换了配置这件事，不取决于我们手里有没有待确认的 profile id。
     this.kernelConfigSeqValue++;
+    this.hotProfileApply = null;
+    const tunnel = stage === 'tunnel' || stage === 'hot-reload';
+    const known = tunnel && this.pendingProfileId.length > 0 && this.pendingProfileRevision.length > 0;
+    this.tunnelProfileSeq = known ? this.connectSeq : -1;
+    this.tunnelProfileGeneration = known ? this.sessionGeneration : -1;
     if (this.pendingProfileId.length === 0) {
       return;
     }
@@ -1677,6 +1905,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       || !await this.isCurrentSession(snapshot.sessionGeneration)) { return ReconnectAttemptOutcome.SUPERSEDED; }
     if (responsive && authority.connected) {
       this.automaticRecoveryActive = false;
+      this.lastError = '';
+      TaskProgressUpdater.setSessionStartedAt(this.startedAt);
       this.setState(ConnState.CONNECTED);
       this.startMonitors();
       this.notify();
@@ -2516,7 +2746,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return res.ok ? res.text.trim() : '';
   }
 
-  private clearStartError(): void {
+  private clearStartError(clearStatus: boolean = true): void {
     if (this.context === null) {
       return;
     }
@@ -2530,12 +2760,15 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     } catch (e) {
       // 文件不存在属正常
     }
-    // Extension 权威态与心跳租约同属隧道生命周期，断开时一并清除，
-    // 防止 UI 冷启动读到上一会话的陈旧 running 而误判为已连接。
-    try {
-      fs.unlinkSync(`${this.context.cacheDir}/${EXTENSION_STATUS_FILE}`);
-    } catch (e) {
-      // 文件不存在属正常
+    // Extension 权威态与心跳租约同属隧道生命周期，启动前/断开时一并清除，
+    // 防止 UI 冷启动读到上一会话的陈旧 running 而误判为已连接；
+    // 连接成功时传入 clearStatus=false，保留扩展刚发布的运行态快照。
+    if (clearStatus) {
+      try {
+        fs.unlinkSync(`${this.context.cacheDir}/${EXTENSION_STATUS_FILE}`);
+      } catch (e) {
+        // 文件不存在属正常
+      }
     }
     // 拉起送达标记随启动生命周期复位（判定本身按时间戳过滤，清盘只为留痕干净）
     try {
@@ -2601,6 +2834,21 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     this.stateProbeHeartbeatAge = -1;
   }
 
+  /** 允许的跨进程心跳微小前倾容忍窗（ms）：覆盖异步读盘期间扩展刚刷新租约与 NTP 回调 */
+  private static readonly HEARTBEAT_FUTURE_TOLERANCE_MS: number = 5000;
+
+  private normalizeHeartbeatAge(text: string, nowMs: number): number {
+    const age = heartbeatAgeFromText(text, nowMs);
+    if (age >= 0) {
+      return age;
+    }
+    const ts = parseHeartbeatTimestamp(text);
+    if (ts > 0 && ts > nowMs && ts - nowMs <= ConnectionOrchestrator.HEARTBEAT_FUTURE_TOLERANCE_MS) {
+      return 0;
+    }
+    return -1;
+  }
+
   /**
    * 同步刷新探针缓存（**仅限同步上下文**，如 readStartOk 的既有调用点）。
    *
@@ -2626,7 +2874,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
     const res: SyncReadResult = privateFs.readCapped(
       `${this.context.cacheDir}/${HEARTBEAT_FILE}`, MAX_STATE_FILE_BYTES);
-    this.stateProbeHeartbeatAge = res.ok ? heartbeatAgeFromText(res.text, nowMs) : -1;
+    this.stateProbeHeartbeatAge = res.ok ? this.normalizeHeartbeatAge(res.text, nowMs) : -1;
     this.stateProbeCachedAt = nowMs;
   }
 
@@ -2654,7 +2902,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
     try {
       const text = await privateFs.readCappedAsync(heartbeatPath, MAX_STATE_FILE_BYTES);
-      this.stateProbeHeartbeatAge = text.ok ? heartbeatAgeFromText(text.text, nowMs) : -1;
+      const sampleNow = Date.now();
+      this.stateProbeHeartbeatAge = text.ok ? this.normalizeHeartbeatAge(text.text, sampleNow) : -1;
+      this.stateProbeCachedAt = sampleNow;
     } catch (e) {
       this.stateProbeHeartbeatAge = -1;
     }
@@ -2667,7 +2917,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     if (this.stateProbeHeartbeatAge < 0) {
       return -1;
     }
-    return this.stateProbeHeartbeatAge + Math.max(0, nowMs - this.stateProbeCachedAt);
+    return this.stateProbeHeartbeatAge + Math.max(0, Date.now() - this.stateProbeCachedAt);
   }
 
   /**
@@ -3956,6 +4206,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     // 先作废并等待测速启动/清理结算，再把共享扩展交给真实隧道。
     this.cancelTestCoreRecycle();
     this.testCoreLaunchGeneration++;
+    const hadActiveTestCore: boolean = this.testCoreFlight !== null
+      && (this.testCoreFlight.isActive() || this.testCoreFlight.isStarting());
     if (this.testCoreFlight !== null) { await this.stopTestCore(); }
     if (seq !== this.connectSeq || this.disconnectRequested) { return false; }
 
@@ -4083,6 +4335,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       const hadLiveTunnel = stateBeforeConnect === ConnState.CONNECTED
         || stateBeforeConnect === ConnState.RECOVERING
         || stateBeforeConnect === ConnState.DISCONNECTING
+        || hadActiveTestCore
         || this.isCoreAliveByHeartbeat();
       if (hadLiveTunnel) {
         await new Promise<void>((resolve) => setTimeout(() => resolve(), 400));
@@ -4128,14 +4381,14 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 并且把**本次要连的节点**排在最前解析，预算再紧也先把它 pin 住 ——
       // 连不上当前节点的代价远高于漏 pin 几个备用节点。
 
-      // IPv6 双栈（设置页开关，默认开）：这里只做「记录意图」，真正落地的两处分别是
+      // IPv6 双栈（设置页开关，默认关）：这里只做「记录意图」，真正落地的两处分别是
       //   ① YAML：RuntimeConfigBuilder 把 settings.ipv6Enabled 传给生成器（ipv6 / dns.ipv6
       //      两行同开同关；DNS 段是 redir-host，AAAA 走真实上游）；
       //   ② TUN：VpnExtensionAbility 读**同一份 YAML 的 ipv6 行**决定是否装 v6 地址与 ::/0。
       // 之所以不在这里额外下发 want 参数：TUN 与内核必须同源，YAML 已经是唯一真源，
       // 多一条 want 通道就多一个「两处不一致 ⇒ v6 黑洞/泄漏」的机会。
       // ipv6Active 仅供诊断/健康探针展示真实意图，不再参与任何下发决策。
-      this.ipv6Active = settings.ipv6Enabled !== false;
+      this.ipv6Active = settings.ipv6Enabled === true;
       const priorityDomains: string[] = (target.server.length > 0) ? [target.server] : [];
       // 端口探测提前发起，与下面的 DoH 预解析并行推进：两者互不依赖
       // （端口探测只 bind/close 本地回环，DoH 只发 HTTPS 查询），
@@ -4773,33 +5026,40 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         return false;
       }
       this.runtimeProxyMode = settings.proxyMode;
-      this.setState(ConnState.CONNECTED);
-      attempt.complete();
       this.startedAt = Date.now();
       this.recoveryAttempts = 0;
       this.automaticRecoveryActive = false;
-      this.startMonitors();
-      this.clearStartError(); // 连接成功，清掉启动标记文件
+      this.clearStartError(false); // 连接成功，清掉启动标记文件（保留扩展刚发布的权威状态 vpn_status.json）
       // 内核已接受本次配置 ⇒ 才把暂存文件提升为**正式配置**（2026-10-22 冷启动口径）：
       // 写 `${configPath}.tmp` 再 rename（同目录 rename 原子），任何时刻磁盘上都有一份完整文件；
       // 拒载路径从来不走到这里 ⇒ 正式配置保持上一份能用的字节。
       this.acceptStagedConfig(stagedConfigPath, configPath, preparedConfig);
       // 本次配置已被内核接受并真的连上 → 留作 last-good，供未来拒载时回滚。
       this.snapshotLastGoodConfig(preparedConfig);
+      this.syncPromotedStartParams(configPath, appRouting.mode, appRouting.needsReview, packagesJson);
       // 重连成功 → 取消挂起的退避定时器并复位尝试计数（禁止重连风暴）
       this.reconnectManager().resetAttempts();
       this.reconnectManager().cancel('connected');
-      this.notify();
-      AppLogger.info(TAG, `connect timing: prep=${tPrep}ms prelaunch=${tPrelaunch}ms`
-        + ` launch=${tLaunch}ms ready=${tReady}ms pinned=${Date.now() - connectT0}ms`
-        + ` total=${Date.now() - connectT0}ms`);
-      // 连接快照升格为 connected：同代写入。期间若用户已推进新代次（又点了
-      // 断开或连接）则放弃写入 —— 绝不用旧结果覆盖更新的用户意图。
+      // 连接快照先升格为 connected 再对外置 CONNECTED 与启监控，避免首轮监控读到旧 phase=connecting。
+      // 同代写入：期间若用户已推进新代次（又点了断开或连接）则放弃写入 —— 绝不用旧结果覆盖更新的用户意图。
       const committed = await this.updateSessionSnapshot(intentGeneration, true, 'connected',
         finalNodeName, this.startedAt);
       if (!committed) {
         AppLogger.warn(TAG, 'session generation moved on during connect; snapshot not overwritten');
       }
+      if (!attempt.checkpoint(this.attempts.currentGeneration()) || seq !== this.connectSeq
+        || this.disconnectRequested || !await this.isCurrentSession(intentGeneration)) {
+        await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+        return false;
+      }
+      TaskProgressUpdater.setSessionStartedAt(this.startedAt);
+      this.setState(ConnState.CONNECTED);
+      attempt.complete();
+      this.startMonitors();
+      this.notify();
+      AppLogger.info(TAG, `connect timing: prep=${tPrep}ms prelaunch=${tPrelaunch}ms`
+        + ` launch=${tLaunch}ms ready=${tReady}ms pinned=${Date.now() - connectT0}ms`
+        + ` total=${Date.now() - connectT0}ms`);
       // 集成点③：连接成功 → 复位该节点连续失败统计（复用 NodeSortPersistence 记录结构）
       await this.recordNodeSuccess(finalNodeName);
       if (seq !== this.connectSeq || this.disconnectRequested) {
@@ -4845,6 +5105,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       if (seq !== this.connectSeq || this.disconnectRequested) { return false; }
       this.setState(this.automaticRecoveryActive ? ConnState.RECOVERING : ConnState.DISCONNECTED);
       this.startedAt = 0;
+      TaskProgressUpdater.setSessionStartedAt(0);
       this.ipv6Active = false;
       this.traffic = { uploadBytes: 0, downloadBytes: 0, uploadSpeed: 0, downloadSpeed: 0 };
       this.api.resetTrafficBaseline();
@@ -4973,6 +5234,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     await this.disconnectInternal();
     this.setState(this.inRepairConnect ? ConnState.RECOVERING : ConnState.DISCONNECTED);
     this.startedAt = 0;
+    TaskProgressUpdater.setSessionStartedAt(0);
     this.traffic = { uploadBytes: 0, downloadBytes: 0, uploadSpeed: 0, downloadSpeed: 0 };
     this.api.resetTrafficBaseline();
     this.disconnectRequested = false;
@@ -5139,6 +5401,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private async disconnectInternal(expectedGeneration: number = 0, preserveIntent: boolean = false): Promise<void> {
     this.invalidateStateProbeCache();
     this.stopMonitors();
+    TaskProgressUpdater.setSessionStartedAt(0);
     // 隧道要没了：立刻撤销 App 级 HTTP 代理，否则后续请求全打到空端口
     AppProxyRoute.clear();
     // 测速内核与真实隧道互斥：断开/回滚路径一并回收单航班状态机（含配置清理）
@@ -5210,20 +5473,30 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       });
     }, CORE_LIVENESS_POLL_MS);
     this.trafficPollRunning = false;
+    this.trafficConsecutiveFailures = 0;
     this.trafficTimer = UnifiedScheduler.every(() => {
       if (this.trafficPollRunning || this.state !== ConnState.CONNECTED) {
         return;
+      }
+      if (this.appInBackground) {
+        const bgNow = Date.now();
+        if (this.lastBgTrafficPollAt > 0 && bgNow - this.lastBgTrafficPollAt < BG_TRAFFIC_POLL_INTERVAL_MS) {
+          return;
+        }
+        this.lastBgTrafficPollAt = bgNow;
       }
       this.trafficPollRunning = true;
       const seq = this.connectSeq;
       this.api.traffic().then((t: TrafficSnapshot | null) => {
         if (!this.isCurrentMonitor(generation, seq)) { return; }
         if (t !== null) {
+          this.trafficConsecutiveFailures = 0;
           this.traffic = t;
           // 只有成功样本才推进累计基线；失败时保留上次值，供记账跨进程/跨后台对齐
           this.coreTotalUp = t.uploadBytes;
           this.coreTotalDown = t.downloadBytes;
         } else {
+          this.trafficConsecutiveFailures++;
           // 探测失败：保留总量、只把速率清零（卡片不跳 0，记账不受影响）
           this.traffic = {
             uploadBytes: this.traffic.uploadBytes,
@@ -5231,6 +5504,11 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
             uploadSpeed: 0,
             downloadSpeed: 0
           };
+          if (this.trafficConsecutiveFailures >= 2) {
+            this.pollRuntimeLiveness(generation, true).catch((e: Error): void => {
+              AppLogger.warn(TAG, `accelerated liveness probe failed: ${AppLogger.errText(e)}`);
+            });
+          }
         }
         const snap: TrafficSnapshot = this.traffic;
         ConnectionEvents.emit(ConnEvent.traffic(snap.uploadSpeed, snap.downloadSpeed,
@@ -5261,7 +5539,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   }
 
   /** 慢探针不得并发投票；旧监控/旧会话的晚到结果不得修复新会话。 */
-  private async pollRuntimeLiveness(generation: number): Promise<void> {
+  private async pollRuntimeLiveness(generation: number, forceControllerCheck: boolean = false): Promise<void> {
     if (generation !== this.monitorGeneration || this.livenessPollRunning
       || this.state !== ConnState.CONNECTED || this.disconnectRequested) {
       return;
@@ -5271,6 +5549,19 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     try {
       let verdict = await this.probeLivenessAsync();
       if (!this.isCurrentMonitor(generation, seq)) { return; }
+      if (verdict === LivenessVerdict.ALIVE && forceControllerCheck) {
+        // 连续流量探测失败时，绕过 15s 心跳新鲜盲区直接验证回环 controller（扩展正在自恢复时除外）。
+        const extView = this.extensionStatus();
+        const extRecovering = extView.ok && extView.phase === 'recovering'
+          && Date.now() - extView.ts <= CORE_RECOVERY_STUCK_MS;
+        if (!extRecovering) {
+          const responsive = await this.api.healthProbe();
+          if (!this.isCurrentMonitor(generation, seq)) { return; }
+          if (!responsive) {
+            verdict = LivenessVerdict.STALE;
+          }
+        }
+      }
       if (verdict !== LivenessVerdict.ALIVE) {
         // Go 转发可能仍在运行，而 ArkTS 租约定时器刚从锁屏暂停中恢复。
         // 本地认证探活通过时，保留 TUN/Core 与原始连接时刻。
@@ -5291,10 +5582,14 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         //   ① coreAlive=true / 文件不可信 → 真 ALIVE；
         //   ② phase 在恢复中且 status 仍在更新（ts 前进 <90s）→ 扩展在自救，不抢跑；
         //   ③ 本地 API 探针（127.0.0.1 回环，不受物理断网影响）再确认一次；
-        //   ④ 连续 3 票（时间间隔与心跳死亡同口径）才升级 handleCoreLoss。
+        //   ④ 连续 3 票（时间间隔与心跳死亡同口径）才升级 handleCoreLoss；
+        //      若扩展已写下 failed/stopped 终态且持久化快照也已非连接意图，则立即对齐到 DISCONNECTED。
         const view = this.extensionStatus();
+        const terminalExtPhase = view.ok && !view.coreAlive
+          && (view.phase === 'failed' || view.phase === 'stopped');
         const stuckBlackhole = view.ok && !view.coreAlive
           && (view.phase === 'running'
+            || terminalExtPhase
             || (view.phase === 'recovering' && Date.now() - view.ts > CORE_RECOVERY_STUCK_MS));
         if (!stuckBlackhole) {
           this.coreDownStrikes = 0;
@@ -5310,6 +5605,15 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
           this.coreDownStrikes = 0;
           this.resetCoreDeathConfirmation();
           return;
+        }
+        if (terminalExtPhase) {
+          const snap = await SettingsService.loadSnapshot();
+          if (!this.isCurrentMonitor(generation, seq)) { return; }
+          if (!snap.desiredConnected || snap.phase === 'failed' || snap.phase === 'disconnected') {
+            this.reconcileExternalStop(`extension-terminal-${view.phase}`,
+              view.phase === 'failed' ? view.detail : '');
+            return;
+          }
         }
         const downNow = Date.now();
         if (this.coreDownStrikes > 0 && downNow - this.coreDownLastAt < CORE_LIVENESS_POLL_MS) {
@@ -5327,9 +5631,17 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         this.coreDownStrikes = 0;
         this.coreDownFirstAt = 0;
         this.coreDownLastAt = 0;
-        if (!await this.isCurrentSession(this.sessionGeneration)
-          || !this.isCurrentMonitor(generation, seq)) {
+        if (!this.isCurrentMonitor(generation, seq)) {
           this.resetCoreDeathConfirmation();
+          return;
+        }
+        if (!await this.isCurrentSession(this.sessionGeneration)) {
+          if (!this.isCurrentMonitor(generation, seq)) {
+            this.resetCoreDeathConfirmation();
+            return;
+          }
+          this.reconcileExternalStop('blackhole-session-ended',
+            view.ok && view.phase === 'failed' ? view.detail : '');
           return;
         }
         this.resetCoreDeathConfirmation();
@@ -5353,10 +5665,22 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
           + `strikes=${this.coreDeathStrikes}/${CORE_DEATH_CONFIRMATIONS}`);
         return;
       }
-      // 最后再核对持久化意图；用户可能从另一 Ability/进程停止了 VPN。
-      if (!await this.isCurrentSession(this.sessionGeneration)
-        || !this.isCurrentMonitor(generation, seq)) {
+      // 最后再核对持久化意图；用户或扩展进程可能已从另一进程停止/终止了 VPN。
+      // 注意：此时已跨 6s 连续 3 次确认心跳与控制接口皆死，若持久化会话已结束或换代，
+      // 必须同步将本进程状态收敛到 DISCONNECTED 并清理 AppProxyRoute，绝不可只清计数
+      // 而让 UI 永远卡在「已连接 + 没网」的死循环。
+      if (!this.isCurrentMonitor(generation, seq)) {
         this.resetCoreDeathConfirmation();
+        return;
+      }
+      if (!await this.isCurrentSession(this.sessionGeneration)) {
+        if (!this.isCurrentMonitor(generation, seq)) {
+          this.resetCoreDeathConfirmation();
+          return;
+        }
+        const extView = this.extensionStatus();
+        this.reconcileExternalStop('liveness-session-ended',
+          extView.ok && extView.phase === 'failed' ? extView.detail : '');
         return;
       }
       this.resetCoreDeathConfirmation();
@@ -5370,6 +5694,31 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
   }
 
+  /**
+   * 跨进程会话已终结（另一 Ability 断开、扩展终态失败或会话已换代且旧核已死）时的本地收敛：
+   * 停监控、清 App HTTP 代理路由（防止 App 流量继续打向死端口导致“没网”）、推 DISCONNECTED 事件。
+   * 不覆写持久化快照（writes=0），也不触发旧会话自动修复（losses=0）。
+   */
+  private reconcileExternalStop(reason: string, errorMessage: string = ''): void {
+    this.stopMonitors();
+    this.reconnectManager().cancel('external-stop');
+    this.automaticRecoveryActive = false;
+    AppProxyRoute.clear();
+    if (typeof this.api.resetTrafficBaseline === 'function') {
+      this.api.resetTrafficBaseline();
+    }
+    this.traffic = { uploadBytes: 0, downloadBytes: 0, uploadSpeed: 0, downloadSpeed: 0 };
+    this.startedAt = 0;
+    TaskProgressUpdater.setSessionStartedAt(0);
+    if (errorMessage.length > 0) {
+      this.lastError = errorMessage;
+    }
+    AppLogger.info(TAG, `reconciled local state to DISCONNECTED (${reason})`
+      + (errorMessage.length > 0 ? `: ${errorMessage}` : ''));
+    this.setState(ConnState.DISCONNECTED);
+    this.notify();
+  }
+
   private isCurrentMonitor(generation: number, seq: number): boolean {
     return generation === this.monitorGeneration && seq === this.connectSeq
       && this.state === ConnState.CONNECTED && !this.disconnectRequested;
@@ -5379,6 +5728,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     this.coreDeathStrikes = 0;
     this.coreDeathFirstAt = 0;
     this.coreDeathLastAt = 0;
+    this.trafficConsecutiveFailures = 0;
   }
 
   private stopMonitors(): void {
