@@ -1399,8 +1399,32 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       receipt.connectSeq = seq;
       receipt.generation = generation;
       const hotBuilt = await RuntimeConfigBuilder.buildRuntimeConfig(hotProfile, RuntimeConfigMode.TUNNEL);
-      // 与 connect 同口径：钉选必须钉最终 YAML 的 PROXY 组首成员，否则 PUT 400 →
-      // 回滚热重载（节点被 validNodes 过滤 / 原文接管时尤其常见）。
+      // effectiveNodeName 是手动分支的叶子；Smart 必须使用本次生成的真实组名（可能带重名后缀）。
+      const smartName = hotBuilt.smartGroupName ?? '';
+      const previousTarget = this.kernelSelection.current();
+      const previousGroup = this.kernelSelection.groupName();
+      const previousName = this.lastNodeName;
+      const previousAuto = previousTarget !== null && previousTarget.source === ConnectionTargetSource.AUTO;
+      const entryGroup = settings.proxyMode === 'global' ? 'GLOBAL' : (hotBuilt.ruleGroupName ?? '');
+      const smartChange = previousAuto || smartName.length > 0;
+      const sameRevision = (): boolean => submittedId.length === 0
+        || ProfileRepository.revisionOf(submittedId) === submittedRevision;
+      // 逐跳检查用现有的订阅变更通知；只有发生持久化时才重读当前订阅，避免每次探测都读大文件。
+      let checkedRevision = smartChange ? (AppStorage.get<number>('subscription_revision') ?? 0) : 0;
+      const current = (): boolean => {
+        if (!this.isRuleSessionCurrent(seq, generation)) { return false; }
+        if (!smartChange) { return true; }
+        if (ProfileRepository.currentId() !== requestedProfile || this.pendingProfileId !== submittedId
+          || this.pendingProfileRevision !== submittedRevision) { return false; }
+        const published = AppStorage.get<number>('subscription_revision') ?? 0;
+        if (published !== checkedRevision) {
+          if (!sameRevision()) { return false; }
+          checkedRevision = published;
+        }
+        return true;
+      };
+      // 写入/提交边界再核对实际内容，也覆盖原文已换但 persist 尚未发通知的窗口。
+      const profileCurrent = (): boolean => current() && (!smartChange || sameRevision());
       const hotEffectiveName: string = (hotBuilt.effectiveNodeName ?? '').length > 0
         ? hotBuilt.effectiveNodeName : target.name;
       const hotEffectiveNode: ProxyNode | null =
@@ -1412,7 +1436,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       const yaml = hotBuilt.yaml;
       // 写盘前闸门：坏配置绝不落盘（内核对重复键是整份拒载）
       const safeYaml = await this.prepareConfigYaml(yaml, 'hot-reload');
-      if (!this.isRuleSessionCurrent(seq, generation)) { return false; }
+      if (!profileCurrent()) { return false; }
       const configPath = `${this.context.cacheDir}/${CONFIG_FILE}`;
       const lastGoodPath = `${this.context.cacheDir}/${LAST_GOOD_CONFIG_FILE}`;
       const rollbackPath = privateFs.exists(lastGoodPath) ? lastGoodPath : configPath;
@@ -1428,7 +1452,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // A PUT in flight makes the previous running revision uncertain.
       this.tunnelProfileSeq = -1;
       const reloaded = await this.api.reloadFromPath(stagedPath);
-      if (!this.isRuleSessionCurrent(seq, generation)) {
+      if (!profileCurrent()) {
         return false;
       }
       if (!reloaded) {
@@ -1442,26 +1466,35 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         return false;
       }
       // 热重载会重置 select 组；选点确认前不能提交新的 Profile 身份或磁盘基准。
-      const pinned = (hotEffectiveName === target.name && target.id.startsWith('profile:'))
-        || await this.api.selectNode(hotEffectiveName, this.kernelSelection.groupName());
-      if (!this.isRuleSessionCurrent(seq, generation)) { return false; }
+      const useProfileDefault = hotEffectiveName === target.name && target.id.startsWith('profile:');
+      const manualGroup = entryGroup.length > 0 ? entryGroup : previousGroup;
+      const pinned = smartName.length > 0
+        ? await this.api.selectSmartInGroup(entryGroup, smartName, current)
+        : (useProfileDefault || await this.api.selectNode(hotEffectiveName, manualGroup, current));
+      if (!profileCurrent()) { return false; }
       if (!pinned) {
         const knownPrevious = hadConfirmedTunnel && rollbackPath === lastGoodPath
           && this.hasKnownLastGoodConfig(lastGoodPath, priorConfigSeq);
         const restored = await this.api.reloadFromPath(rollbackPath);
         // 回滚成功同样是「内核换了一份配置」（暂存配置已被它加载过，各组选择已重置）。
-        if (restored) { this.kernelConfigSeqValue++; }
-        if (!this.isRuleSessionCurrent(seq, generation)) { return false; }
+        if (!profileCurrent()) { return false; }
+        let selectionRestored = false;
         if (restored) {
-          await this.api.selectNode(this.lastNodeName, this.kernelSelection.groupName());
-          if (knownPrevious && this.isRuleSessionCurrent(seq, generation)) {
+          this.kernelConfigSeqValue++;
+          if (previousTarget !== null && previousAuto) {
+            selectionRestored = await this.api.selectSmartInGroup(previousTarget.groupName, previousTarget.nodeName, current);
+          } else if (!smartChange || previousTarget !== null) {
+            selectionRestored = await this.api.selectNode(previousTarget !== null ? previousTarget.nodeName : previousName,
+              previousGroup, current);
+          }
+          if (knownPrevious && selectionRestored && profileCurrent()) {
             this.lastGoodConfigSeq = this.kernelConfigSeqValue;
             this.tunnelProfileSeq = seq;
             this.tunnelProfileGeneration = generation;
             receipt.rolledBack = true;
           }
         }
-        AppLogger.warn(TAG, `[hot-reload] selection failed; rollback accepted=${restored}`);
+        AppLogger.warn(TAG, `[hot-reload] selection failed; rollback config=${restored} selection=${selectionRestored}`);
         return false;
       }
       this.confirmProfileApplied('hot-reload');
@@ -1477,10 +1510,19 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       this.tunnelConfigFingerprint = SubscriptionService.nodeSetFingerprint(subs.nodes);
       this.lastRuleProviderFileReady = ruleProviderFileReady;
       this.lastNode = hotPinNode;
-      this.lastNodeName = hotEffectiveName;
+      this.lastNodeName = smartName.length > 0 ? smartName : hotEffectiveName;
+      if (smartChange) {
+        if (smartName.length > 0 || !useProfileDefault) {
+          this.kernelSelection.set(new ConnectionTarget(smartName.length > 0 ? entryGroup : manualGroup,
+            this.lastNodeName, smartName.length > 0 ? ConnectionTargetSource.AUTO : ConnectionTargetSource.YAML,
+            submittedId, Date.now(), submittedRevision, generation));
+        } else {
+          this.kernelSelection.clear(); // provider 默认入口被接受，但尚未确认具体出口。
+        }
+      }
       this.snapshotLastGoodConfig(safeYaml);
-      await this.updateSessionSnapshot(generation, true, 'connected', hotEffectiveName, this.startedAt);
-      if (!this.isRuleSessionCurrent(seq, generation)) { return false; }
+      await this.updateSessionSnapshot(generation, true, 'connected', this.lastNodeName, this.startedAt);
+      if (!current()) { return false; }
       // mode 已在本次最终 YAML 中，不额外发送一个可能迟到的异步模式更新。
       AppLogger.info(TAG, `[hot-reload] rules applied without TUN rebuild (${reason})`);
       this.notify();
@@ -1533,6 +1575,48 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     });
     this.lifecycleWrites = task.then((): void => {}, (): void => {});
     return task;
+  }
+
+  /**
+   * 在指定策略组内选择成员：分组一/二/三各自保留自己的出口。
+   *
+   * 只写「该订阅 + 该组」这一条选择，不改全局首选节点、不改自动选路模式、
+   * 不重建隧道。已连接时内核立刻改组内出口并回读确认；未连接时只落盘，
+   * 下次连接由 restoreGroupSelections 回放。
+   * @returns true=在线已确认；false=仅保存，下次连接生效
+   */
+  async selectGroupMember(profileId: string, groupName: string, memberName: string,
+    groupType: string): Promise<boolean> {
+    if (profileId.length === 0 || groupName.length === 0 || memberName.length === 0) {
+      throw new Error('分组选择参数不完整');
+    }
+    if (!ProxyPanelMembers.canSelect(groupType)) {
+      throw new Error('该分组类型不支持单独选择：' + groupType);
+    }
+    await SettingsService.patchSettings((s: AppSettings): void => {
+      s.proxyGroupSelections = ProxyPanelMembers.remember(
+        s.proxyGroupSelections, profileId, groupName, memberName);
+    });
+    const seq = this.connectSeq;
+    const generation = this.sessionGeneration;
+    const live = this.state === ConnState.CONNECTED && !this.disconnectRequested
+      && ProfileRepository.currentId() === profileId && this.appliedProfile() === profileId;
+    if (!live) { return false; }
+    const current = (): boolean => this.isRuleSessionCurrent(seq, generation)
+      && ProfileRepository.currentId() === profileId && this.appliedProfile() === profileId;
+    const written = await this.api.selectProxyInGroup(groupName, memberName);
+    if (!current()) { throw new Error('连接会话已变化，分组选择未确认'); }
+    if (!written) { throw new Error('分组选择未生效：' + groupName + ' -> ' + memberName); }
+    const now = await this.api.groupSelection(groupName);
+    if (!current()) { throw new Error('连接会话已变化，分组选择未确认'); }
+    if (now === null || now !== memberName) {
+      throw new Error('分组选择未能确认：' + groupName + ' -> ' + memberName);
+    }
+    CoreCatalogService.noteGroupSelection(profileId, groupName, memberName);
+    this.notify();
+    AppLogger.info(TAG, 'group member selected: ' + groupName + ' -> ' + memberName
+      + ' (profile=' + profileId + ')');
+    return true;
   }
 
   /**
@@ -4810,10 +4894,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
           Math.max(0, PIN_PHASE_BUDGET_MS - (Date.now() - pinT0)));
         if (!selectionCurrent()) { return false; }
         if (!pinned) { throw new Error('智能选择未生效，请检查本订阅的节点或 provider 是否已加载'); }
-        const confirmed = await this.api.readKernelSelection(startupGroupName);
-        if (!selectionCurrent()) { return false; }
-        if (confirmed === null || (!confirmed.nowIsLeaf && !confirmed.dynamic)) { throw new Error('智能选择没有可用候选节点'); }
-        finalNodeName = confirmed.now;
+        // selectSmartInGroup 已从同一份最终目录确认入口、未固定的组及真实候选。
+        finalNodeName = built.smartGroupName;
         AppLogger.info(TAG, `smart selected: group="${built.smartGroupName}" parent="${startupGroupName}"`);
       }
       const explicitPick: boolean = (settings.autoSelectMode !== AutoSelectModes.AUTO || !this.isSmartModelAvailable())
@@ -5000,9 +5082,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 之后 UI/日志/快照一律读它，不再各自维护「显示节点」与「连接节点」两套状态。
       // 2026-10-27：节点名来自内核回读收敛（finalNodeName），来源用枚举，
       // 并带上 profileRevision + generation —— 迟到的旧事务写回可被直接丢弃。
-      const chosenSource: ConnectionTargetSource = adoptedByKernel
-        ? ConnectionTargetSource.KERNEL
-        : (finalNodeName === target.name ? ConnectionTargetSource.USER : ConnectionTargetSource.YAML);
+      const chosenSource: ConnectionTargetSource = built.smartGroupName.length > 0 ? ConnectionTargetSource.AUTO
+        : (adoptedByKernel ? ConnectionTargetSource.KERNEL
+          : (finalNodeName === target.name ? ConnectionTargetSource.USER : ConnectionTargetSource.YAML));
       this.kernelSelection.set(new ConnectionTarget(startupGroupName, finalNodeName,
         chosenSource, attempt.profileId, Date.now(),
         this.pendingProfileRevision, attempt.generation));

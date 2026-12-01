@@ -46,6 +46,7 @@ class ProfileCatalogSnapshot {
 }
 
 export class CoreCatalogService {
+  private static readonly MAX_PROFILE_SNAPSHOTS: number = 4;
   private static model: CoreCatalogModel | null = null;
   private static profiles: Map<string, ProfileCatalogSnapshot> = new Map<string, ProfileCatalogSnapshot>();
 
@@ -53,7 +54,17 @@ export class CoreCatalogService {
     const snapshot = new ProfileCatalogSnapshot();
     snapshot.revision = revision;
     snapshot.model = model;
+    if (CoreCatalogService.profiles.has(profileId)) {
+      CoreCatalogService.profiles.delete(profileId);
+    }
     CoreCatalogService.profiles.set(profileId, snapshot);
+    while (CoreCatalogService.profiles.size > CoreCatalogService.MAX_PROFILE_SNAPSHOTS) {
+      const oldest = CoreCatalogService.profiles.keys().next();
+      if (oldest.done || oldest.value === undefined) {
+        break;
+      }
+      CoreCatalogService.profiles.delete(oldest.value);
+    }
   }
 
   static forProfile(profileId: string, revision: string): CoreCatalogModel | null {
@@ -218,7 +229,7 @@ export class CoreCatalogService {
         const groupName = key.substring(prefix.length);
         const group = model.findGroup(groupName);
         const member = values[key];
-        if (group === null || group.type !== 'Selector' || member === groupName
+        if (group === null || !ProxyPanelMembers.canSelect(group.type) || member === groupName
           || !group.all.some((node: CoreNode): boolean => node.name === member)) { continue; }
         if (group.now === member) { applied++; continue; }
         if (await api.selectProxyInGroup(groupName, member) && current()) {
@@ -242,6 +253,16 @@ export class CoreCatalogService {
    * 指定 groupName 时只在该组内选；未指定则用 `groupOfNode` 推断，推断失败按
    * PROXY → GLOBAL → 其它组 的顺序逐个尝试（内核会对不属于该组的节点返回 400/404）。
    */
+  /** 在线写入并回读确认后，只把该组的 now 写回已加载的目录快照。 */
+  static noteGroupSelection(profileId: string, groupName: string, memberName: string): void {
+    if (profileId.length === 0 || CoreCatalogService.model === null
+      || CoreCatalogService.profileId !== profileId) { return; }
+    const group = CoreCatalogService.model.findGroup(groupName);
+    if (group !== null) { group.now = memberName; }
+    const entry = CoreCatalogService.model.byName[groupName];
+    if (entry !== undefined) { entry.now = memberName; }
+  }
+
   static async select(api: ClashApiService | null, nodeName: string, groupName: string = ''): Promise<boolean> {
     if (api === null || nodeName.length === 0) {
       return false;

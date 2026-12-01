@@ -37,6 +37,15 @@ export class ProxyPanelMembers {
       .includes(ProxyPanelMembers.type(node.proxyType));
   }
 
+  /**
+   * 组的当前成员能否被单独指定：Selector 永远有选中项；Smart/URLTest/Fallback
+   * 在内核里实现 SelectAble.Set(name)，可以固定一名成员；Relay/LoadBalance 的出口
+   * 由整组成员推出，指定单个成员没有语义，不能假装已生效。
+   */
+  static canSelect(type: string): boolean {
+    return ['Selector', 'Smart', 'URLTest', 'Fallback'].includes(ProxyPanelMembers.type(type));
+  }
+
   /** Direct/reject/pass policies are not remote proxy servers, even with custom names. */
   static isProxy(node: ProxyNode): boolean {
     const type = node.proxyType.toLowerCase();

@@ -1093,9 +1093,49 @@ struct NodeSelectionPage {
   }
 
   /** 选择态下点行 = 勾选/取消勾选；非选择态仍是「选中该节点作为当前出口」 */
-  private onNodeTap(node: ProxyNode): void {
+  /**
+   * 某组当前选中的成员：已应用订阅以该组的 live now 为准（动态组的哨兵值不当作
+   * 成员，避免亮起旧意图）；未应用时只用该订阅该组保存的选择，绝不回退到全局
+   * 节点，否则分组一/二/三会互相串亮。
+   */
+  private groupChosenName(group: ProxyGroup): string {
+    const truth: NodeTruthScope = NodeTruth.scope(group.subscriptionId);
+    if (truth.kernel) {
+      const live: CoreGroup | null = NodeTruth.group(truth, group.name);
+      if (live !== null && live.now.length > 0 && group.members.includes(live.now)) {
+        return live.now;
+      }
+      if (live !== null) { return ''; }
+    }
+    return ProxyPanelMembers.selected(this.settings.proxyGroupSelections, group.subscriptionId, group.name);
+  }
+
+  /** 组内选成员：只改该组，不重启隧道、不改全局首选节点。 */
+  private async selectGroupMember(node: ProxyNode, group: ProxyGroup): Promise<void> {
+    const scope: string = group.subscriptionId;
+    try {
+      const confirmed: boolean = await this.orchestrator.selectGroupMember(scope, group.name,
+        node.originalName.length > 0 ? node.originalName : node.name,
+        ProxyPanelMembers.type(group.groupType));
+      this.settings = await SettingsService.load();
+      await this.refreshCoreBackedRows();
+      this.rebuildRows();
+      promptAction.showToast({ message: confirmed
+        ? '已选择 ' + node.name
+        : '已保存 ' + node.name + '，下次连接生效' });
+    } catch (e) {
+      AppLogger.warn(TAG, 'group member select failed: ' + AppLogger.errText(e));
+      promptAction.showToast({ message: '分组选择未生效：' + node.name });
+    }
+  }
+
+  private onNodeTap(node: ProxyNode, group: ProxyGroup | null = null): void {
     if (this.selectMode) {
       this.toggleSelectedNode(node.id);
+      return;
+    }
+    if (group !== null && ProxyPanelMembers.canSelect(group.groupType)) {
+      this.selectGroupMember(node, group);
       return;
     }
     this.selectNode(node);
@@ -1669,7 +1709,8 @@ struct NodeSelectionPage {
                     // 直接挂在本组下的普通节点成员
                     ForEach(groupRow.memberNodes, (row: NodeRow) => {
                       Row() {
-                        this.NodeCard(row)
+                        this.NodeCard(row, this.groupChosenName(groupRow.group) === row.node.name,
+                          groupRow.group)
                       }
                       .gesture(LongPressGesture().onAction(() => {
                         // 长按进入批量多选（2026-10-20）：先勾上被长按的这个节点
@@ -1702,7 +1743,7 @@ struct NodeSelectionPage {
           List({ space: 7, scroller: this.listScroller }) {
             LazyForEach(this.nodesSource, (row: NodeRow) => {
               ListItem() {
-                this.NodeCard(row)
+                this.NodeCard(row, row.node.name === this.selectedName)
               }
               // 合成行不可删除：它不在订阅里，DELETE 会拿一个不存在的 id 去删。
               .gesture(LongPressGesture().onAction(() => {
@@ -1804,12 +1845,12 @@ struct NodeSelectionPage {
   }
 
   @Builder
-  NodeCard(row: NodeRow) {
-    this.RealNodeCard(row)
+  NodeCard(row: NodeRow, chosen: boolean = false, group: ProxyGroup | null = null) {
+    this.RealNodeCard(row, chosen, group)
   }
 
   @Builder
-  RealNodeCard(row: NodeRow) {
+  RealNodeCard(row: NodeRow, chosen: boolean = false, group: ProxyGroup | null = null) {
     Row() {
       Row({ space: 12 }) {
         if (this.selectMode) {
@@ -1825,7 +1866,7 @@ struct NodeSelectionPage {
             Text(NodeDisplay.withoutLeadingFlag(row.node.name))
               .fontSize(16)
               .fontWeight(FontWeight.Bold)
-              .fontColor(row.node.name === this.selectedName ? Ui.primaryFor(this.themeRevision) : Ui.textPrimaryFor(this.themeRevision))
+              .fontColor(chosen ? Ui.primaryFor(this.themeRevision) : Ui.textPrimaryFor(this.themeRevision))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
@@ -1863,20 +1904,20 @@ struct NodeSelectionPage {
         .alignItems(HorizontalAlign.Start)
       }
       .layoutWeight(1)
-      .onClick(() => this.onNodeTap(row.node))
+      .onClick(() => this.onNodeTap(row.node, group))
 
       Image($r('app.media.ic_check'))
         .width(18).height(18)
         .fillColor(Ui.primaryFor(this.themeRevision))
         .width(24)
-        .opacity(row.node.name === this.selectedName ? 1 : 0)
+        .opacity(chosen ? 1 : 0)
     }
     .width('100%')
     .padding({ left: 14, right: 6, top: 10, bottom: 10 })
     .borderRadius(16)
-    .backgroundColor(row.node.name === this.selectedName ? Ui.primaryBlueFillFor(this.themeRevision) : Ui.surface(this.themeRevision))
-    .borderWidth(row.node.name === this.selectedName ? 1.5 : 1)
-    .borderColor(row.node.name === this.selectedName ? Ui.primaryFor(this.themeRevision) : Ui.glassEdge(this.themeRevision))
+    .backgroundColor(chosen ? Ui.primaryBlueFillFor(this.themeRevision) : Ui.surface(this.themeRevision))
+    .borderWidth(chosen ? 1.5 : 1)
+    .borderColor(chosen ? Ui.primaryFor(this.themeRevision) : Ui.glassEdge(this.themeRevision))
   }
 
 }

@@ -120,7 +120,8 @@ class ClashApiDelayTransport implements LatencyHttpTransport {
         header: headers,
         connectTimeout: timeoutMs,
         readTimeout: timeoutMs,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       reply.responseCode = resp.responseCode;
       if (typeof resp.result === 'string') {
@@ -326,7 +327,8 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 3000,
         readTimeout: 3000,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       const body: string = typeof resp.result === 'string' ? resp.result as string : '';
       if (resp.responseCode !== 200) {
@@ -376,7 +378,8 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 1500,
         readTimeout: 1500,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       return resp.responseCode === 200;
     } catch (e) {
@@ -489,6 +492,22 @@ export class ClashApiService {
     return false;
   }
 
+  /** Dynamic Smart needs at least one proxy exit in this catalog, not just a group or DIRECT. */
+  private hasSmartCandidate(table: Record<string, Object>, name: string, visited: Set<string>): boolean {
+    if (visited.has(name)) { return false; }
+    visited.add(name);
+    const entry = table[name] as Record<string, Object>;
+    if (entry === undefined || entry === null) { return false; }
+    const type = entry['type'];
+    if (typeof type !== 'string' || type.length === 0) { return false; }
+    if (!GROUP_TYPES.includes(type)) {
+      return !['Direct', 'Compatible', 'Reject', 'RejectDrop', 'Pass', 'PassRule'].includes(type);
+    }
+    const members = entry['all'];
+    return Array.isArray(members) && (members as string[]).some((member: string): boolean =>
+      this.hasSmartCandidate(table, member, visited));
+  }
+
   /** Resume native Smart policy; parent selection alone retains cached fixed pins.
    * Uses the existing unfixedProxy route, never deletes cache.db or other choices. */
   async selectSmartInGroup(groupName: string, smartName: string,
@@ -517,7 +536,8 @@ export class ClashApiService {
             header: this.authHeader(),
             connectTimeout: Math.min(SELECT_CONVERGE_TIMEOUT_MS, remaining),
             readTimeout: Math.min(SELECT_CONVERGE_TIMEOUT_MS, remaining),
-            usingCache: false
+            usingCache: false,
+            usingProxy: false
           });
           if (!scopedCurrent() || (response.responseCode !== 204 && response.responseCode !== 200)) { return false; }
         } finally { req.destroy(); }
@@ -538,6 +558,8 @@ export class ClashApiService {
       const finalSmart = finalTable[smartName] as Record<string, Object>;
       if (finalSmart === undefined || finalSmart === null || finalSmart['type'] !== 'Smart'
         || finalSmart['fixed'] !== '') { return false; }
+      // Provider 刷新可能在两次回读之间移走候选；仅有 DIRECT 或组名不能证明 Smart 已可用。
+      if (!this.hasSmartCandidate(finalTable, smartName, new Set<string>())) { return false; }
       const path = this.selectionPath(finalTable, groupName, smartName);
       if (groupName !== smartName && path.length === 0) { return false; }
       for (let i = 0; i < path.length; i++) {
@@ -553,8 +575,9 @@ export class ClashApiService {
   }
 
   /** Select only the active primary path; service groups retain their own policies. */
-  async selectNode(nodeName: string, groupName: string = 'PROXY'): Promise<boolean> {
-    return this.selectNodeInGroup(groupName, nodeName);
+  async selectNode(nodeName: string, groupName: string = 'PROXY',
+    current: () => boolean = (): boolean => true): Promise<boolean> {
+    return this.selectNodeInGroup(groupName, nodeName, current);
   }
 
   /**
@@ -634,25 +657,13 @@ export class ClashApiService {
     // now may be a child group. Follow the selected chain, never an arbitrary
     // first leaf, so the home label and live exit describe the same route.
     const selectedPath: Set<string> = new Set<string>();
-    const hasCandidate = (name: string, visited: Set<string>): boolean => {
-      if (visited.has(name)) { return false; }
-      visited.add(name);
-      const entry = table[name] as Record<string, Object>;
-      if (entry === undefined || entry === null) { return false; }
-      if (!groupNames.has(name)) {
-        return !['Compatible', 'Reject', 'RejectDrop', 'Pass', 'PassRule'].includes(entry['type'] as string);
-      }
-      const members = entry['all'];
-      if (!Array.isArray(members)) { return false; }
-      return (members as string[]).some((member: string): boolean => hasCandidate(member, visited));
-    };
     if (groupEntry['type'] === 'Smart' && !out.members.includes(out.now)) { out.now = out.group; }
     while (groupNames.has(out.now) && !selectedPath.has(out.now)) {
       selectedPath.add(out.now);
       const child = table[out.now] as Record<string, Object>;
       const next = typeof child['now'] === 'string' ? child['now'] as string : '';
       if (child['type'] === 'Smart' && (!Array.isArray(child['all']) || !(child['all'] as string[]).includes(next))) {
-        out.dynamic = hasCandidate(out.now, new Set<string>());
+        out.dynamic = this.hasSmartCandidate(table, out.now, new Set<string>());
         break;
       }
       out.now = next;
@@ -756,7 +767,8 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 1500,
         readTimeout: 2000,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       if (resp.responseCode !== 200 || typeof resp.result !== 'string') {
         return null;
@@ -780,7 +792,7 @@ export class ClashApiService {
    * 返回 null = 通道不可用（连接被拒 / 401 / 传输失败），调用方按「目录不可用」处理，
    * 绝不能当成「没有节点」。
    */
-  async proxiesJson(): Promise<string | null> {
+  async proxiesJson(reportProviders?: (json: string | null) => void): Promise<string | null> {
     const req = http.createHttp();
     const revision = this.endpointRevision;
     this.inflight.add(req);
@@ -790,7 +802,8 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2500,
         readTimeout: 6000,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       if (resp.responseCode !== 200) {
         return null;
@@ -801,7 +814,7 @@ export class ClashApiService {
       } else if (resp.result instanceof ArrayBuffer) {
         body = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(resp.result));
       }
-      const merged = await this.withProviderProxies(body, revision);
+      const merged = await this.withProviderProxies(body, revision, reportProviders);
       return revision === this.endpointRevision ? merged : null;
     } catch (e) {
       AppLogger.warn(TAG, `proxiesJson failed: ${this.errText(e)}`);
@@ -812,9 +825,41 @@ export class ClashApiService {
     }
   }
 
+  /** 手动查询当前控制器的默认解析器；返回 JSON、HTTP 状态码或不可用。 */
+  async queryDns(name: string, type: string): Promise<string | number | null> {
+    if (name.length === 0 || this.apiPort <= 0 || this.secret.length === 0) { return null; }
+    const revision = this.endpointRevision;
+    let req: http.HttpRequest | null = null;
+    try {
+      req = http.createHttp();
+      const resp = await req.request(
+        `${this.baseUrl()}/dns/query?name=${encodeURIComponent(name)}&type=${encodeURIComponent(type)}`, {
+          method: http.RequestMethod.GET,
+          header: this.authHeader(),
+          connectTimeout: 2500,
+          readTimeout: 6000,
+          usingCache: false,
+          usingProxy: false
+        });
+      if (revision !== this.endpointRevision) { return null; }
+      if (resp.responseCode !== 200) { return resp.responseCode; }
+      if (typeof resp.result === 'string') { return resp.result as string; }
+      if (resp.result instanceof ArrayBuffer) {
+        return util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(resp.result));
+      }
+      return null;
+    } catch (e) {
+      // 不记录 URL、查询名、响应体或认证信息。
+      return null;
+    } finally {
+      req?.destroy();
+    }
+  }
+
   /** mihomo REST /proxies omits provider-owned outbounds. Build the same complete
    * view as FlClash's tunnel.AllProxies(), keeping static names authoritative. */
-  private async withProviderProxies(json: string, revision: number): Promise<string | null> {
+  private async withProviderProxies(json: string, revision: number,
+    reportProviders?: (json: string | null) => void): Promise<string | null> {
     let root: Record<string, Object>;
     try {
       root = JSON.parse(json) as Record<string, Object>;
@@ -860,7 +905,11 @@ export class ClashApiService {
         AppLogger.warn(TAG, `provider catalog parse failed: ${this.errText(e)}`);
       }
     }
-    this.proxyProviders = owners;
+    if (reportProviders === undefined) {
+      this.proxyProviders = owners;
+    } else {
+      reportProviders(providersJson);
+    }
     return JSON.stringify(root);
   }
 
@@ -874,7 +923,8 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2500,
         readTimeout: 4000,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       if (resp.responseCode !== 200) { return null; }
       if (typeof resp.result === 'string') { return resp.result as string; }
@@ -921,7 +971,8 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2500,
         readTimeout: 6000,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       if (resp.responseCode !== 200) {
         AppLogger.warn(TAG, `testableProxyNames non-200: code=${resp.responseCode}`);
@@ -980,7 +1031,8 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2500,
         readTimeout: 6000,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       if (resp.responseCode !== 200) {
         AppLogger.warn(TAG, `proxyTableNames non-200: code=${resp.responseCode}`);
@@ -1024,7 +1076,8 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2500,
         readTimeout: 6000,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       if (resp.responseCode !== 200) {
         return null;
@@ -1097,7 +1150,8 @@ export class ClashApiService {
         extraData: JSON.stringify(payload),
         connectTimeout: 3000,
         readTimeout: 3000,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       return resp.responseCode === 204 || resp.responseCode === 200;
     } catch (e) {
@@ -1121,7 +1175,8 @@ export class ClashApiService {
         extraData: JSON.stringify(payload),
         connectTimeout: 3000,
         readTimeout: 3000,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       return resp.responseCode === 204 || resp.responseCode === 200;
     } catch (e) {
@@ -1167,7 +1222,8 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: timeoutMs,
         readTimeout: timeoutMs,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       out.reachable = true;
       out.httpCode = resp.responseCode;
@@ -1272,7 +1328,8 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: outerTimeoutMs,
         readTimeout: outerTimeoutMs,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       out.httpCode = resp.responseCode;
       let body: string = '';
@@ -1381,7 +1438,8 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2000,
         readTimeout: 2000,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       let body: string = '';
       if (typeof resp.result === 'string') {
@@ -1444,7 +1502,8 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2000,
         readTimeout: 3000,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       if (resp.responseCode !== 200) {
         return null;
@@ -1523,7 +1582,8 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2000,
         readTimeout: 2000,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       return resp.responseCode >= 200 && resp.responseCode < 300;
     } catch (e) {
@@ -1543,7 +1603,8 @@ export class ClashApiService {
         header: this.authHeader(),
         connectTimeout: 2000,
         readTimeout: 2000,
-        usingCache: false
+        usingCache: false,
+        usingProxy: false
       });
       return resp.responseCode >= 200 && resp.responseCode < 300;
     } catch (e) {
