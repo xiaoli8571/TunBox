@@ -45,7 +45,15 @@ static NETWORK_REVISION: AtomicU64 = AtomicU64::new(0);
 fn runtime() -> Result<&'static Runtime> {
     static RT: OnceLock<std::result::Result<Runtime, String>> = OnceLock::new();
     RT.get_or_init(|| {
+        // Bound worker & blocking pools for HarmonyOS :vpn big.LITTLE SoCs:
+        // 2..=4 workers saturate mobile/Wi-Fi VPN throughput without 8-12 thread
+        // stack/allocator overhead or cross-cluster cache thrashing.
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(4);
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .max_blocking_threads(32)
             .enable_all()
             .thread_name("tunbox-meow")
             .build()

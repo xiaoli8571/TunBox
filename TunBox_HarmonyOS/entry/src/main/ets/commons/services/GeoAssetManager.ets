@@ -52,6 +52,14 @@ export const GEOIP_MIRRORS: AssetMirror[] = [
   new AssetMirror('https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geoip.metadb', 'github')
 ];
 
+export const GEOSITE_MIRRORS: AssetMirror[] = [
+  new AssetMirror('https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat', 'jsdelivr'),
+  new AssetMirror('https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat', 'jsdelivr'),
+  new AssetMirror('https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat', 'jsdelivr'),
+  new AssetMirror('https://gh-proxy.com/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geosite.dat', 'ghproxy'),
+  new AssetMirror('https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geosite.dat', 'github')
+];
+
 export const HYPER_AD_RULES_MIRRORS: AssetMirror[] = [
   new AssetMirror('https://github.com/Lynricsy/HyperADRules/releases/latest/download/hyper_adrules_ads.mrs', 'github'),
   new AssetMirror('https://gh-proxy.com/https://github.com/Lynricsy/HyperADRules/releases/latest/download/hyper_adrules_ads.mrs', 'ghproxy'),
@@ -213,6 +221,74 @@ export class GeoAssetManager {
       const tail = new ArrayBuffer(readLen);
       const got = fs.readSync(file.fd, tail, { offset: size - readLen, length: readLen });
       return got >= readLen && GeoAssetManager.bufferTailMagicOk(tail);
+    } catch (_e) {
+      return false;
+    } finally {
+      if (file !== null) {
+        try {
+          fs.closeSync(file);
+        } catch (_e) {
+          // ignore
+        }
+      }
+    }
+  }
+
+  /** Validate geosite.dat protobuf framing (0x0A + varint length) on a head slice or full buffer. */
+  static bufferGeositeOk(buf: ArrayBuffer, wholeFile: boolean = true): boolean {
+    const bytes = new Uint8Array(buf);
+    if (bytes.byteLength < 16) {
+      return false;
+    }
+    let offset = 0;
+    let entries = 0;
+    const limit = Math.min(bytes.byteLength, 256 * 1024);
+    const fullScanned = wholeFile && limit === bytes.byteLength;
+    while (offset < limit) {
+      if (bytes[offset] !== 0x0A) {
+        return false;
+      }
+      offset += 1;
+      let length = 0;
+      let varintDone = false;
+      for (let shift = 0; shift < 35 && offset < limit; shift += 7) {
+        const value = bytes[offset];
+        offset += 1;
+        length += (value & 0x7F) * Math.pow(2, shift);
+        if ((value & 0x80) === 0) {
+          varintDone = true;
+          break;
+        }
+      }
+      if (!varintDone || length <= 0) {
+        return false;
+      }
+      if (length > limit - offset) {
+        return !fullScanned && length <= 64 * 1024 * 1024;
+      }
+      offset += length;
+      entries += 1;
+    }
+    return entries > 0;
+  }
+
+  /** Whether cacheDir/geosite.dat exists with sufficient size and valid protobuf framing. */
+  static isGeositeReady(context: Context | null): boolean {
+    if (context === null) {
+      return false;
+    }
+    const path = `${context.cacheDir}/geosite.dat`;
+    let file: fs.File | null = null;
+    try {
+      const size = fs.statSync(path).size;
+      if (size < 64 * 1024) {
+        return false;
+      }
+      file = fs.openSync(path, fs.OpenMode.READ_ONLY);
+      const readLen = Math.min(256 * 1024, size);
+      const head = new ArrayBuffer(readLen);
+      const got = fs.readSync(file.fd, head, { offset: 0, length: readLen });
+      return got >= readLen && GeoAssetManager.bufferGeositeOk(head, readLen === size);
     } catch (_e) {
       return false;
     } finally {
