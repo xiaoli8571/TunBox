@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.tunbox.client",
     "vendor": "TunBox",
-    "versionCode": 583,
-    "versionName": "0.9.6",
+    "versionCode": 584,
+    "versionName": "0.9.7",
     "icon": "$media:layered_image",
     "label": "$string:app_name"
   }

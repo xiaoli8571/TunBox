@@ -365,6 +365,9 @@ impl Prepared {
         if let Ok(keepalive) = meow_config::resolve_outbound_tcp_keepalive(&config.raw) {
             meow_common::set_outbound_tcp_keepalive(keepalive);
         }
+        // Global like mihomo's: every delay probe (API, groups, providers).
+        // Set once the config built; PUT /configs re-applies it on commit.
+        meow_proxy::health::set_unified_delay(config.raw.unified_delay.unwrap_or(false));
         tunnel.reconcile_health_checks(&meow_config::extract_health_check_specs(
             config.raw.proxy_groups.as_deref().unwrap_or(&[]),
         ));
