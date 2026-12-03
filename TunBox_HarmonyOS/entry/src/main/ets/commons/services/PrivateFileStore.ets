@@ -9,7 +9,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import fileIo from '@ohos.fileio';
 import { util } from '@kit.ArkTS';
 import {
-  MAX_STATE_FILE_BYTES, PrivateFs, SyncReadResult, isTestConfigFileName
+  MAX_STATE_FILE_BYTES, PrivateFs, SyncReadResult, isTestConfigFileName, tunnelSessionConfigGeneration
 } from './RuntimeFilePolicy';
 
 const TAG = 'PrivateFileStore';
@@ -40,6 +40,24 @@ export function removeTestConfigs(dir: string, keepName: string = ''): string[] 
       removed.push(name);
     } catch (e) {
       // 已被扩展进程删掉属正常
+    }
+  }
+  return removed;
+}
+
+/** Delete only retired generations; a delayed teardown can never delete a newer connection. */
+export function removeTunnelSessionConfigs(dir: string, throughGeneration: number): string[] {
+  const removed: string[] = [];
+  if (!Number.isSafeInteger(throughGeneration) || throughGeneration <= 0) { return removed; }
+  let names: string[];
+  try { names = fs.listFileSync(dir); } catch (e) { return removed; }
+  for (const name of names) {
+    const match = /^(mihomo_config[.]session-[1-9][0-9]*[.]yaml)(?:[.]reload[.]next|[.]mtu[.]tmp)?$/.exec(name);
+    if (match === null) { continue; }
+    const configName = match[1];
+    const generation = tunnelSessionConfigGeneration(dir, `${dir}/${configName}`);
+    if (generation > 0 && generation <= throughGeneration && privateFs.remove(`${dir}/${name}`)) {
+      removed.push(name);
     }
   }
   return removed;

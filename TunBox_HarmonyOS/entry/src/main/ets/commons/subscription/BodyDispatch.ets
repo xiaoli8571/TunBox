@@ -50,13 +50,33 @@ export class BodyDispatchResult {
   wasBase64: boolean = false;
 }
 
+export interface BodyDispatchNativeBackend {
+  bodyDispatchClassify(body: string): string;
+}
+
 export class BodyDispatch {
+  private static nativeBackend: BodyDispatchNativeBackend | null = null;
+
+  static setNativeBackend(backend: BodyDispatchNativeBackend | null): void {
+    BodyDispatch.nativeBackend = backend;
+  }
+
   /**
    * 判定正文体裁，并给出**真正该拿去解析的正文**。
    *
    * @param body 订阅原文（未解码）
    */
   static classify(body: string): BodyDispatchResult {
+    if (BodyDispatch.nativeBackend !== null) {
+      const raw = BodyDispatch.nativeBackend.bodyDispatchClassify(body);
+      const parsed = JSON.parse(raw) as Record<string, Object>;
+      const res = new BodyDispatchResult();
+      res.kind = typeof parsed['kind'] === 'string' ? parsed['kind'] as string : BodyKind.URI;
+      res.body = typeof parsed['body'] === 'string' ? parsed['body'] as string : body;
+      res.decoded = parsed['decoded'] === true;
+      res.wasBase64 = parsed['wasBase64'] === true;
+      return res;
+    }
     const out = new BodyDispatchResult();
     out.body = body;
     // 1) 明文就是 Clash YAML

@@ -615,3 +615,8 @@ provider 声明段），与延迟判定口径无关：
 
 - 指纹 `8685bc31ed1c18f2` → `82b2097b78ee43af`。
 - commit `3c758b4`（v0.8.3）移除了 `ClashConfigGenerator.generate()` 中已废弃的 `useSmart` / `smartTestUrl` 参数及内置 `♻️ 自动选择` Smart 组注入逻辑，统一由当前 `generate()` 签名（含 `useDefaultRouting`）产出配置；测速链路本身完全由 `TunBoxLatencyService` / `TunBoxDelay` 承担，与本次指纹同步无测速行为变化。
+
+## 2026-11-18 指纹变更说明（IPv6 双栈与 DNS 覆写默认关闭）
+
+- 指纹 `82b2097b78ee43af` → `dccaefbc4bd9841c`。
+- 将 `ClashConfigGenerator.generate()` 第 9 个默认形参 `ipv6Enabled` 由 `true` 改为 `false`（并同步注释），与 `AppSettings` 将 IPv6 双栈和 DNS 覆写改为默认关闭保持一致。未改动节点发射、DNS 上游结构或测速并发/超时/结果判定策略。

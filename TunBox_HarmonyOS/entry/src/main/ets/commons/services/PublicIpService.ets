@@ -39,6 +39,32 @@ const READ_TIMEOUT_MS = 8000;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 /** 网络类失败（超时/断连）的重试间隔；`status=fail` 不重试（见文件头）。 */
 const RETRY_DELAY_MS = 400;
+/**
+ * 出口查询结果缓存：Smart 按站点选路，同一次会话内主页/数据页查询同一个
+ * 端点（ip-api.com），连续各查一次会各拿到不同节点的出口，表现为
+ * 「主页 A、数据页 B」。TTL 内复用同一答案；会话变更时自然失效。
+ */
+const EXIT_CACHE_TTL_MS = 4000;
+class ExitIpCache {
+  private revision: number = -1;
+  private proxied: boolean = false;
+  private expiresAt: number = 0;
+  private info: PublicIpInfo = PublicIpInfo.empty();
+
+  hit(revision: number, proxied: boolean, now: number): PublicIpInfo | null {
+    if (revision !== this.revision || proxied !== this.proxied || now >= this.expiresAt) {
+      return null;
+    }
+    return this.info;
+  }
+
+  store(revision: number, proxied: boolean, now: number, info: PublicIpInfo): void {
+    this.revision = revision;
+    this.proxied = proxied;
+    this.expiresAt = now + EXIT_CACHE_TTL_MS;
+    this.info = info;
+  }
+}
 
 /** 查询结果类别：只用于日志与 UI 文案，不参与逻辑判断。 */
 export enum IpQueryOutcome {
@@ -121,6 +147,8 @@ export class NodeCountryPolicy {
 }
 
 export class PublicIpService {
+  /** 会话内出口查询缓存（TTL 见 EXIT_CACHE_TTL_MS）。 */
+  private static readonly cache: ExitIpCache = new ExitIpCache();
   /**
    * 查询当前出口公网 IP。
    *
@@ -132,6 +160,10 @@ export class PublicIpService {
     const port = requireProxy ? AppProxyRoute.activePort() : 0;
     const current = (): boolean => isCurrent() && revision === AppProxyRoute.revision();
     if (!current()) { return PublicIpInfo.empty(); }
+    // 只缓存「经隧道」的出口查询：直连（未连接）结果不是出口，缓存它只会掩盖会话切换。
+    const cached: PublicIpInfo | null = requireProxy
+      ? PublicIpService.cache.hit(revision, true, Date.now()) : null;
+    if (cached !== null) { return cached; }
     if (requireProxy && (port <= 0 || !await AppProxyRoute.waitUntilReady(1500))) {
       AppLogger.warn(TAG, `ip query deferred: trigger=${trigger} proxy channel not ready`);
       return PublicIpInfo.empty();
@@ -140,6 +172,7 @@ export class PublicIpService {
     const first = await PublicIpService.queryPrimary(trigger, port);
     if (!current()) { return PublicIpInfo.empty(); }
     if (first.info.ip.length > 0) {
+      if (requireProxy) { PublicIpService.cache.store(revision, true, Date.now(), first.info); }
       return first.info;
     }
     // 网络类失败才重试：限流/内网地址重试只会加剧限流，且必定同样失败。
@@ -149,6 +182,7 @@ export class PublicIpService {
       const retry = await PublicIpService.queryPrimary(`${trigger}/retry`, port);
       if (!current()) { return PublicIpInfo.empty(); }
       if (retry.info.ip.length > 0) {
+        if (requireProxy) { PublicIpService.cache.store(revision, true, Date.now(), retry.info); }
         return retry.info;
       }
     }
@@ -157,6 +191,7 @@ export class PublicIpService {
     const fallback = await PublicIpService.queryFallback(trigger, port);
     if (!current()) { return PublicIpInfo.empty(); }
     if (fallback.info.ip.length > 0) {
+      if (requireProxy) { PublicIpService.cache.store(revision, true, Date.now(), fallback.info); }
       return fallback.info;
     }
     AppLogger.warn(TAG, `ip query exhausted: trigger=${trigger} `

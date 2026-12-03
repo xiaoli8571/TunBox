@@ -5,7 +5,7 @@
  * 关键约束（与 upstream 行为一致）：
  * - DNS 恒接管（覆写开关只决定配置来源）：`dns.enable: true` + `tun.dns-hijack: any:53` +
  *   VpnConfig.dnsAddresses 指向 TUN sentinel，三处同生同灭
- * - IPv6 双栈由设置项 ipv6Enabled 决定（默认开）：开 ⇒ ipv6: true + dns.ipv6: true +
+ * - IPv6 双栈由设置项 ipv6Enabled 决定（默认关）：开 ⇒ ipv6: true + dns.ipv6: true +
  *   fake-ip-range6（假 v6 池落在 TUN 自己的 fdfe:dcba:9876::/64 内 ⇒ AAAA 返回隧道内地址，
  *   v6 与 v4 一样走隧道/代理，设备侧没有直连 v6 路径）
  * - external-controller 仅绑定 127.0.0.1，secret 由调用方注入
@@ -122,7 +122,62 @@ export class YamlTopLevelBlock {
   lines: string[] = [];
 }
 
+export interface ClashConfigGeneratorNativeBackend {
+  clashGenerate(requestJson: string): string;
+  clashValidateYamlOverride(text: string): boolean;
+  clashNormalizeRuleLine(rule: string): string;
+  clashSafeGroupUrl(raw: string): string;
+  clashClampGroupInterval(intervalSec: number): number;
+  clashNormalizeCustomRules(valuesJson: string): string;
+  clashValidateCustomRuleDetailed(rule: string): string;
+  clashDebugDomainMatch(domain: string, rulesJson: string): string;
+  clashProxyYamlLine(nodeJson: string): string;
+  clashEscapeYaml(value: string): string;
+  clashSanitizeFileKey(name: string): string;
+  clashSanitizeControlChars(value: string): string;
+}
+
+class RustRawProviderEntryPayload {
+  subscriptionId: string = '';
+  providerName: string = '';
+  providerPath: string = '';
+  filePath: string = '';
+  bytes: number = 0;
+  nodeEstimate: number = 0;
+  fileExists: boolean = true;
+}
+
+class RustGenerateRequestPayload {
+  selectedNode: ProxyNode = new ProxyNode();
+  allNodes: ProxyNode[] = [];
+  settings: AppSettings = new AppSettings();
+  mixedPort: number = 7890;
+  apiPort: number = 9090;
+  dnsPort: number = 1053;
+  apiSecret: string = '';
+  useGeoip: boolean = true;
+  ipv6Enabled: boolean = false;
+  proxyHosts: Record<string, string> = {};
+  tunEnabled: boolean = true;
+  proxyGroups: ProxyGroup[] = [];
+  ruleProviderReady: boolean = true;
+  subscriptionRules: string[] = [];
+  subscriptionRuleProviders: string = '';
+  subscriptionDnsUpstreams: SubDnsUpstream[] = [];
+  subscriptionDnsPolicies: string[][] = [];
+  useDefaultRouting: boolean = true;
+  rawPassthroughEnabled: boolean = true;
+  rawBodies: Record<string, string> = {};
+  activeRawProviders: RustRawProviderEntryPayload[] = [];
+}
+
 export class ClashConfigGenerator {
+  private static nativeBackend: ClashConfigGeneratorNativeBackend | null = null;
+
+  static setNativeBackend(backend: ClashConfigGeneratorNativeBackend | null): void {
+    ClashConfigGenerator.nativeBackend = backend;
+  }
+
   /**
    * 内核 smart 组（自动选择）的固定组名。
    * 集成层要用它在 PROXY 里选中该组（connect 时不再把 PROXY 钉到具体节点）。
@@ -196,18 +251,121 @@ export class ClashConfigGenerator {
   /**
    * 生成一份 mihomo YAML。
    *
-   * `ipv6Enabled` 是 IPv6 双栈总开关（默认 true = 产品默认开）：生产路径由
+   * `ipv6Enabled` 是 IPv6 双栈总开关（默认 false = 产品默认关）：生产路径由
    * RuntimeConfigBuilder 从 `settings.ipv6Enabled` 传入，是**唯一**决策点；
-   * 默认值取 true 是为了让「忘了传参」的调用方也落在产品默认态上，而不是静默退回 IPv4-only。
+   * 默认值取 false 是为了让「忘了传参」的调用方也落在产品默认态上。
    */
   static generate(selectedNode: ProxyNode, allNodes: ProxyNode[], settings: AppSettings,
     mixedPort: number, apiPort: number, dnsPort: number, apiSecret: string, useGeoip: boolean = true,
-    ipv6Enabled: boolean = true, proxyHosts: Record<string, string> = {},
+    ipv6Enabled: boolean = false, proxyHosts: Record<string, string> = {},
     tunEnabled: boolean = true, proxyGroups: ProxyGroup[] = [],
     ruleProviderReady: boolean = true,
     subscriptionRules: string[] = [], subscriptionRuleProviders: string = '',
     subscriptionDnsUpstreams: SubDnsUpstream[] = [], subscriptionDnsPolicies: string[][] = [],
     useDefaultRouting: boolean = true): string {
+    if (ClashConfigGenerator.nativeBackend !== null) {
+      const payload = new RustGenerateRequestPayload();
+      payload.selectedNode = selectedNode;
+      payload.allNodes = allNodes;
+      payload.settings = settings;
+      payload.mixedPort = mixedPort;
+      payload.apiPort = apiPort;
+      payload.dnsPort = dnsPort;
+      payload.apiSecret = apiSecret;
+      payload.useGeoip = useGeoip;
+      payload.ipv6Enabled = ipv6Enabled;
+      payload.proxyHosts = proxyHosts;
+      payload.tunEnabled = tunEnabled;
+      payload.proxyGroups = proxyGroups;
+      payload.ruleProviderReady = ruleProviderReady;
+      payload.subscriptionRules = subscriptionRules;
+      payload.subscriptionRuleProviders = subscriptionRuleProviders;
+      payload.subscriptionDnsUpstreams = subscriptionDnsUpstreams;
+      payload.subscriptionDnsPolicies = subscriptionDnsPolicies;
+      payload.useDefaultRouting = useDefaultRouting;
+      payload.rawPassthroughEnabled = ClashConfigGenerator.rawPassthroughEnabled;
+      const rawBodies: Record<string, string> = {};
+      for (const n of allNodes) {
+        if (n.subscriptionId.length > 0 && rawBodies[n.subscriptionId] === undefined) {
+          const b = RawBodyCache.get(n.subscriptionId);
+          if (b.length > 0) {
+            rawBodies[n.subscriptionId] = b;
+          }
+        }
+      }
+      for (const entry of RawSubscriptionStore.active()) {
+        if (entry.subscriptionId.length > 0 && rawBodies[entry.subscriptionId] === undefined) {
+          const b = RawBodyCache.get(entry.subscriptionId);
+          if (b.length > 0) {
+            rawBodies[entry.subscriptionId] = b;
+          }
+        }
+        const pe = new RustRawProviderEntryPayload();
+        pe.subscriptionId = entry.subscriptionId;
+        pe.providerName = entry.providerName;
+        pe.providerPath = entry.providerPath;
+        pe.filePath = entry.filePath;
+        pe.bytes = entry.bytes;
+        pe.nodeEstimate = entry.nodeEstimate;
+        pe.fileExists = RawSubscriptionStore.has(entry.subscriptionId);
+        payload.activeRawProviders.push(pe);
+      }
+      payload.rawBodies = rawBodies;
+
+      const rawResp = ClashConfigGenerator.nativeBackend.clashGenerate(JSON.stringify(payload));
+      const resp = JSON.parse(rawResp) as Record<string, Object>;
+      const dsObj = resp['dropStats'];
+      if (dsObj !== null && dsObj !== undefined && typeof dsObj === 'object') {
+        const dsRec = dsObj as Record<string, Object>;
+        const ds = new ProxyDropStats();
+        ds.total = typeof dsRec['total'] === 'number' ? dsRec['total'] as number : 0;
+        ds.kept = typeof dsRec['kept'] === 'number' ? dsRec['kept'] as number : 0;
+        ds.unsupportedProtocol = typeof dsRec['unsupportedProtocol'] === 'number' ? dsRec['unsupportedProtocol'] as number : 0;
+        ds.unsafeText = typeof dsRec['unsafeText'] === 'number' ? dsRec['unsafeText'] as number : 0;
+        ds.missingFields = typeof dsRec['missingFields'] === 'number' ? dsRec['missingFields'] as number : 0;
+        ds.invalidPort = typeof dsRec['invalidPort'] === 'number' ? dsRec['invalidPort'] as number : 0;
+        ds.missingCredential = typeof dsRec['missingCredential'] === 'number' ? dsRec['missingCredential'] as number : 0;
+        ds.samples = typeof dsRec['samples'] === 'string' ? dsRec['samples'] as string : '';
+        ClashConfigGenerator.lastDropStats = ds;
+        if (ds.hasDrop()) {
+          ClashConfigGenerator.notifyDroppedNodes(ds, '生成配置时');
+        }
+      }
+      if (resp['ok'] !== true) {
+        const errText = typeof resp['error'] === 'string' ? resp['error'] as string : '生成配置失败';
+        throw new Error(errText);
+      }
+      ClashConfigGenerator.lastEffectiveNodeName =
+        typeof resp['effectiveNodeName'] === 'string' ? resp['effectiveNodeName'] as string : '';
+      ClashConfigGenerator.lastSkippedUserRules =
+        typeof resp['skippedUserRules'] === 'number' ? resp['skippedUserRules'] as number : 0;
+      ClashConfigGenerator.rawPassthroughCount =
+        typeof resp['rawPassthroughCount'] === 'number' ? resp['rawPassthroughCount'] as number : 0;
+      const psObj = resp['providerStats'];
+      if (psObj !== null && psObj !== undefined && typeof psObj === 'object') {
+        const psRec = psObj as Record<string, Object>;
+        const ps = new RawProviderStats();
+        ps.enabled = psRec['enabled'] === true;
+        ps.candidates = typeof psRec['candidates'] === 'number' ? psRec['candidates'] as number : 0;
+        ps.emitted = typeof psRec['emitted'] === 'number' ? psRec['emitted'] as number : 0;
+        ps.missingFiles = typeof psRec['missingFiles'] === 'number' ? psRec['missingFiles'] as number : 0;
+        ps.orphaned = typeof psRec['orphaned'] === 'number' ? psRec['orphaned'] as number : 0;
+        ps.nameConflicts = typeof psRec['nameConflicts'] === 'number' ? psRec['nameConflicts'] as number : 0;
+        ps.nameMismatch = typeof psRec['nameMismatch'] === 'number' ? psRec['nameMismatch'] as number : 0;
+        ps.pathMode = typeof psRec['pathMode'] === 'string' ? psRec['pathMode'] as string : 'relative';
+        ps.providerNames = typeof psRec['providerNames'] === 'string' ? psRec['providerNames'] as string : '';
+        ClashConfigGenerator.lastProviderStats = ps;
+      }
+      // Keep in-place node name deduplication side effect on valid nodes consistent with ArkTS path
+      const validNodes: ProxyNode[] = [];
+      for (const n of allNodes) {
+        if (ClashConfigGenerator.dropReasonFor(n) === ProxyDropReason.NONE) {
+          validNodes.push(n);
+        }
+      }
+      ClashConfigGenerator.ensureUniqueProxyNames(validNodes);
+      return typeof resp['yaml'] === 'string' ? resp['yaml'] as string : '';
+    }
     const lines: string[] = [];
 
     lines.push('mixed-port: ' + mixedPort);
@@ -220,7 +378,7 @@ export class ClashConfigGenerator {
     const level = (settings.coreLogLevel ?? '').trim().toLowerCase();
     lines.push('log-level: ' + (level === 'debug' || level === 'info' || level === 'error'
       || level === 'silent' ? level : 'warning'));
-    // ── IPv6 双栈（设置页开关，默认开）──
+    // ── IPv6 双栈（设置页开关，默认关）──
     // 顶层 `ipv6` 是 mihomo 的**唯一总闸**：它同时决定出站 v6 解析与 DNS 侧 v6，
     // 并由 hub/executor/executor.go:108 传给 updateDNS(cfg.DNS, cfg.General.IPv6)。
     // TUN 侧的 v6 地址与 ::/0 路由由 VpnExtensionAbility 读**同一份 YAML 的这一行**安装，
@@ -572,8 +730,8 @@ export class ClashConfigGenerator {
     const emittedGroups = ClashConfigGenerator.planProxyGroups(mergedGroups, validNodes);
     const selections = ClashConfigGenerator.parseProxyGroupSelections(settings.proxyGroupSelections);
     // ── Smart 组注入已删除（R6，FlClash 固定上游 be847366 无此功能，§5.4）──
-    // 上游不注入任何 smart 组；本仓此前 useSmart/AUTO/Model.bin 的注入决策链全部
-    // 移除。`useSmart` 入参保留仅为调用点兼容，恒不生效。
+    // 上游不注入任何 smart 组；本仓此前的 Smart 注入链已移除。
+    // `useSmart` 入参保留仅为调用点兼容，恒不生效。
     lines.push('');
     lines.push('proxy-groups:');
     lines.push('  - name: "PROXY"');
@@ -2694,6 +2852,9 @@ export class ClashConfigGenerator {
   }
 
   static proxyYamlLine(n: ProxyNode): string {
+    if (ClashConfigGenerator.nativeBackend !== null) {
+      return ClashConfigGenerator.nativeBackend.clashProxyYamlLine(JSON.stringify(n));
+    }
     // 判定统一走 dropReasonFor：能写出合法行的节点必定判定为 NONE，
     // 判定非 NONE 的节点返回空行（调用方用 countDroppedNodes 记账并提示）。
     if (ClashConfigGenerator.dropReasonFor(n) !== ProxyDropReason.NONE) {
@@ -3218,6 +3379,9 @@ export class ClashConfigGenerator {
   }
 
   static escapeYaml(value: string): string {
+    if (ClashConfigGenerator.nativeBackend !== null) {
+      return ClashConfigGenerator.nativeBackend.clashEscapeYaml(value);
+    }
     let out = '';
     for (let i = 0; i < value.length; i++) {
       const ch = value.charAt(i);
@@ -3239,6 +3403,9 @@ export class ClashConfigGenerator {
 
   /** 自定义规则集文件名键（P1-2）：名称已限 [a-zA-Z0-9_-]，这里兜底只留白名单字符 */
   static sanitizeFileKey(name: string): string {
+    if (ClashConfigGenerator.nativeBackend !== null) {
+      return ClashConfigGenerator.nativeBackend.clashSanitizeFileKey(name);
+    }
     let out = '';
     for (let i = 0; i < name.length; i++) {
       const ch = name.charAt(i);
@@ -3267,6 +3434,9 @@ export class ClashConfigGenerator {
    * 其余小于 0x20 与 0x7F-0x9F 会被改写。
    */
   static sanitizeControlChars(value: string): string {
+    if (ClashConfigGenerator.nativeBackend !== null) {
+      return ClashConfigGenerator.nativeBackend.clashSanitizeControlChars(value);
+    }
     let needsRewrite = false;
     for (let i = 0; i < value.length; i++) {
       const probe = value.charCodeAt(i);

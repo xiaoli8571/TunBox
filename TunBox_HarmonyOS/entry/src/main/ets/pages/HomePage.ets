@@ -36,12 +36,12 @@ const TAG = 'HomePage';
 
 @Component
 export struct HomePage {
+  @Prop wideLayout: boolean = false;
   /**
    * 节点切换版本号：主页订阅区块选完节点后自增，用来**立刻**刷新启动按钮内的节点名
    * （2026-10-28 用户报障：选完节点要等启动后才更新）。
    */
   @StorageLink('node_switch_revision') @Watch('onNodeSwitched') nodeSwitchRevision: number = 0;
-  @StorageLink('smart_model_seq') @Watch('onNodeSwitched') smartModelSeq: number = 0;
 
   @State isConnected: boolean = false;
   @State isConnecting: boolean = false;
@@ -764,32 +764,31 @@ export struct HomePage {
     }
   }
 
-  /** 代理模式三段按钮（2026-10-26 用户定稿：透明按钮 + 小椭圆高亮）：
-   *  整条三段按钮没有底；只有选中项带一个小胶囊（宽度=文字+左右 20vp，高 34vp），
-   *  胶囊用 modeChipFill/modeChipBorder（比 primaryLight 蓝一档，用户要求「再加重一点点」）。
-   *  胶囊不再铺满 1/3 栏宽（用户「椭圆范围小一点，不用这么长」），点击热区仍是整个 1/3 槽位。 */
+  /** 代理模式三段分段器：居中紧凑胶囊底槽 + 选中滑片高亮，避免三项在宽屏上零散分布 */
   @Builder
   ProxyModeButton(mode: string, label: string) {
     Row() {
       Text(label)
-        .fontSize(14)
+        .fontSize(13)
         .fontWeight(this.proxyMode === mode ? FontWeight.Bold : FontWeight.Medium)
         .fontColor(this.proxyMode === mode ? TunBoxTextColors.accentBlueFor(this.themeRevision) : TunBoxTextColors.secondaryFor(this.themeRevision))
-        .textAlign(TextAlign.Center)
-        .height(34)
-        .padding({ left: 20, right: 20 })
-        .borderRadius(TunBoxGeometry.pillRadius)
-        .backgroundColor(this.proxyMode === mode ? TunBoxColors.modeChipFillFor(this.themeRevision) : Color.Transparent)
-        .border({
-          width: 1,
-          color: this.proxyMode === mode ? TunBoxColors.modeChipBorderFor(this.themeRevision) : Color.Transparent
-        })
-        // 选中胶囊换色走过渡（底色 / 描边 / 字色一起淡过去），不再硬切
-        .animation(TunBoxMotion.stateChange())
+        .maxLines(1)
     }
     .layoutWeight(1)
-    .height(40)
+    .height('100%')
     .justifyContent(FlexAlign.Center)
+    .borderRadius(TunBoxGeometry.pillRadius)
+    .backgroundColor(this.proxyMode === mode
+      ? (ThemeService.isDark() ? TunBoxColors.modeChipFillFor(this.themeRevision) : TunBoxColors.surfaceCard(this.themeRevision))
+      : Color.Transparent)
+    .border({
+      width: this.proxyMode === mode && ThemeService.isDark() ? 1 : 0,
+      color: this.proxyMode === mode && ThemeService.isDark() ? TunBoxColors.modeChipBorderFor(this.themeRevision) : Color.Transparent
+    })
+    .shadow(this.proxyMode === mode && !ThemeService.isDark()
+      ? { radius: 6, color: 'rgba(15, 23, 42, 0.08)', offsetX: 0, offsetY: 1 }
+      : { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 })
+    .animation(TunBoxMotion.stateChange())
     .clickEffect(TunBoxMotion.pressControl())
     .onClick(() => this.applyProxyMode(mode))
   }
@@ -808,89 +807,109 @@ export struct HomePage {
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
 
       Column() {
+        // 滚动区置于顶栏主标题线附近，保留 56vp 透明渐隐带且静止时首屏不裁切
+        Blank().height(Math.max(36, TunBoxGeometry.headerReserve() - 36))
         Scroll() {
-          Column({ space: 16 }) {
-            // ── 2. 天体轨域启动按钮（2026-10-17 用户按 stitch 设计稿「方案一」重构；
-            //       节点名放回按钮内部，副标题/状态胶囊按用户要求删除）──
-            // 2026-10-19 用户要求「启动按钮缩小一点，下面整体往上挪一行」：
-            // 按钮本体已在 TunBoxTokens 等比缩到 87.5%（省 40vp），
-            // 这里再把上下内边距 8/4 收成 0 —— 合计上移约 52vp（≈ 一行内容）。
-            // 首页下方（公网 IP / 模式按钮 / 订阅区块）因此整体上提。
-            Column() {
-              CelestialPowerOrb({
-                isConnected: this.isConnected || this.optimisticConnected,
-                isConnecting: this.pendingStop || (this.isConnecting && !this.optimisticConnected),
-                nodeName: this.nodesLoading ? '节点加载中…' : this.currentNodeName,
-                // 出口 IP 现在画在按钮内部沿底部弧线（2026-10-28 用户要求）；未连接不显示
-                ipText: this.isConnected ? this.publicIp : '',
-                onToggle: (): void => {
-                  this.toggleConnection();
-                }
-              })
-            }
-            .width('100%')
-            .alignItems(HorizontalAlign.Center)
-            .padding({ top: 0, bottom: 0 })
-
-            // ── 内核启动偏慢说明：内核在加载订阅自带的规则集（不是卡死）──
-            if (this.startHint.length > 0) {
-              Text(this.startHint)
-                .width('100%')
-                .fontSize(12)
-                .fontColor(TunBoxColors.textMutedFor(this.themeRevision))
-                .textAlign(TextAlign.Center)
-                .maxLines(2)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .transition(TunBoxMotion.revealDown())
-            }
-
-            // ── 代理模式三段按钮：规则/全局/直连（2026-10-17 自分流模式卡片迁出，置于启动按钮下方）──
-            Row({ space: 10 }) {
-              this.ProxyModeButton('rule', '规则')
-              this.ProxyModeButton('global', '全局')
-              this.ProxyModeButton('direct', '直连')
-            }
-            .width('100%')
-
-            // ── 订阅区块（2026-10-28：订阅从独立页签迁到主页，对齐 ClashPlus「内联 profiles」）──
-            // 点订阅卡 → 全屏覆盖展开节点列表（bindContentCover），选完节点自动返回。
-            SubscriptionSection()
-              .width('100%')
-
-            // ── 错误条（既有功能，令牌化）：点击打开诊断面板 ──
-            if (this.errorMessage.length > 0) {
-              Row({ space: 6 }) {
-                Image($r('app.media.ic_warning'))
-                  .width(16).height(16)
-                  .fillColor(TunBoxColors.danger)
-                Text(this.errorMessage)
-                  .fontSize(12)
-                  .fontColor(TunBoxColors.danger)
-                  .maxLines(2)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .layoutWeight(1)
+          Column() {
+            Flex({ direction: this.wideLayout ? FlexDirection.Row : FlexDirection.Column, alignItems: ItemAlign.Start }) {
+              Column({ space: 16 }) {
+              // ── 2. 天体轨域启动按钮（2026-10-17 用户按 stitch 设计稿「方案一」重构；
+              //       节点名放回按钮内部，副标题/状态胶囊按用户要求删除）──
+              // 2026-10-19 用户要求「启动按钮缩小一点，下面整体往上挪一行」：
+              // 按钮本体已在 TunBoxTokens 等比缩到 87.5%（省 40vp），
+              // 这里再把上下内边距 8/4 收成 0 —— 合计上移约 52vp（≈ 一行内容）。
+              // 首页下方（公网 IP / 模式按钮 / 订阅区块）因此整体上提。
+              Column() {
+                CelestialPowerOrb({
+                  isConnected: this.isConnected || this.optimisticConnected,
+                  isConnecting: this.pendingStop || (this.isConnecting && !this.optimisticConnected),
+                  nodeName: this.nodesLoading ? '节点加载中…' : this.currentNodeName,
+                  // 出口 IP 现在画在按钮内部沿底部弧线（2026-10-28 用户要求）；未连接不显示
+                  ipText: this.isConnected ? this.publicIp : '',
+                  onToggle: (): void => {
+                    this.toggleConnection();
+                  }
+                })
               }
               .width('100%')
-              .padding(12)
-              .borderRadius(TunBoxGeometry.cardRadius)
-              .backgroundColor(TunBoxColors.dangerLight)
-              .clickEffect(TunBoxMotion.pressCard())
-              .transition(TunBoxMotion.revealDown())
-              .onClick(() => {
-                this.showDiagnostics = true;
-                this.refreshDiagnostics();
-              })
-            }
+              .alignItems(HorizontalAlign.Center)
+              .padding({ top: 0, bottom: 0 })
 
+              // ── 内核启动偏慢说明：内核在加载订阅自带的规则集（不是卡死）──
+              if (this.startHint.length > 0) {
+                Text(this.startHint)
+                  .width('100%')
+                  .fontSize(12)
+                  .fontColor(TunBoxColors.textMutedFor(this.themeRevision))
+                  .textAlign(TextAlign.Center)
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .transition(TunBoxMotion.revealDown())
+              }
+
+              // ── 代理模式三段分段器（规则/全局/直连）：紧凑居中胶囊槽 ──
+              Row({ space: 2 }) {
+                this.ProxyModeButton('rule', '规则')
+                this.ProxyModeButton('global', '全局')
+                this.ProxyModeButton('direct', '直连')
+              }
+              .width('100%')
+              .constraintSize({ maxWidth: 320 })
+              .height(42)
+              .padding(3)
+              .borderRadius(TunBoxGeometry.pillRadius)
+              .backgroundColor(TunBoxColors.controlTrackSoft(this.themeRevision))
+              .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+              }
+              .width(this.wideLayout ? '50%' : '100%')
+              .alignItems(HorizontalAlign.Center)
+              .padding({ right: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : 0, bottom: this.wideLayout ? 0 : 16 })
+
+              Column({ space: 16 }) {
+              // ── 订阅区块（2026-10-28：订阅从独立页签迁到主页，对齐 ClashPlus「内联 profiles」）──
+              // 点订阅卡 → 全屏覆盖展开节点列表（bindContentCover），选完节点自动返回。
+              SubscriptionSection()
+                .width('100%')
+
+              // ── 错误条（既有功能，令牌化）：点击打开诊断面板 ──
+              if (this.errorMessage.length > 0) {
+                Row({ space: 6 }) {
+                  Image($r('app.media.ic_warning'))
+                    .width(16).height(16)
+                    .fillColor(TunBoxColors.danger)
+                  Text(this.errorMessage)
+                    .fontSize(12)
+                    .fontColor(TunBoxColors.danger)
+                    .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                }
+                .width('100%')
+                .padding(12)
+                .borderRadius(TunBoxGeometry.cardRadius)
+                .backgroundColor(TunBoxColors.dangerLight)
+                .clickEffect(TunBoxMotion.pressCard())
+                .transition(TunBoxMotion.revealDown())
+                .onClick(() => {
+                  this.showDiagnostics = true;
+                  this.refreshDiagnostics();
+                })
+              }
+              }
+              .width(this.wideLayout ? '50%' : '100%')
+              .alignItems(HorizontalAlign.Center)
+              .padding({ left: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : 0 })
+            }
+            .width('100%')
+            .constraintSize({ maxWidth: TunBoxGeometry.tabContentMaxWidth(this.wideLayout) })
           }
           .width('100%')
+          .alignItems(HorizontalAlign.Center)
           // 页签页底部为悬浮 Dock 留白（TunBoxGeometry.dockClearance = 96，契约硬性规则）
           .padding({
             left: TunBoxGeometry.pagePadding,
             right: TunBoxGeometry.pagePadding,
-            // 顶栏是浮层（见 build() 末尾）：首屏内容要让出它的总高，
-            // 滚动起来以后内容从玻璃底下穿过 —— 2026-10-30 用户要求「渐变模糊」。
-            top: TunBoxGeometry.headerReserve(),
+            top: 30,
             bottom: TunBoxGeometry.dockClearance()
           })
         }.edgeEffect(EdgeEffect.Spring)
@@ -905,7 +924,7 @@ export struct HomePage {
 
       // ── 1. 顶部导航浮层（文档 §2.1，无返回）：半透明玻璃 + 下缘渐隐，
       //      内容从它下面滚过去时是「渐变模糊」而不是硬切一块。rightSlot 只留主题切换 ──
-      TopNavBar({ title: 'TunBox' }) {
+      TopNavBar({ title: 'TunBox', wideLayout: this.wideLayout }) {
         Row({ space: 8 }) {
           Button() {
             SymbolGlyph($r('sys.symbol.sun_max'))

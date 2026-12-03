@@ -20,7 +20,7 @@
  *  · 任何失败只记日志，不影响连接本身。
  */
 
-import { connection, http } from '@kit.NetworkKit';
+import { connection, socket } from '@kit.NetworkKit';
 import { AppLogger } from '../utils/AppLogger';
 
 const TAG = 'AppProxyRoute';
@@ -92,8 +92,9 @@ export class AppProxyRoute {
   }
 
   /**
-   * 探测 mixed-port 是否已经开始监听。请求不使用代理，避免探针递归经过自身；
-   * mixed-port 返回任意 HTTP 状态都说明本地监听已建立。
+   * 探测 mixed-port 是否已经开始监听。只做 TCP 连接：mixed 端口是代理入口，
+   * HTTP 请求会被内核当作代理流量走规则（MATCH → 代理组 → 节点），首包要等
+   * 节点 TLS/WS 握手，配合 500ms 超时会在真机一直超时（2300028）。
    */
   static async waitUntilReady(timeoutMs: number = 4000): Promise<boolean> {
     const port = AppProxyRoute.appliedPort;
@@ -107,24 +108,25 @@ export class AppProxyRoute {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline && AppProxyRoute.appliedPort === port
       && generation === AppProxyRoute.generation) {
-      const req = http.createHttp();
+      const probe = socket.constructTCPSocketInstance();
       try {
-        const resp = await req.request(`http://127.0.0.1:${port}/version`, {
-          method: http.RequestMethod.GET,
-          connectTimeout: 500,
-          readTimeout: 500,
-          usingCache: false,
-          usingProxy: false
-        });
+        await probe.connect({ address: { address: '127.0.0.1', port: port }, timeout: 500 });
+
+
+
+
+
+        // 等待 mixed 端口就绪（TCP 连接成功即可）
         if (generation !== AppProxyRoute.generation || AppProxyRoute.appliedPort !== port) { return false; }
         AppProxyRoute.readyPort = port;
-        AppLogger.info(TAG, `mixed-port ready: 127.0.0.1:${port} (HTTP ${resp.responseCode})`);
+        AppLogger.info(TAG, `mixed-port ready: 127.0.0.1:${port} (tcp connect)`);
         return true;
       } catch (e) {
-        // 内核启动窗口内连接拒绝是正常现象，稍后重试。
+        // 内核启动窗口内连接拒绝是正常现象，稍后重试；错误文本用于真机排障。
+        AppLogger.warn(TAG, `mixed-port probe failed: ${AppLogger.errText(e)}`);
       } finally {
         try {
-          req.destroy();
+          await probe.close();
         } catch (e) {
           // 已结束的请求销毁失败不影响探测结果。
         }

@@ -1,0 +1,56 @@
+[package]
+name = "tunbox_core_napi"
+version = "0.9.3"
+edition = "2021"
+description = "TunBox HarmonyOS Rust Core Engine & N-API Bridge (Phases 1, 2, 3)"
+
+[lib]
+name = "tunbox_core_napi"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "tunbox-rust-cli"
+path = "src/bin/tunbox_rust_cli.rs"
+
+[dependencies]
+aes-gcm = "0.10"
+base64 = "0.21"
+getrandom = "0.2"
+hmac = "0.12"
+indexmap = { version = "2", features = ["serde"] }
+libc = "0.2"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+
+# Native packet stack and engine share the same pinned source tree. Keep
+# these platform-specific so the existing Windows host helper still builds.
+[target.'cfg(target_env = "ohos")'.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+dashmap = "6"
+parking_lot = "0.12"
+paws_engine = { path = "vendor/paws/crates/paws_engine" }
+paws_model = { path = "vendor/paws/crates/paws_model" }
+paws_vpn = { path = "vendor/paws/crates/paws_vpn" }
+paws_engine_meow = { path = "vendor/paws/crates/paws_engine_meow" }
+meow-api = { path = "vendor/meow/crates/meow-api", default-features = false }
+meow-common = { path = "vendor/meow/crates/meow-common" }
+meow-config = { path = "vendor/meow/crates/meow-config", features = ["anytls"] }
+meow-dns = { path = "vendor/meow/crates/meow-dns" }
+meow-listener = { path = "vendor/meow/crates/meow-listener" }
+meow-proxy = { path = "vendor/meow/crates/meow-proxy", features = ["anytls"] }
+meow-tunnel = { path = "vendor/meow/crates/meow-tunnel" }
+serde-saphyr = { version = "=2.0.0", default-features = false, features = ["serialize", "deserialize"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

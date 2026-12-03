@@ -1,4 +1,4 @@
-import { connection } from '@kit.NetworkKit';
+import { NetworkSnapshot, NetworkStateWatcher, physicalNetworkHandle } from './NetworkStateWatcher';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { coreBridge } from '../../core/CoreBridge';
 import { ClashApiService } from './ClashApiService';
@@ -23,14 +23,13 @@ export class IsolatedLatencyCore {
   private static netId: number = -1;
 
   static physicalNetId(): number {
-    try {
-      const handle = connection.getDefaultNetSync();
-      const caps = connection.getNetCapabilitiesSync(handle);
-      if (handle.netId > 0 && !(caps.bearerTypes || []).includes(connection.NetBearType.BEARER_VPN)) {
-        return handle.netId;
-      }
-    } catch (_e) {}
-    return -1;
+    try { return physicalNetworkHandle()?.netId ?? -1; } catch (_e) { return -1; }
+  }
+
+  private static physicalSnapshot(): NetworkSnapshot {
+    const watcher = new NetworkStateWatcher(0);
+    watcher.refreshSync();
+    return watcher.snapshot();
   }
 
   static networkCurrent(): boolean {
@@ -56,8 +55,9 @@ export class IsolatedLatencyCore {
     if (IsolatedLatencyCore.busy) { throw new Error('另一个订阅测速正在准备中'); }
     IsolatedLatencyCore.busy = true;
     try {
-      IsolatedLatencyCore.netId = IsolatedLatencyCore.physicalNetId();
-      if (IsolatedLatencyCore.netId <= 0 || !coreBridge.setPhysicalNetId(IsolatedLatencyCore.netId)) {
+      const physical = IsolatedLatencyCore.physicalSnapshot();
+      IsolatedLatencyCore.netId = physical.netId;
+      if (physical.netId <= 0 || !coreBridge.setPhysicalNetId(physical.netId, physical.dnsServers)) {
         throw new Error('独立测速无法绑定物理网络，请确认网络连接后重试');
       }
       const ports = new IsolatedLatencyPorts();
@@ -72,10 +72,9 @@ export class IsolatedLatencyCore {
       const dir = `${context.cacheDir}/isolated-latency`;
       ensurePrivateDir(dir);
       const secret = `isolated-${Date.now().toString(36)}-${Math.random().toString(36).substring(2)}`;
-      // 构建/校验会按最终 Smart 策略准备 Model.bin，必须先于隔离目录资源复制。
       const yaml = await build(ports, secret);
       // Read-only resource copies; provider caches and logs stay in this directory.
-      const resources: string[] = ['Model.bin', 'GeoIP.dat', 'GeoSite.dat', 'geoip.dat', 'geosite.dat',
+      const resources: string[] = ['GeoIP.dat', 'GeoSite.dat', 'geoip.dat', 'geosite.dat',
         'Country.mmdb', 'geoip.metadb', 'geoip.db'];
       const ruleDir = `${context.cacheDir}/ruleset`;
       let hasRules = false;

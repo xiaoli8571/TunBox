@@ -106,9 +106,72 @@ export class YamlNodeError extends Error {
   }
 }
 
+export interface YamlMergerNativeBackend {
+  yamlSequenceItemNames(yaml: string, section: string): string;
+  yamlExtractSection(yaml: string, sectionName: string): string;
+  yamlExtractDnsProxyServers(dnsText: string): string;
+  yamlExtractDnsPolicyPairs(dnsText: string): string;
+  yamlRemoveSection(yaml: string, sectionName: string): string;
+  yamlProxyItemGroups(yaml: string): string;
+  yamlParseProxyItem(itemLinesJson: string): string;
+  yamlToYaml(proxiesJson: string): string;
+  yamlMerge(yamlsJson: string, sourceName: string, previousYaml: string): string;
+}
+
+function mergedProxyFromRecord(rec: Record<string, Object>): MergedProxy {
+  const p = new MergedProxy();
+  p.name = typeof rec['name'] === 'string' ? rec['name'] as string : '';
+  p.type = typeof rec['type'] === 'string' ? rec['type'] as string : 'ss';
+  p.server = typeof rec['server'] === 'string' ? rec['server'] as string : '';
+  p.port = typeof rec['port'] === 'number' ? rec['port'] as number : 0;
+  p.cipher = typeof rec['cipher'] === 'string' ? rec['cipher'] as string : '';
+  p.password = typeof rec['password'] === 'string' ? rec['password'] as string : '';
+  p.protocol = typeof rec['protocol'] === 'string' ? rec['protocol'] as string : '';
+  p.protocolParam = typeof rec['protocolParam'] === 'string' ? rec['protocolParam'] as string : '';
+  p.obfs = typeof rec['obfs'] === 'string' ? rec['obfs'] as string : '';
+  p.obfsParam = typeof rec['obfsParam'] === 'string' ? rec['obfsParam'] as string : '';
+  p.uuid = typeof rec['uuid'] === 'string' ? rec['uuid'] as string : '';
+  p.alterId = typeof rec['alterId'] === 'number' ? rec['alterId'] as number : 0;
+  p.udp = rec['udp'] === true;
+  p.network = typeof rec['network'] === 'string' ? rec['network'] as string : '';
+  p.tls = rec['tls'] === true;
+  p.servername = typeof rec['servername'] === 'string' ? rec['servername'] as string : '';
+  p.skipCertVerify = rec['skipCertVerify'] === true;
+  p.flow = typeof rec['flow'] === 'string' ? rec['flow'] as string : '';
+  p.clientFingerprint = typeof rec['clientFingerprint'] === 'string' ? rec['clientFingerprint'] as string : '';
+  p.certFingerprint = typeof rec['certFingerprint'] === 'string' ? rec['certFingerprint'] as string : '';
+  p.realityPublicKey = typeof rec['realityPublicKey'] === 'string' ? rec['realityPublicKey'] as string : '';
+  p.realityShortId = typeof rec['realityShortId'] === 'string' ? rec['realityShortId'] as string : '';
+  p.wsPath = typeof rec['wsPath'] === 'string' ? rec['wsPath'] as string : '';
+  p.wsHost = typeof rec['wsHost'] === 'string' ? rec['wsHost'] as string : '';
+  p.grpcServiceName = typeof rec['grpcServiceName'] === 'string' ? rec['grpcServiceName'] as string : '';
+  p.hyUp = typeof rec['hyUp'] === 'string' ? rec['hyUp'] as string : '';
+  p.hyDown = typeof rec['hyDown'] === 'string' ? rec['hyDown'] as string : '';
+  p.alpnList = typeof rec['alpnList'] === 'string' ? rec['alpnList'] as string : '';
+  p.extraOpts = typeof rec['extraOpts'] === 'string' ? rec['extraOpts'] as string : '';
+  p.rawTemplate = typeof rec['rawTemplate'] === 'string' ? rec['rawTemplate'] as string : '';
+  return p;
+}
+
 export class YamlMerger {
+  private static nativeBackend: YamlMergerNativeBackend | null = null;
+
+  static setNativeBackend(backend: YamlMergerNativeBackend | null): void {
+    YamlMerger.nativeBackend = backend;
+  }
+
   /** Read names without interpreting a proxy protocol or rebuilding its fields. */
   static sequenceItemNames(yaml: string, section: string): string[] {
+    if (YamlMerger.nativeBackend !== null) {
+      const arr = JSON.parse(YamlMerger.nativeBackend.yamlSequenceItemNames(yaml, section)) as Object[];
+      const res: string[] = [];
+      for (const item of arr) {
+        if (typeof item === 'string') {
+          res.push(item as string);
+        }
+      }
+      return res;
+    }
     const out: string[] = [];
     const lines = YamlMerger.normalizedSectionLines(yaml, section);
     for (let i = 0; i < lines.length; i++) {
@@ -142,6 +205,9 @@ export class YamlMerger {
   }
   /** 提取指定顶层分节并归一化缩进为 2 空格（对齐 _normalizedSectionLines） */
   static extractSection(yaml: string, sectionName: string): string {
+    if (YamlMerger.nativeBackend !== null) {
+      return YamlMerger.nativeBackend.yamlExtractSection(yaml, sectionName);
+    }
     const lines = YamlMerger.normalizedSectionLines(yaml, sectionName);
     return lines.join('\n');
   }
@@ -162,6 +228,16 @@ export class YamlMerger {
    * 支持三种写法：行内流式序列 `[a, b]`、块式序列（`- a` 逐行）、单标量。
    */
   static extractDnsProxyServers(dnsText: string): string[] {
+    if (YamlMerger.nativeBackend !== null) {
+      const arr = JSON.parse(YamlMerger.nativeBackend.yamlExtractDnsProxyServers(dnsText)) as Object[];
+      const res: string[] = [];
+      for (const item of arr) {
+        if (typeof item === 'string') {
+          res.push(item as string);
+        }
+      }
+      return res;
+    }
     const out: string[] = [];
     const seen: Set<string> = new Set<string>();
     const values = YamlMerger.dnsScalarValues(dnsText, 'proxy-server-nameserver');
@@ -187,6 +263,19 @@ export class YamlMerger {
    * 策略带进用户的 DNS 策略里。
    */
   static extractDnsPolicyPairs(dnsText: string): string[][] {
+    if (YamlMerger.nativeBackend !== null) {
+      const arr = JSON.parse(YamlMerger.nativeBackend.yamlExtractDnsPolicyPairs(dnsText)) as Object[];
+      const res: string[][] = [];
+      for (const item of arr) {
+        if (Array.isArray(item)) {
+          const p = item as Object[];
+          if (p.length >= 2 && typeof p[0] === 'string' && typeof p[1] === 'string') {
+            res.push([p[0] as string, p[1] as string]);
+          }
+        }
+      }
+      return res;
+    }
     const out: string[][] = [];
     const seen: Set<string> = new Set<string>();
     const keys: string[] = ['nameserver-policy', 'proxy-server-nameserver-policy'];
@@ -671,6 +760,22 @@ export class YamlMerger {
 
   /** proxies 条目切分（对齐 _proxyItemsFromLines：以 "  - " 起始，续行归并） */
   static proxyItemGroups(yaml: string): string[][] {
+    if (YamlMerger.nativeBackend !== null) {
+      const arr = JSON.parse(YamlMerger.nativeBackend.yamlProxyItemGroups(yaml)) as Object[];
+      const res: string[][] = [];
+      for (const grp of arr) {
+        if (Array.isArray(grp)) {
+          const lines: string[] = [];
+          for (const line of grp as Object[]) {
+            if (typeof line === 'string') {
+              lines.push(line as string);
+            }
+          }
+          res.push(lines);
+        }
+      }
+      return res;
+    }
     // 锚点/别名是文件级作用域：解析条目前先收集整份文档里的 `&anchor` 定义，
     // 条目内部的 `*alias` / `<<: *base` 才能解引用。未命中的别名按「字段缺失」
     // 处理（绝不因为一个别名丢掉整条节点）。
@@ -2489,6 +2594,22 @@ export class YamlMerger {
    * 全局限额仍抛出 YamlMergeError。
    */
   static parseProxyItem(itemLines: string[]): MergedProxy | null {
+    if (YamlMerger.nativeBackend !== null) {
+      const raw = YamlMerger.nativeBackend.yamlParseProxyItem(JSON.stringify(itemLines));
+      const env = JSON.parse(raw) as Record<string, Object>;
+      if (env['ok'] !== true) {
+        const msg = typeof env['message'] === 'string' ? env['message'] as string : '代理节点格式错误';
+        if (env['kind'] === 'node') {
+          throw new YamlNodeError(msg);
+        }
+        throw new YamlMergeError(msg);
+      }
+      const proxyObj = env['proxy'];
+      if (proxyObj === null || proxyObj === undefined || typeof proxyObj !== 'object') {
+        return null;
+      }
+      return mergedProxyFromRecord(proxyObj as Record<string, Object>);
+    }
     const text = itemLines.join('\n').trim();
     if (text.length > MergeLimits.MAX_PROXY_ITEM_BYTES) {
       // 单条 128KB 超限: 只跳过这一条(计 invalid + 限额统计)。历史上这里抛 YamlMergeError,
@@ -3026,6 +3147,15 @@ export class YamlMerger {
 
   /** 将结构化节点安全序列化为可回读的 Clash YAML，绝不拼接原始 YAML。 */
   static toYaml(proxies: MergedProxy[]): string {
+    if (YamlMerger.nativeBackend !== null) {
+      const raw = YamlMerger.nativeBackend.yamlToYaml(JSON.stringify(proxies));
+      const env = JSON.parse(raw) as Record<string, Object>;
+      if (env['ok'] !== true) {
+        const msg = typeof env['message'] === 'string' ? env['message'] as string : 'YAML 序列化失败';
+        throw new YamlMergeError(msg);
+      }
+      return typeof env['yaml'] === 'string' ? env['yaml'] as string : 'proxies:\n';
+    }
     const lines: string[] = ['proxies:'];
     for (const p of proxies) {
       const fields: string[] = [];
@@ -3208,6 +3338,25 @@ export class YamlMerger {
    * 跨订阅按内容指纹去重 → previousYaml 同内容节点保留名称 → 其余唯一名分配。
    */
   static merge(yamls: string[], sourceName: string, previousYaml: string): MergedProxy[] {
+    if (YamlMerger.nativeBackend !== null) {
+      const raw = YamlMerger.nativeBackend.yamlMerge(JSON.stringify(yamls), sourceName, previousYaml);
+      const env = JSON.parse(raw) as Record<string, Object>;
+      if (env['ok'] !== true) {
+        const msg = typeof env['message'] === 'string' ? env['message'] as string : '合并失败';
+        throw new YamlMergeError(msg);
+      }
+      const resObj = env['result'] as Record<string, Object>;
+      const proxiesArr = resObj['proxies'];
+      const out: MergedProxy[] = [];
+      if (Array.isArray(proxiesArr)) {
+        for (const item of proxiesArr as Object[]) {
+          if (item !== null && item !== undefined && typeof item === 'object') {
+            out.push(mergedProxyFromRecord(item as Record<string, Object>));
+          }
+        }
+      }
+      return out;
+    }
     if (yamls.length > MergeLimits.MAX_MERGE_SOURCES) {
       throw new YamlMergeError('订阅来源数量超过上限 (1000)');
     }

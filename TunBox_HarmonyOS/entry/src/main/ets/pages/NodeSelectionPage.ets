@@ -137,7 +137,6 @@ struct NodeBatchDeleteDialog {
 @Component
 struct NodeSelectionPage {
   @StorageLink('theme_revision') @Watch('syncListSources') themeRevision: number = 0;
-  @StorageLink('smart_model_seq') @Watch('refreshSmartEntry') smartModelSeq: number = 0;
   @State smartVisible: boolean = false;
   @State smartSelected: boolean = false;
   @State smartSelecting: boolean = false;
@@ -1260,7 +1259,6 @@ struct NodeSelectionPage {
     const scope = this.filterSubId || ProfileRepository.currentId();
     const revision = ++this.smartRefreshRevision;
     this.smartSelected = this.settings.autoSelectMode === AutoSelectModes.AUTO
-      && this.orchestrator.isSmartModelAvailable()
       && this.settings.preferredNodeSubscriptionId === scope;
     if (this.smartSelected) { this.selectedName = ''; }
     this.orchestrator.smartAvailableFor(scope, this.subs).then((available: boolean): void => {

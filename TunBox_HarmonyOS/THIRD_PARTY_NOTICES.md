@@ -4,29 +4,18 @@
 
 鸿蒙移植新增/替换的第三方来源：
 
-- **Mihomo 内核 (libgojni.so)** — 鸿蒙端内核
+- **Meow Rust 内核** — 鸿蒙 VPN、控制器和无 TUN 测速会话的新数据面。上游 [meow-rs v0.30.0 / 8e4e948](https://github.com/meow-rs/meow-rs/tree/8e4e948464656380f46f3a98cb168fc35d7708db)，[随附 MIT 许可](entry/src/main/rust/vendor/meow/LICENSE)。TunBox 本地修改增加按真实连接学习的 Smart 分组和鸿蒙嵌入边界；不包含 Stash 源码，不依赖 Mihomo LightGBM 模型。
+- **Paws 鸿蒙接入** — 上游 [Paws f94350b](https://github.com/richerfu/Paws/tree/f94350bd5c497e140b1a8b6693aefb92c6c9ef28)，[随附许可](entry/src/main/rust/vendor/paws/LICENSE)。复用 Paws 自有的 Rust VPN/Meow 适配器和物理网络绑定，不引入 Paws UI 或 Go 引擎。Paws 自有源码为 MIT，其第三方组件仍适用原许可。
+
+- **Mihomo 兼容库 (libgojni.so)** — 仍随当前工程使用，用于旧订阅解析、age 导入校验及订阅文本下载；不承担新 VPN/TUN 数据面。以下是旧内核及兼容库的溯源：
   - 上游模块：`github.com/metacubex/mihomo`
   - **内核分支**：**[vernesong/mihomo](https://github.com/vernesong/mihomo)，分支 `Alpha`，commit `2e6fc107c403ca607714f1613a758e66f12d16e9`**（包含上游 mihomo `v1.19.34` 稳定版代码 + Smart 策略组层；已弃用停更的 lux5am/mihomo-smart）
   - 许可：GPL-3.0
-  - 源码树：仓库内 `mihomo-build/mihomo-smart-462455136157a760937c666bba71afe33b1a809e/`，
-    已含 TunBox 集成层（`bridge/`、`cshared_main.go`、REALITY legacy 协商补丁、
-    sniffer/tuic 补丁、`replace .../gvisor => ../gvisor-patched`）——
-    构建期不注入任何文件，`go build` 该目录即可复现产物。
-  - **鸿蒙构建（2026-11-17 交叉编译、静态 ABI 及核心契约验证；移除 `TunBoxInit` `core.log` 重定向竞争）**：
-    - 方式：`scripts/build-ohos-core.ps1`（c-shared，GOOS=openharmony GOARCH=arm64 + OHOS NDK 26.0.0 clang，
-      `-tags with_gvisor,cmfa`，OpenHarmony Go 1.24.5，GOPROXY=goproxy.cn）
-    - 产物：`entry/libs/arm64-v8a/libgojni.so`（ELF64 AArch64，66,182,560 bytes）
-    - SHA-256：`E6973D88581EFDE5E6B3436BF5FEEFC75A2432A4D73A490ED60071998FB903BC`（另见 libgojni.sha256）
-    - 原有 18 个 TunBox C 导出全部保留；生成的 C 头补齐了源码中已有的 profile/fetch 等声明，旧声明未改变
-    - 包装层：内核源码树内 `cshared_main.go`（导出 TunBoxInit/TunBoxStart/TunBoxInitProtect/
-      TunBoxSetProtectResult/TunBoxSetProtectResultForFd/TunBoxStop/TunBoxIsRunning/TunBoxVersion/TunBoxLastError）；
-      `bridge` 包为 upstream 原文件 `TunBox_Android/native/bridge/bridge.go`（含 bridge_test.go）
-    - 与 upstream Android 的差异：upstream Android 经 gomobile bind（bionic libc，android 目标）
-      且内核为 `zeyugao/mihomo@7031b75`；鸿蒙为 musl libc，改用 c-shared 直连方案，
-      内核已按需求替换为 mihomo-smart，ABI 见 `entry/src/main/cpp/tunbox_core_napi.cpp` 的 dlsym
-  - 对应源码获取方式：按 GPL-3.0 要求，任何分发的 HAP 须同时提供（或指明获取途径）libgojni.so 的
-    对应源码（`vernesong/mihomo@2e6fc107` + `bridge/` + `cshared_main.go` + `component/tls/reality_legacy*` +
-    构建脚本）。当前来源登记见 `scripts/smart-core-source.json`，升级审计见 `docs/KERNEL_UPGRADE_2026-11-12_SMART.md`；源码目录仍保留旧基线名称作为集成路径。
+  - 集成源码位于仓库的 `mihomo-build/mihomo-smart-462455136157a760937c666bba71afe33b1a809e/`。目录名是沿用的集成路径，不是当前声明的上游提交。集成源码包含本地 `bridge/`、`cshared_main.go`、TLS/sniffer/tuic 等补丁和 `../gvisor-patched` 替换。
+  - [历史上游登记](scripts/smart-core-source.json) 和 [2026-11-12 升级审计](docs/KERNEL_UPGRADE_2026-11-12_SMART.md) 仍保留原构建记录（包括 Go 1.24.5）。它们不能用来断言当前预置库或 0.9.4 包使用了该工具链。
+  - **0.9.4（581）现存归档与当前预置库的实测记录**见[发布说明](docs/releases/v0.9.4.md#内核与本地归档溯源2026-11-26-补核)。当前预置 Go 库与包内库均报告 `go1.27.3-ohos`、`GOOS=openharmony`、`GOARCH=arm64`、`c-shared`、`with_gvisor,cmfa`。预置库 SHA-256 见[校验文件](entry/libs/arm64-v8a/libgojni.sha256)；包内库哈希与剥离前不同；已用 NDK `llvm-strip --strip-all` 复核 Go 库及桥接库的转换，结果分别与包内哈希一致。
+  - **ABI 范围**：当前 [C ABI 头](entry/libs/arm64-v8a/libgojni.h#L102-L119) 声明的 18 个 TunBox 函数，在预置 Go 库与匹配包内哈希的剥离库中均存在。新 [CMake 目标](entry/src/main/cpp/CMakeLists.txt) 不直接链接 Go 共享库；[Rust 桥](entry/src/main/rust/src/core_bridge.rs) 仅为兼容功能按需加载，旧 C++ 文件不是当前 CMake 构建目标。静态符号存在不等于运行时 ABI 或隧道已验证。
+  - **对应源码与分发**：上游登记、现有集成源码和构建脚本是溯源资料，不是已有归档的精确对应源码证明。Go 库嵌入的父仓库提交为 `f852b2392855b0c11c95c8e472b25fb4d63341ca`，且 `vcs.modified=true`。分发时应按 GPL-3.0 提供对应源码或明确获取方式；在找回且验证实际脏树快照、补丁和构建输入之前，不把上游提交或当前脏树单独标注成已证明对应的源码，也不宣称字节级可复现。
 
 - **gVisor（用户态协议栈，仅 TUN 的 gvisor stack 使用）**
   - 模块：`github.com/metacubex/gvisor`，版本 `v0.0.0-20260922041103-e2cbcd6e7400`

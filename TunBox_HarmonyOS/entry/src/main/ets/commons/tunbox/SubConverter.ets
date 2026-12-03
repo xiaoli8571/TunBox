@@ -2800,13 +2800,38 @@ export class SubConvertOutcome {
  * 订阅文本 → mihomo `proxies:` YAML。
  * 纯函数：同输入必得同输出（UA 取稳定散列，见文件头「已知差异」）。
  */
+export interface SubConverterNativeBackend {
+  subConvert(text: string): string;
+  subConvertToJson(text: string): string;
+  subCount(text: string): number;
+}
+
 export class SubConverter {
+  private static nativeBackend: SubConverterNativeBackend | null = null;
+
+  static setNativeBackend(backend: SubConverterNativeBackend | null): void {
+    SubConverter.nativeBackend = backend;
+  }
+
   /**
    * 转换 v2ray 订阅正文。
    *
    * @param text 订阅原文（明文链接列表或整体 base64）
    */
   static convert(text: string): SubConvertOutcome {
+    if (SubConverter.nativeBackend !== null) {
+      const raw = SubConverter.nativeBackend.subConvert(text);
+      const parsed = JSON.parse(raw) as Record<string, Object>;
+      const out = new SubConvertOutcome();
+      const count = typeof parsed['count'] === 'number' ? parsed['count'] as number : 0;
+      const err = typeof parsed['error'] === 'string' ? parsed['error'] as string : '';
+      const yaml = typeof parsed['yaml'] === 'string' ? parsed['yaml'] as string : '';
+      out.ok = count > 0 && err.length === 0;
+      out.count = count;
+      out.proxiesYaml = yaml;
+      out.error = err;
+      return out;
+    }
     const out = new SubConvertOutcome();
     let proxies: YamlValue[] = [];
     try {
@@ -2834,6 +2859,9 @@ export class SubConverter {
    * 门禁/对拍脚本用：把「值语义」与上游逐字段比对，不受 YAML 排版影响。
    */
   static convertToJson(text: string): string {
+    if (SubConverter.nativeBackend !== null) {
+      return SubConverter.nativeBackend.subConvertToJson(text);
+    }
     const proxies = convertV2Ray(text);
     const parts: string[] = [];
     for (const p of proxies) {
@@ -2844,6 +2872,9 @@ export class SubConverter {
 
   /** 只数节点（不想解析 YAML 的调用方用） */
   static count(text: string): number {
+    if (SubConverter.nativeBackend !== null) {
+      return SubConverter.nativeBackend.subCount(text);
+    }
     return convertV2Ray(text).length;
   }
 }

@@ -23,6 +23,7 @@ import { AppLogger } from '../commons/utils/AppLogger';
 @Entry
 @Component
 struct ProfileEditorPage {
+  @State private wideLayout: boolean = false;
   @StorageLink('theme_revision') themeRevision: number = 0;
   @State private text: string = '';
   @State private overrideText: string = '';
@@ -131,7 +132,7 @@ struct ProfileEditorPage {
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
 
       Column() {
-        TopNavBar({ title: '配置编辑', hasBack: true })
+        TopNavBar({ title: '配置编辑', hasBack: true, wideLayout: this.wideLayout })
         Scroll() {
           Column({ space: 12 }) {
             Row({ space: 8 }) {
@@ -143,25 +144,37 @@ struct ProfileEditorPage {
                 .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
             }.width('100%')
 
-            Text('整份配置（保存前走与导入相同的校验；失败保留旧配置）')
-              .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
-            TextArea({ text: this.text, placeholder: 'proxies:\nproxy-groups:\nrules:' })
-              .height(340).width('100%').maxLength(ImportFilePolicy.YAML_MAX_BYTES)
-              .fontSize(12)
-              .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
-              .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-              .onChange((value: string) => { this.text = value; })
-            Text(`${this.text.length} 字符`)
-              .fontSize(10).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
-
-            Text(`覆盖层（仅本订阅；YAML 尾部合并，上限 ${ImportFilePolicy.YAML_OVERRIDE_MAX_CHARS} 字符）`)
-              .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
-            TextArea({ text: this.overrideText, placeholder: '如：\nprofile:\n  store-selected: true' })
-              .height(150).width('100%').maxLength(ImportFilePolicy.YAML_OVERRIDE_MAX_CHARS)
-              .fontSize(12)
-              .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
-              .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-              .onChange((value: string) => { this.overrideText = value; })
+            Flex({ direction: this.wideLayout ? FlexDirection.Row : FlexDirection.Column, alignItems: ItemAlign.Start }) {
+              Column({ space: 12 }) {
+                Text('整份配置（保存前走与导入相同的校验；失败保留旧配置）')
+                  .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
+                TextArea({ text: this.text, placeholder: 'proxies:\nproxy-groups:\nrules:' })
+                  .height(340).width('100%').maxLength(ImportFilePolicy.YAML_MAX_BYTES)
+                  .fontSize(12)
+                  .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+                  .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                  .onChange((value: string) => { this.text = value; })
+                Text(`${this.text.length} 字符`)
+                  .fontSize(10).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
+              }
+              .width(this.wideLayout ? '50%' : '100%')
+              .alignItems(HorizontalAlign.Start)
+              .padding({ right: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : 0, bottom: this.wideLayout ? 0 : 12 })
+              Column({ space: 12 }) {
+                Text(`覆盖层（仅本订阅；YAML 尾部合并，上限 ${ImportFilePolicy.YAML_OVERRIDE_MAX_CHARS} 字符）`)
+                  .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).width('100%')
+                TextArea({ text: this.overrideText, placeholder: '如：\nprofile:\n  store-selected: true' })
+                  .height(this.wideLayout ? 340 : 150).width('100%').maxLength(ImportFilePolicy.YAML_OVERRIDE_MAX_CHARS)
+                  .fontSize(12)
+                  .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+                  .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                  .onChange((value: string) => { this.overrideText = value; })
+              }
+              .width(this.wideLayout ? '50%' : '100%')
+              .alignItems(HorizontalAlign.Start)
+              .padding({ left: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : 0 })
+            }
+            .width('100%')
 
             Row({ space: 12 }) {
               Button('保存并应用')
@@ -184,6 +197,7 @@ struct ProfileEditorPage {
             }
           }
           .width('100%')
+            .constraintSize({ maxWidth: TunBoxGeometry.tabContentMaxWidth(this.wideLayout) })
           .padding({
             left: TunBoxGeometry.pagePadding, right: TunBoxGeometry.pagePadding,
             top: 8, bottom: 40
@@ -191,11 +205,17 @@ struct ProfileEditorPage {
         }
         .layoutWeight(1)
         .scrollBar(BarState.Off)
+        .width('100%')
+        .align(Alignment.Top)
       }
       .width('100%')
       .height('100%')
     }
     .width('100%')
     .height('100%')
+    .onAreaChange((): void => {
+      const ui = this.getUIContext();
+      this.wideLayout = TunBoxGeometry.isWideWindow(ui.getWindowWidthBreakpoint(), ui.getWindowHeightBreakpoint());
+    })
   }
 }

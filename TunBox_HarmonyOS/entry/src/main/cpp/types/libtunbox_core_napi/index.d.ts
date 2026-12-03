@@ -1,56 +1,113 @@
 /**
- * NAPI 内核桥模块的 ArkTS 类型声明
- * 实现: entry/src/main/cpp/tunbox_core_napi.cpp (libtunbox_core_napi.so)
+ * NAPI 原生模块（Rust `tunbox_core_napi` + C 入口）的 ArkTS 类型声明
+ * 实现: entry/src/main/rust/ (libtunbox_core_napi.so)
  */
+
+// ── Meow 会话生命周期与订阅兼容接口 ───────────────────────────────────────
+
 /** 异步启动 Core。tunFd 仅用于选择有 TUN/无 TUN 模式，native 会使用 attachTunFd 保存的私有副本。 */
 export const startCore: (configPath: string, tunFd: number) => Promise<boolean>;
-export const initProtect: () => number;
-/** 返回 [socketFd, seq]；无请求时 socketFd 为 -1（seq 为 -1）。 */
-export const readProtectSocketFd: () => number[];
-/** 旧版无 seq 回执，仅保留兼容，不再唤醒等待者。 */
-export const setProtectResult: (ok: boolean) => void;
-/** 按 seq 回传 protect 结果，精确唤醒对应拨号协程。 */
-export const setProtectResultForFd: (fd: number, seq: number, ok: boolean) => void;
 export const stopCore: () => Promise<void>;
 /** Physical DNS refresh and optional stale-flow reset; never rebuilds the TUN. */
 export const updateNetwork: (dnsJson: string, resetFlows: boolean) => Promise<boolean>;
 export const prepareProfile: (text: string) => Promise<string>;
-/**
- * 用内核（mihomo 自身解析器）读取并解析 profile 文件。
- * 返回 JSON 字符串：{"config":{...},"digest":"...","proxies":N,"proxyGroups":N,
- * "rules":N,"matchRules":[...],"error":"..."}。
- * FlClash `CoreController.getConfig` / `getProfileBase` 同构——App 只做 map 级 patch。
- */
 export const getProfileBase: (path: string) => Promise<string>;
-/**
- * FlClash `Profile.saveFile` + controller `validateProfile` 的原生等价物。
- * temp → age 解密（armor 头 + 空 key 返回原始 `AgeSecretKeyRequired`）→
- * validateConfig → ConvertsV2Ray 回退 → 通过后把最终字节原样写到 profilePath。
- * 返回 JSON 字符串：{"error":"..."}（空 error = 通过，错误保留原始类型/文案）。
- */
 export const validateProfile: (text: string, ageSecretKey: string, profilePath: string) => Promise<string>;
-/**
- * FlClash `core/profile_base.go handleGetProfileOutbounds` 移植。
- * 返回 JSON 字符串：{"proxies":[{"name","type"}],"proxy-groups":[{"name","type"}],
- * "error":"..."} —— 只投影 name/type，供预览构造 core:<name> 影子节点。
- */
 export const getProfileOutbounds: (path: string) => Promise<string>;
-/**
- * YAML 文本 -> JSON map（内核同一 yaml 库解析，方言与配置加载一致）。
- * 返回 JSON 字符串：{"map":{...},"error":"..."}。本项目复用内核解析库承担
- * FlClash Dart 侧 loadYaml 的角色。
- */
 export const decodeYaml: (text: string) => Promise<string>;
-/**
- * 用内核的浏览器级 TLS 指纹（utls Chrome）拉取订阅 / provider 文本。
- * 返回 JSON 字符串：{"body":"...","error":"..."}。
- * 与 FlClash 的下载语义一致：单一 UA，不做 UA 轮换。
- */
 export const fetchText: (url: string, userAgent: string, authHeader: string, proxyPort: number) => Promise<string>;
 export const isCoreAlive: () => boolean;
 export const coreVersion: () => string;
 export const lastError: () => string;
 export const attachTunFd: (fd: number, mtu: number) => boolean;
+/** Bind Meow egress and bootstrap DNS to a physical network; a nonpositive ID retires it. */
+export const setPhysicalNetId: (netId: number, dnsJson: string) => boolean;
+/** Sample current process PSS+SwapPss (in KiB) on a native worker thread without spawning an ArkTS TaskPool EcmaVM. */
+export const sampleProcessPss: () => Promise<number>;
+/** Flush musl/jemalloc thread cache on the calling thread to return idle native pages to OS. */
+export const reclaimNativeMemory: () => boolean;
 
-/** Bind headless core sockets to a physical network (UI process only). */
-export const setPhysicalNetId: (netId: number) => boolean;
+// ── Phase 2: 加密备份 / 智能选路 / HTTP 压缩解码 / 订阅分派 / URI 解析 ───────
+
+export const backupEncrypt: (plainJson: string, password: string) => string;
+export const backupEncryptAsync: (plainJson: string, password: string) => Promise<string>;
+export const backupDecrypt: (envelopeJson: string, password: string) => string;
+export const backupDecryptAsync: (envelopeJson: string, password: string) => Promise<string>;
+export const backupIsEncrypted: (text: string) => boolean;
+
+export const httpBodyLooksCompressed: (bytes: Uint8Array) => boolean;
+export const httpBodyDecompress: (bytes: Uint8Array) => Uint8Array;
+
+export const bodyDispatchClassify: (body: string) => string;
+
+export const uriParse: (uri: string, subscriptionId: string) => string;
+export const uriBase64Decode: (input: string) => string;
+export const uriIsBase64Text: (input: string) => boolean;
+export const uriPercentDecode: (input: string) => string;
+export const uriSplitPortHopping: (rawPortText: string) => string;
+
+export const smartScoreOf: (candidateJson: string, nowMs: number, optsJson: string) => number;
+export const smartRankNodes: (listJson: string, nowMs: number, optsJson: string) => string;
+export const smartNextBestNode: (curJson: string, listJson: string, nowMs: number, optsJson: string) => string;
+export const smartFailoverAllowed: (curJson: string, consecutiveFailures: number, nowMs: number, optsJson: string) => boolean;
+export const smartMarkSuccess: (candidateJson: string, nowMs: number) => string;
+export const smartMarkFailure: (candidateJson: string, nowMs: number, optsJson: string) => string;
+
+// ── Phase 3: YAML 合并 / 订阅转换 / Clash 配置生成 ──────────────────────────
+
+export const yamlSequenceItemNames: (yaml: string, section: string) => string;
+export const yamlExtractSection: (yaml: string, sectionName: string) => string;
+export const yamlExtractDnsProxyServers: (dnsText: string) => string;
+export const yamlExtractDnsPolicyPairs: (dnsText: string) => string;
+export const yamlRemoveSection: (yaml: string, sectionName: string) => string;
+export const yamlProxyItemGroups: (yaml: string) => string;
+export const yamlUnescapeDoubleQuoted: (inner: string) => string;
+export const yamlHasStructuredSlots: (proxyType: string) => boolean;
+export const yamlIsRelayType: (proxyType: string) => boolean;
+export const yamlSupportsAlpn: (proxyType: string) => boolean;
+export const yamlUsesSniKey: (proxyType: string) => boolean;
+export const yamlIsSafeExtraKey: (key: string) => boolean;
+export const yamlParseExtraOpts: (extraOpts: string) => string;
+export const yamlDialerProxyTarget: (proxyJson: string) => string;
+export const yamlParseProxyItem: (itemLinesJson: string) => string;
+export const yamlNormalizeBandwidth: (value: string) => string;
+export const yamlNormalizeAlpnList: (value: string) => string;
+export const yamlIdentityFingerprint: (proxyJson: string) => string;
+export const yamlToYaml: (proxiesJson: string) => string;
+export const yamlMerge: (yamlsJson: string, sourceName: string, previousYaml: string) => string;
+
+export const subConvert: (text: string) => string;
+export const subConvertToJson: (text: string) => string;
+export const subCount: (text: string) => number;
+
+export const clashGenerate: (requestJson: string) => string;
+export const clashValidateYamlOverride: (text: string) => boolean;
+export const clashNormalizeRuleLine: (rule: string) => string;
+export const clashParseProviderBlocks: (linesJson: string) => string;
+export const clashProviderBlockKeyNames: (linesJson: string) => string;
+export const clashNormalizeProviderBlock: (rawLinesJson: string) => string;
+export const clashSplitKeyValue: (text: string) => string;
+export const clashSplitTopLevelBlocks: (linesJson: string) => string;
+export const clashStripTopLevelBlocks: (linesJson: string, keysJson: string) => string;
+export const clashNormalizeOverrideBooleans: (linesJson: string) => string;
+export const clashProxyGroupKey: (groupJson: string) => string;
+export const clashSafeGroupUrl: (raw: string) => string;
+export const clashClampGroupInterval: (intervalSec: number) => number;
+export const clashParseProxyGroupSelections: (raw: string) => string;
+export const clashUsesName: (nodesJson: string, groupsJson: string, name: string) => boolean;
+export const clashPlanProxyGroups: (groupsJson: string, validNodesJson: string) => string;
+export const clashNormalizeCustomRules: (valuesJson: string) => string;
+export const clashValidateCustomRuleDetailed: (rule: string) => string;
+export const clashDebugDomainMatch: (domain: string, rulesJson: string) => string;
+export const clashDropReasonFor: (nodeJson: string) => string;
+export const clashCountDroppedNodes: (nodesJson: string) => string;
+export const clashEnsureUniqueProxyNames: (nodesJson: string) => string;
+export const clashProxyYamlLine: (nodeJson: string) => string;
+export const clashNormalizeNameservers: (valuesJson: string) => string;
+export const clashNormalizeNameserver: (raw: string) => string;
+export const clashNormalizeDnsUpstreams: (upstreamsJson: string, nodesJson: string) => string;
+export const clashNormalizeDnsPolicies: (pairsJson: string, nodesJson: string) => string;
+export const clashEscapeYaml: (value: string) => string;
+export const clashSanitizeFileKey: (name: string) => string;
+export const clashSanitizeControlChars: (value: string) => string;
+export const clashRequiredPorts: () => string;

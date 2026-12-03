@@ -14,12 +14,16 @@
  * - 用返回的 token 取消；`clear(token)` 幂等；
  * - 不用于精确计时（需要 <250ms 精度请直接用 setTimeout）。
  */
+import { AppLogger } from '../utils/AppLogger';
+
 class ScheduledTask {
   id: number = 0;
   intervalMs: number = 0;
   /** 下一次应执行的绝对时间（ms） */
   nextAt: number = 0;
   callback: () => void;
+  /** 已记录过异常：同一任务只记一次，避免周期任务持续抛错时刷爆有界日志。 */
+  failureLogged: boolean = false;
 
   constructor(id: number, intervalMs: number, nextAt: number, callback: () => void) {
     this.id = id;
@@ -90,7 +94,11 @@ export class UnifiedScheduler {
       try {
         t.callback();
       } catch (err) {
-        // 隔离：单个任务异常不得拖垮其他任务
+        // 隔离：单个任务异常不得拖垮其他任务；首次异常留痕便于排障
+        if (!t.failureLogged) {
+          t.failureLogged = true;
+          AppLogger.warn('UnifiedScheduler', `task ${t.id} (every ${t.intervalMs}ms) threw: ${AppLogger.errText(err)}`);
+        }
       }
     }
   }

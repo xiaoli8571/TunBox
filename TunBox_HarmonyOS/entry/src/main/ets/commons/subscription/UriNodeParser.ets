@@ -76,9 +76,26 @@ export class ParseError {
   rawUri: string = '';
 }
 
+export interface UriNodeParserNativeBackend {
+  uriParse(uri: string, subscriptionId: string): string;
+  uriBase64Decode(input: string): string;
+  uriIsBase64Text(input: string): boolean;
+  uriPercentDecode(input: string): string;
+  uriSplitPortHopping(rawPortText: string): string;
+}
+
 /** 解析器内部工具（纯函数） */
 export class UriNodeParser {
   private static readonly B64: string = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  private static nativeBackend: UriNodeParserNativeBackend | null = null;
+
+  static setNativeBackend(backend: UriNodeParserNativeBackend | null): void {
+    UriNodeParser.nativeBackend = backend;
+  }
+
+  static getNativeBackend(): UriNodeParserNativeBackend | null {
+    return UriNodeParser.nativeBackend;
+  }
 
   /**
    * 当前解析所属的订阅 id（不可用台账按订阅分组用）。
@@ -103,6 +120,9 @@ export class UriNodeParser {
 
   /** 百分号解码（一次；UTF-8 多字节按字节序列还原） */
   static percentDecode(input: string): string {
+    if (UriNodeParser.nativeBackend !== null) {
+      return UriNodeParser.nativeBackend.uriPercentDecode(input);
+    }
     let out = '';
     let pending: number[] = [];
     let i = 0;
@@ -177,6 +197,9 @@ export class UriNodeParser {
 
   /** 判断一段文本是否**严格**像 base64（长度是 4 的倍数、只含 base64 字符、补位合法） */
   static isBase64Text(input: string): boolean {
+    if (UriNodeParser.nativeBackend !== null) {
+      return UriNodeParser.nativeBackend.uriIsBase64Text(input);
+    }
     if (input.length === 0 || input.length % 4 !== 0) {
       return false;
     }
@@ -202,6 +225,9 @@ export class UriNodeParser {
 
   /** base64 / base64url 解码（→ UTF-8 字符串）；非法输入返回 '' */
   static base64Decode(input: string): string {
+    if (UriNodeParser.nativeBackend !== null) {
+      return UriNodeParser.nativeBackend.uriBase64Decode(input);
+    }
     let s = input.replace(/-/g, '+').replace(/_/g, '/').replace(/[^A-Za-z0-9+/]/g, '');
     while (s.length % 4 !== 0) {
       s = s + '=';
@@ -421,6 +447,14 @@ export class UriNodeParser {
    * @returns [首端口, 原始跳跃串]；单端口时第二项为空串
    */
   static splitPortHopping(rawPortText: string): string[] {
+    if (UriNodeParser.nativeBackend !== null) {
+      const rawJson = UriNodeParser.nativeBackend.uriSplitPortHopping(rawPortText);
+      const arr = JSON.parse(rawJson) as Object[];
+      return [
+        arr.length > 0 && typeof arr[0] === 'string' ? arr[0] as string : '',
+        arr.length > 1 && typeof arr[1] === 'string' ? arr[1] as string : ''
+      ];
+    }
     const raw = rawPortText.trim().replace(/\/+$/, '');
     if (raw.length === 0) {
       return ['', ''];
@@ -484,6 +518,91 @@ export class UriNodeParser {
  * @returns 解析成功给 ParsedNode，失败给 ParseError（**不返回半条节点**）
  */
 export function parse(uri: string, subscriptionId: string = ''): ParsedNode | ParseError {
+  const backend = UriNodeParser.getNativeBackend();
+  if (backend !== null) {
+    UriNodeParser.setSubscriptionId(subscriptionId);
+    const rawJson = backend.uriParse(uri, subscriptionId);
+    const rec = JSON.parse(rawJson) as Record<string, Object>;
+    if (rec['ok'] === true) {
+      const node = new ParsedNode();
+      node.protocol = typeof rec['protocol'] === 'string' ? rec['protocol'] as string : '';
+      node.name = typeof rec['name'] === 'string' ? rec['name'] as string : '';
+      node.server = typeof rec['server'] === 'string' ? rec['server'] as string : '';
+      node.port = typeof rec['port'] === 'number' ? rec['port'] as number : 0;
+      node.portRaw = typeof rec['portRaw'] === 'string' ? rec['portRaw'] as string : '';
+      node.network = typeof rec['network'] === 'string' ? rec['network'] as string : 'tcp';
+      node.tls = rec['tls'] === true;
+      node.rawUri = typeof rec['rawUri'] === 'string' ? rec['rawUri'] as string : uri.trim();
+      const paramsObj = rec['params'];
+      if (paramsObj !== null && paramsObj !== undefined && typeof paramsObj === 'object') {
+        const pRec = paramsObj as Record<string, Object>;
+        for (const k of Object.keys(pRec)) {
+          const v = pRec[k];
+          if (typeof v === 'string') {
+            node.params.set(k, v as string);
+          }
+        }
+      }
+      const unkObj = rec['unknownParams'];
+      if (unkObj !== null && unkObj !== undefined && typeof unkObj === 'object') {
+        const uRec = unkObj as Record<string, Object>;
+        for (const k of Object.keys(uRec)) {
+          const v = uRec[k];
+          if (typeof v === 'string') {
+            node.unknownParams.set(k, v as string);
+          }
+        }
+      }
+      const sensArr = rec['sensitiveKeys'];
+      if (Array.isArray(sensArr)) {
+        for (const s of sensArr as Object[]) {
+          if (typeof s === 'string') {
+            node.sensitiveKeys.push(s as string);
+          }
+        }
+      }
+      return node;
+    }
+    const ur = rec['unusableRecord'];
+    if (ur !== null && ur !== undefined && typeof ur === 'object') {
+      const uRec = ur as Record<string, Object>;
+      const record = new UnusableRecord();
+      record.subscriptionId = typeof uRec['subscriptionId'] === 'string' ? uRec['subscriptionId'] as string : subscriptionId;
+      record.source = typeof uRec['source'] === 'string' ? uRec['source'] as string : 'uri';
+      record.protocol = typeof uRec['protocol'] === 'string' ? uRec['protocol'] as string : '';
+      record.name = typeof uRec['name'] === 'string' ? uRec['name'] as string : '';
+      record.server = typeof uRec['server'] === 'string' ? uRec['server'] as string : '';
+      record.port = typeof uRec['port'] === 'number' ? uRec['port'] as number : 0;
+      record.category = typeof uRec['category'] === 'string' ? uRec['category'] as string : UnusableCategory.INCOMPLETE;
+      record.excluded = uRec['excluded'] !== false;
+      const mArr = uRec['missing'];
+      if (Array.isArray(mArr)) {
+        for (const item of mArr as Object[]) {
+          if (typeof item === 'string') {
+            record.missing.push(item as string);
+          }
+        }
+      }
+      record.reason = typeof uRec['reason'] === 'string' ? uRec['reason'] as string : '';
+      record.detail = typeof uRec['detail'] === 'string' ? uRec['detail'] as string : '';
+      UnusableLedger.record(record);
+    }
+    const missingList: string[] = [];
+    const missArr = rec['missing'];
+    if (Array.isArray(missArr)) {
+      for (const item of missArr as Object[]) {
+        if (typeof item === 'string') {
+          missingList.push(item as string);
+        }
+      }
+    }
+    return UriNodeParser.error(
+      typeof rec['rawUri'] === 'string' ? rec['rawUri'] as string : uri.trim(),
+      typeof rec['protocol'] === 'string' ? rec['protocol'] as string : '',
+      typeof rec['reason'] === 'string' ? rec['reason'] as string : '',
+      missingList
+    );
+  }
   const raw = uri.trim();
   UriNodeParser.setSubscriptionId(subscriptionId);
   if (raw.length === 0) {

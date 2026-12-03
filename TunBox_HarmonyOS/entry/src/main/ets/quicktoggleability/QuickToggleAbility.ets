@@ -28,6 +28,7 @@
  */
 import { UIAbility, AbilityConstant, Want } from '@kit.AbilityKit';
 import { StageSessionRecovery } from '../commons/services/StageSessionRecovery';
+import { initRustNativeBackends } from '../core/RustNative';
 import { UnifiedScheduler } from '../commons/services/UnifiedScheduler';
 import { window } from '@kit.ArkUI';
 import backgroundTaskManager from '@ohos.resourceschedule.backgroundTaskManager';
@@ -97,6 +98,7 @@ export default class QuickToggleAbility extends UIAbility implements ContinuousT
   private mainWindow: window.Window | null = null;
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    initRustNativeBackends();
     StageSessionRecovery.noteUiLaunch();
     PersistentLogStore.init(this.context, 'quick');
     this.armLifetimeGuard();

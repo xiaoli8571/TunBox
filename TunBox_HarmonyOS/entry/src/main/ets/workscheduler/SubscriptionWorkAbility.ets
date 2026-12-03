@@ -23,11 +23,13 @@ import { SubscriptionUpdateScheduler } from '../commons/services/SubscriptionUpd
 import { SettingsService } from '../commons/services/SettingsService';
 import { AppLogger } from '../commons/utils/AppLogger';
 import { PersistentLogStore } from '../commons/services/PersistentLogStore';
+import { initRustNativeBackends } from '../core/RustNative';
 
 const TAG = 'SubscriptionWorkAbility';
 
 export default class SubscriptionWorkAbility extends WorkSchedulerExtensionAbility {
   onWorkStart(work: workScheduler.WorkInfo): void {
+    initRustNativeBackends();
     PersistentLogStore.init(this.context, 'work');
     AppLogger.info(TAG, `onWorkStart: workId=${work?.workId}`);
     this.runRefresh(this.context);

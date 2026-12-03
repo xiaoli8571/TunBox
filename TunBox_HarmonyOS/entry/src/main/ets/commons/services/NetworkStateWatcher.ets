@@ -53,6 +53,28 @@ export interface NetworkStateListener {
   onNetworkTypeChanged(netType: string, generation: number, snapshot?: NetworkSnapshot): void;
 }
 
+// Paws f94350b UnderlyingNetwork.ets: prefer the non-VPN default and
+// otherwise choose an actual Internet-capable, non-VPN network.
+export function physicalNetworkHandle(): connection.NetHandle | null {
+  const primary = connection.getDefaultNetSync();
+  if (primary !== null && primary !== undefined && primary.netId > 0 && isPhysicalNetwork(primary)) {
+    return primary;
+  }
+  for (const candidate of connection.getAllNetsSync()) {
+    try {
+      if (candidate.netId > 0 && isPhysicalNetwork(candidate)) { return candidate; }
+    } catch (_e) { /* a candidate may vanish during handoff */ }
+  }
+  return null;
+}
+
+function isPhysicalNetwork(handle: connection.NetHandle): boolean {
+  const caps = connection.getNetCapabilitiesSync(handle);
+  return !(caps.bearerTypes || []).includes(connection.NetBearType.BEARER_VPN)
+    && (caps.networkCap || []).includes(connection.NetCap.NET_CAPABILITY_NOT_VPN)
+    && (caps.networkCap || []).includes(connection.NetCap.NET_CAPABILITY_INTERNET);
+}
+
 export function normalizeNetType(bearerTypes: number[], hasDefaultNet: boolean): string {
   if (!hasDefaultNet) { return NetTypes.NONE; }
   if (bearerTypes.includes(BEARER_WIFI)) { return NetTypes.WIFI; }
@@ -156,6 +178,15 @@ export class NetworkStateWatcher {
     }
   }
 
+  /** Bootstrap bypasses the debounce and retires any older queued snapshot. */
+  readPhysicalSnapshot(): NetworkSnapshot | null {
+    const next = this.readCurrentSnapshot();
+    if (next === null) { return null; }
+    this.cancelPending();
+    if (!this.observed || next.fingerprint() !== this.current.fingerprint()) { this.publish(next); }
+    return next;
+  }
+
   refreshSync(): void {
     const next = this.readCurrentSnapshot();
     if (next !== null) { this.observe(next); }
@@ -187,9 +218,9 @@ export class NetworkStateWatcher {
 
   private readCurrentSnapshot(): NetworkSnapshot | null {
     try {
-      const handle = connection.getDefaultNetSync();
+      const handle = physicalNetworkHandle();
       const next = new NetworkSnapshot();
-      if (handle === null || handle === undefined || handle.netId === 0) {
+      if (handle === null) {
         next.netType = NetTypes.NONE;
         return next;
       }

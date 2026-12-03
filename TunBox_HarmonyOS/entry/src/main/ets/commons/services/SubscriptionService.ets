@@ -27,9 +27,12 @@ import { SubConverter } from '../tunbox/SubConverter';
 import { CoreCatalogService } from '../tunbox/CoreCatalogService';
 import { CoreNodeBridge } from '../tunbox/CoreNodeBridge';
 import { CoreNode } from '../tunbox/CoreCatalog';
+import { ProxyPanelMembers } from '../tunbox/ProxyPanelMembers';
+import { PreferredNodeRefreshStatus, PreferredRefreshDecision, PreferredRefreshProfile } from './PreferredNodeRefresh';
 import { preferences } from '@kit.ArkData';
 import { asset } from '@kit.AssetStoreKit';
 import { util } from '@kit.ArkTS';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import {
   Subscription, SubscriptionImportDiagnostics, SubscriptionRefreshResult, SubscriptionRefreshStatus
 } from '../models/Subscription';
@@ -65,6 +68,8 @@ import { parse as parseUriNode, ParseError, ParsedNode } from '../subscription/U
 // FlClash 全量照抄（2026-11-05 任务3）：节点准入不再过滤/记账，UnusableLedger
 // 只保留台账清空（刷新起点），NodeUsability/UnusableRecord 引用已全部移除。
 import { UnusableLedger } from '../subscription/UnusableLedger';
+
+export { PreferredNodeRefreshStatus } from './PreferredNodeRefresh';
 
 const TAG = 'SubscriptionService';
 const PREF_NAME = 'tunbox_subscriptions';
@@ -134,6 +139,37 @@ class PrefetchedSubscription {
     p.error = error;
     return p;
   }
+}
+
+/** In-memory report receipt; never holds a node name, definition, or credential. */
+class PreferredRefreshReceipt {
+  generation: number = 0;
+  revision: string = '';
+  status: PreferredNodeRefreshStatus = PreferredNodeRefreshStatus.UNCHANGED;
+}
+
+class PreferredRefreshSnapshot {
+  readonly generation: number;
+  readonly currentId: string;
+  readonly selectionRevision: number;
+  settings: AppSettings | null = null;
+  oldName: string = '';
+  remembered: string = '';
+  ownsGlobal: boolean = false;
+  globalName: string = '';
+  revision: string = '';
+  digest: string = '';
+  override: string = '';
+
+  constructor(generation: number) {
+    this.generation = generation;
+    this.currentId = ProfileRepository.currentId();
+    this.selectionRevision = AppStorage.get<number>('node_switch_revision') ?? 0;
+  }
+}
+
+class PreferredRefreshProjection {
+  observed: boolean = false;
 }
 
 /** 一次性回退源（rawUri）在偏好中的键；节点凭据加密写入成功后即删除 */
@@ -1632,13 +1668,11 @@ export class SubscriptionService {
    * 不改名、不判协议、不因缺 server/port 丢弃）。投影失败回空（profile 已落盘
    * ⇒ 刷新不失败，UI 节点由内核 /proxies 供给）。
    */
-  static async projectShadowNodes(subscriptionId: string): Promise<ProxyNode[]> {
+  static async projectShadowNodes(subscriptionId: string,
+    evidence?: PreferredRefreshProjection): Promise<ProxyNode[]> {
     const out: ProxyNode[] = [];
     try {
       const projected = await coreBridge.getProfileOutbounds(ProfileRepository.pathOf(subscriptionId));
-      if (projected.proxies.length === 0) {
-        return out;
-      }
       const coreNodes: CoreNode[] = [];
       for (const item of projected.proxies) {
         const c = new CoreNode();
@@ -1646,7 +1680,9 @@ export class SubscriptionService {
         c.type = item.type.length > 0 ? item.type : 'unknown';
         coreNodes.push(c);
       }
-      return CoreNodeBridge.toProxyNodes(coreNodes, subscriptionId);
+      const nodes = CoreNodeBridge.toProxyNodes(coreNodes, subscriptionId);
+      if (evidence !== undefined) { evidence.observed = true; }
+      return nodes;
     } catch (e) {
       AppLogger.warn(TAG, `shadow projection failed for ${subscriptionId}: ${AppLogger.errText(e)}`);
       return out;
@@ -2048,6 +2084,7 @@ export class SubscriptionService {
     this.undoSnapshot = new SubscriptionUndoSnapshot(this.subscriptions.slice(), this.nodes.slice(),
       id, rawBody, this.proxyGroups.filter((g) => g.subscriptionId === id));
     this.subscriptions = this.subscriptions.filter((s) => s.id !== id);
+    this.preferredRefreshReceipts.delete(id);
     this.nodes = this.nodes.filter((n) => n.subscriptionId !== id);
     this.proxyGroups = this.proxyGroups.filter((g) => g.subscriptionId !== id);
     // 「不再需要即删干净」：删订阅即删其 provider 落盘原文与登记项
@@ -2219,6 +2256,33 @@ export class SubscriptionService {
     return mine;
   }
 
+  private preferredRefreshSerial: number = 0;
+  private preferredRefreshReceipts: Map<string, PreferredRefreshReceipt> = new Map<string, PreferredRefreshReceipt>();
+
+  /** Correlate a report with the refresh started synchronously by refreshSubscription. */
+  preferredNodeRefreshGeneration(id: string): number {
+    return this.preferredRefreshReceipts.get(id)?.generation ?? 0;
+  }
+
+  /** Only the latest completed result for this same stored profile revision is observable. */
+  preferredNodeRefreshStatus(id: string, generation?: number): PreferredNodeRefreshStatus {
+    const result = this.preferredRefreshReceipts.get(id);
+    if (result === undefined || (generation !== undefined && generation !== result.generation)
+      || (result.revision.length > 0 && result.revision !== ProfileRepository.revisionOf(id))) {
+      return PreferredNodeRefreshStatus.UNCHANGED;
+    }
+    return result.status;
+  }
+
+  private notePreferredRefresh(id: string, snapshot: PreferredRefreshSnapshot,
+    revision: string, status: PreferredNodeRefreshStatus): void {
+    const receipt = this.preferredRefreshReceipts.get(id);
+    if (receipt !== undefined && receipt.generation === snapshot.generation) {
+      receipt.revision = revision;
+      receipt.status = status;
+    }
+  }
+
   async refreshSubscription(id: string, requestAgeKey?: () => Promise<string>): Promise<SubscriptionRefreshResult> {
     const sub = this.subscriptions.find((s) => s.id === id);
     if (sub === undefined) {
@@ -2229,8 +2293,9 @@ export class SubscriptionService {
     this.lastImportDiagnostics = diagnostics;
     // 本地 YAML 导入的伪订阅: 刷新 = 从落盘原文重解析 + 重拉 providers（provider
     // 内容可能已更新，或上次导入时拉取失败——刷新就是重试入口），不是空转报成功。
+    const preferred = this.capturePreferredRefresh(id);
     if (sub.url.startsWith('local://')) {
-      return await this.refreshLocalSubscription(sub, diagnostics);
+      return await this.refreshLocalSubscription(sub, diagnostics, preferred);
     }
     try {
       // 并发批次（refreshSubscriptionsConcurrently）已在网络阶段拉过这条订阅时直接复用：
@@ -2277,6 +2342,7 @@ export class SubscriptionService {
       // 时用 convertProxies（base64 / URI 列表）转成 proxies 列表再通过；两者都失败才拒。
       // 这里必须**先**判定，不能再用旧的 isClashBody 一刀切 —— 否则 base64 订阅会被
       // 误判成「非 Clash」而 FlClash 是能导入的。
+      const beforePreferred = await this.readPreferredProfile(id, preferred.revision, preferred.digest);
       let profileValidation = await ProfileRepository.validateAndStore(sub.id, body);
       if (profileValidation.needAgeSecretKey && requestAgeKey !== undefined) {
         const key = (await requestAgeKey()).trim();
@@ -2321,20 +2387,15 @@ export class SubscriptionService {
       sub.totalBytes = fetched.userInfo.totalBytes;
       sub.expireAt = fetched.userInfo.expireAt;
 
-      // 自动命名（FlClash 同构，2026-10-22）：订阅仍是默认名时，先用服务端
-      // `Content-Disposition` 里的文件名（FlClash `lib/models/profile.dart:186-198`
-      // 就是拿它当标题），拿不到再从正文提取机场名（本端增强）。
-      if (SubscriptionService.isDefaultName(sub.name)) {
-        const fromHeader = SubscriptionFetchPolicy.fileNameFromDisposition(fetched.disposition);
-        if (fromHeader.length > 0) {
-          sub.name = fromHeader;
-          AppLogger.info(TAG, `subscription named from content-disposition: "${fromHeader}"`);
-        } else {
-          const detected = SubscriptionService.detectProviderName(body);
-          if (detected.length > 0) {
-            sub.name = detected;
-            AppLogger.info(TAG, `auto-named subscription to "${detected}"`);
-          }
+      // 自动命名（FlClash 同构 + 多源增强）：订阅仍是默认名或链接主机名时，依次从
+      // Profile-Title / Content-Disposition / 订阅 URL 备注 / 正文注释与首行提取机场名，
+      // 再失败则在解析 proxy-groups 后用首个非通用 select 组名兜底。
+      const allowAutoName: boolean = SubscriptionService.isDefaultName(sub.name, sub.url);
+      if (allowAutoName) {
+        const autoName = SubscriptionService.resolveAutoProviderName(fetched, sub.url, body);
+        if (autoName.length > 0) {
+          sub.name = autoName;
+          AppLogger.info(TAG, `auto-named subscription to "${autoName}"`);
         }
       }
 
@@ -2348,11 +2409,21 @@ export class SubscriptionService {
       // 不能再次解析带 << 的原文，否则组成员/节点/provider 继承字段会丢失。
       const dispatch = BodyDispatch.classify(ProfileRepository.read(sub.id));
       const structuredYaml = dispatch.kind === BodyKind.YAML;
+      const preferredRevision = preferred.oldName.length > 0 ? ProfileRepository.revisionOf(id) : '';
+      const projection = new PreferredRefreshProjection();
       if (structuredYaml) {
         // FlClash 同构（§5.5）：YamlMerger.merge 已从主路径移除 —— 去重/改名/
         // 协议判定不再影响节点。节点 = 落盘后 Go 出站投影的影子节点。
-        parsed = await SubscriptionService.projectShadowNodes(sub.id);
+        parsed = await SubscriptionService.projectShadowNodes(sub.id, projection);
         parsedGroups = SubscriptionParser.parseProxyGroups(dispatch.body, sub.id);
+        if (allowAutoName && SubscriptionService.isDefaultName(sub.name, sub.url)) {
+          const fallbackName = SubscriptionService.resolveAutoProviderName(
+            fetched, sub.url, body, parsedGroups);
+          if (fallbackName.length > 0) {
+            sub.name = fallbackName;
+            AppLogger.info(TAG, `auto-named subscription from group to "${fallbackName}"`);
+          }
+        }
         // 订阅自带 rules/rule-providers 段落账（无规则段时清空旧值）
         SubscriptionService.applyRulesSections(sub, dispatch.body);
         // 订阅自带 dns 上游（proxy-server-nameserver / nameserver-policy）落账
@@ -2395,6 +2466,8 @@ export class SubscriptionService {
       // ② 节点准入不做自有过滤：「剩余流量」类信息条目不再被 isInfoEntry 拦截
       //    —— FlClash 的节点集合 = 内核 /proxies 原样，App 不滤不改名不推断。
 
+      const afterPreferred = await this.readReplacementPreferredProfile(id, beforePreferred, preferredRevision,
+        body, projection, parsed);
       // ── 进程级刷新写锁：以下写路径（状态落盘/节点 concat/整表 persist/current
       // 指针）与并发批次 apply、其它单条刷新互斥。内段保持原缩进（闭包仅作互斥包裹）。
       return await this.runRefreshExclusive(async (): Promise<SubscriptionRefreshResult> => {
@@ -2442,11 +2515,12 @@ export class SubscriptionService {
       this.proxyGroups = this.proxyGroups.filter((g) => g.subscriptionId !== id).concat(parsedGroups);
       // 过渡期：profile 已落盘但 App 侧解析为 0 时**保留旧节点**（不清空 UI），
       // 节点真源由内核 /proxies 提供（CoreCatalog）。待 UI 全面切到内核后删除此分支。
-      if (parsed.length > 0 || !profileReady) {
-        const oldSubNodes = this.nodes.filter((n) => n.subscriptionId === id);
+      const tableReplaced = parsed.length > 0 || !profileReady;
+      if (tableReplaced) {
         this.nodes = this.nodes.filter((n) => n.subscriptionId !== id).concat(parsed);
-        await this.reanchorPreferredAfterReplace(id, oldSubNodes);
       }
+      const preferredStatus = await this.reanchorPreferredAfterReplace(sub, preferred, beforePreferred,
+        afterPreferred, preferredRevision, tableReplaced);
       this.ensureUniqueNames();
       // 【2026-10-22 · FlClash 同构】节点数 = **原文 proxies 条目数**（FlClash
       // `configCountsOf(loadYaml(profile))` 的口径），不是 App 解析结果的长度：
@@ -2485,6 +2559,7 @@ export class SubscriptionService {
         await ProfileRepository.setCurrent(id);
         AppLogger.info(TAG, `current profile set to ${id}`);
       }
+      this.notePreferredRefresh(id, preferred, preferredRevision, preferredStatus);
       return SubscriptionRefreshResult.ok(parsed.length, diagnostics);
       }); // ── 刷新写锁结束 ──
     } catch (e) {
@@ -2540,8 +2615,8 @@ export class SubscriptionService {
    * 也让 provider 内容能随刷新更新（对齐 mihomo 的 interval 行为的用户侧等价物）。
    * 原文与缓存都缺失时保持旧行为（按现有节点数报成功，不动任何数据）。
    */
-  private async refreshLocalSubscription(sub: Subscription,
-    diagnostics: SubscriptionImportDiagnostics): Promise<SubscriptionRefreshResult> {
+  private async refreshLocalSubscription(sub: Subscription, diagnostics: SubscriptionImportDiagnostics,
+    preferred: PreferredRefreshSnapshot): Promise<SubscriptionRefreshResult> {
     const id = sub.id;
     const localCount = this.nodesOf(id).length;
     let body = ProfileRepository.read(id);
@@ -2578,9 +2653,12 @@ export class SubscriptionService {
       // 先解码再判是不是 YAML 文档（base64 包裹的 Clash YAML 不能掉进链接分支）
       const dispatch = BodyDispatch.classify(await ProfileRepository.prepare(BodyDispatch.classify(body).body));
       const structuredYaml = dispatch.kind === BodyKind.YAML;
+      const beforePreferred = await this.readPreferredProfile(id, preferred.revision, preferred.digest);
+      const preferredRevision = preferred.oldName.length > 0 ? ProfileRepository.revisionOf(id) : '';
+      const projection = new PreferredRefreshProjection();
       if (structuredYaml) {
         // FlClash 同构（§5.5）：主路径不走 YamlMerger.merge（去重/改名/协议判定）。
-        parsed = await SubscriptionService.projectShadowNodes(id);
+        parsed = await SubscriptionService.projectShadowNodes(id, projection);
         parsedGroups = SubscriptionParser.parseProxyGroups(dispatch.body, id);
         // 本地伪订阅刷新：自带 rules/rule-providers 段同样重新落账（原文可能已变化）
         SubscriptionService.applyRulesSections(sub, dispatch.body);
@@ -2604,6 +2682,8 @@ export class SubscriptionService {
       }
       // FlClash 全量照抄（2026-11-05）：provider 不再由 App 拉取 —— profile 原文里
       // 的 `proxy-providers` 由内核自己拉（TunBoxProfileBuilder 收容 path）。
+      const afterPreferred = this.matchesPreferredProjection(beforePreferred, projection, parsed)
+        ? beforePreferred : null;
       // ── 进程级刷新写锁（与 refreshSubscription 主路径同一把链）：本地伪订阅的
       // 落地同样写 this.nodes / 整表 persist，不得与并发批次/其它单条刷新交错。
       return await this.runRefreshExclusive(async (): Promise<SubscriptionRefreshResult> => {
@@ -2621,9 +2701,9 @@ export class SubscriptionService {
       if (parsedGroups.length > 0) {
         this.proxyGroups = this.proxyGroups.filter((g) => g.subscriptionId !== id).concat(parsedGroups);
       }
-      const oldSubNodesLocal = this.nodes.filter((n) => n.subscriptionId === id);
       this.nodes = this.nodes.filter((n) => n.subscriptionId !== id).concat(parsed);
-      await this.reanchorPreferredAfterReplace(id, oldSubNodesLocal);
+      const preferredStatus = await this.reanchorPreferredAfterReplace(sub, preferred, beforePreferred,
+        afterPreferred, preferredRevision, true);
       this.ensureUniqueNames();
       // 本地伪订阅：节点数同样取原文 proxies 条目数（与远程刷新/FlClash 同口径）
       const declaredLocal = structuredYaml ? YamlMerger.proxyItemGroups(dispatch.body).length : 0;
@@ -2642,6 +2722,7 @@ export class SubscriptionService {
       this.noteConfigDrops(diagnostics);
       AppLogger.info(TAG, `local subscription refreshed: ${sub.name} (${parsed.length} nodes, `
         + `${this.groupsOf(id).length} groups)`);
+      this.notePreferredRefresh(id, preferred, preferredRevision, preferredStatus);
       return SubscriptionRefreshResult.ok(parsed.length, diagnostics);
       }); // ── 刷新写锁结束（local 路径）──
     } catch (e) {
@@ -2664,7 +2745,7 @@ export class SubscriptionService {
     const diagnostics = new SubscriptionImportDiagnostics();
     this.lastImportDiagnostics = diagnostics;
     this.lastLocalImportNodes = 0;
-    const base = fileName.replace(/\.(ya?ml|txt)$/i, '');
+    const base = fileName.replace(/\.(ya?ml|txt|conf)$/i, '');
     const trimmed = content.trim();
     if (trimmed.length === 0) {
       SubscriptionService.noteInvalid(diagnostics, '文件内容为空');
@@ -3177,56 +3258,189 @@ export class SubscriptionService {
     return null;
   }
 
-  /**
-   * 订阅刷新重解析按位置重排节点 id（`<subId>-mN`）。若用户偏好节点属于本订阅，
-   * 在旧表被替换的同一时刻按 (订阅, 节点名) 重锚 preferredNodeId —— 否则旧 id
-   * 在新表里可能指向**另一个节点**（2026-10-25 真机实证：关应用前选 YF香港，
-   * 冷启动自动刷新后同 id 变成 新加坡01AWS，连接钉错节点报「选择未生效」）。
-   * 写时重锚兜住**存量数据**（无 preferredNodeName 快照的旧选择，并顺手回填快照）；
-   * 读时重锚（resolvePreferenceHint）继续兜其余漂移路径。机场下架该节点 → 清偏好
-   * 回落 fallback，绝不让漂移 id 静默指错人。
-   */
-  private async reanchorPreferredAfterReplace(subId: string, oldSubNodes: ProxyNode[]): Promise<void> {
-    if (oldSubNodes.length === 0) {
-      return;
+  private capturePreferredRefresh(id: string): PreferredRefreshSnapshot {
+    const receipt = new PreferredRefreshReceipt();
+    receipt.generation = ++this.preferredRefreshSerial;
+    this.preferredRefreshReceipts.set(id, receipt);
+    const snapshot = new PreferredRefreshSnapshot(receipt.generation);
+    // Capture the latest user intent synchronously before any fetch/parse can yield.
+    // A cold cache cannot attest what was selected at admission; never substitute
+    // a later preference obtained during the refresh.
+    const settings = SettingsService.peek();
+    if (settings === null) { return snapshot; }
+    snapshot.settings = settings;
+    snapshot.override = ProfileOverrideStore.effective(id, settings.yamlOverride);
+    snapshot.remembered = AppSettings.rememberedPreferredNodeName(settings.preferredNodeNamesBySubscription, id);
+    const oldNodes = this.nodes.filter((node: ProxyNode): boolean => node.subscriptionId === id);
+    const byId = oldNodes.filter((node: ProxyNode): boolean => node.id === settings.preferredNodeId);
+    const rememberedName = settings.preferredNodeName;
+    const legacy = settings.preferredNodeSubscriptionId.length === 0 && snapshot.currentId === id;
+    const scoped = settings.preferredNodeSubscriptionId === id
+      || (legacy && (byId.length === 1 || settings.selectedSubscriptionId === id));
+    const globalName = scoped ? (rememberedName.length > 0 ? rememberedName
+      : (byId.length === 1 ? byId[0].name : '')) : '';
+    snapshot.oldName = snapshot.remembered.length > 0 ? snapshot.remembered : globalName;
+    snapshot.ownsGlobal = globalName.length > 0 && globalName === snapshot.oldName;
+    snapshot.globalName = globalName;
+    if (snapshot.oldName.length > 0) {
+      const text = ProfileRepository.read(id);
+      snapshot.revision = ProfileRepository.fingerprint(text);
+      snapshot.digest = SubscriptionService.preferredProfileDigest(text);
     }
+    return snapshot;
+  }
+
+  private static preferredProfileDigest(text: string): string {
+    if (text.length === 0) { return ''; }
     try {
-      const s: AppSettings = await SettingsService.load();
-      if (s.preferredNodeId.length === 0) {
-        return;
-      }
-      const old = oldSubNodes.find((n: ProxyNode): boolean => n.id === s.preferredNodeId);
-      if (old === undefined) {
-        return; // 偏好不在本订阅，不越界处理
-      }
-      const fresh = this.nodes.find((n: ProxyNode): boolean =>
-        n.subscriptionId === subId && n.name === old.name);
-      if (fresh === undefined) {
-        await SettingsService.patchSettings((p: AppSettings): void => {
-          p.preferredNodeId = '';
-          p.preferredNodeSubscriptionId = '';
-          p.preferredNodeName = '';
-          // 该订阅记住的也是这个已下架节点：一并忘掉，切回时不再尝试还原它。
-          p.preferredNodeNamesBySubscription = AppSettings.forgetPreferredNodeName(
-            p.preferredNodeNamesBySubscription, subId, old.name);
-        });
-        AppLogger.info(TAG, `preferred node gone after refresh (sub=${subId}, name=${old.name}); cleared`);
-        return;
-      }
-      if (fresh.id === old.id && s.preferredNodeName === old.name) {
-        return; // 无漂移
-      }
-      await SettingsService.patchSettings((p: AppSettings): void => {
-        p.preferredNodeId = fresh.id;
-        p.preferredNodeSubscriptionId = subId;
-        p.preferredNodeName = fresh.name;
-        p.preferredNodeNamesBySubscription = AppSettings.rememberPreferredNodeName(
-          p.preferredNodeNamesBySubscription, subId, fresh.name);
-      });
-      AppLogger.info(TAG, `preferred node re-anchored on refresh: ${old.name} ${old.id} -> ${fresh.id}`);
-    } catch (e) {
-      AppLogger.warn(TAG, `preferred re-anchor failed: ${AppLogger.errText(e)}`);
+      const bytes: cryptoFramework.DataBlob = { data: util.TextEncoder.create().encodeInto(text) };
+      const hash = cryptoFramework.createMd('SHA256');
+      hash.updateSync(bytes);
+      let digest = '';
+      for (const byte of hash.digestSync().data) { digest += byte.toString(16).padStart(2, '0'); }
+      return digest;
+    } catch (_error) { return ''; }
+  }
+
+  private async readPreferredProfile(id: string, revision: string, digest: string): Promise<PreferredRefreshProfile | null> {
+    if (revision.length === 0 || digest.length === 0) { return null; }
+    try {
+      const text = ProfileRepository.read(id);
+      if (text.length === 0 || ProfileRepository.fingerprint(text) !== revision) { return null; }
+      const base = await coreBridge.getProfileBase(ProfileRepository.pathOf(id));
+      // Use the core's SHA-256 receipt to bind the full mapping to these exact
+      // bytes. A name-only catalog or revision observed beside the read is insufficient.
+      if (base.digest !== digest || ProfileRepository.read(id) !== text) { return null; }
+      return PreferredRefreshProfile.fromNative(revision, digest, base.config, base.proxies, base.proxyGroups);
+    } catch (_error) {
+      // Native parse errors can include YAML scalars; never copy them to logs/reports.
+      return null;
     }
+  }
+
+  private matchesPreferredProjection(profile: PreferredRefreshProfile | null,
+    projection: PreferredRefreshProjection, nodes: ProxyNode[]): boolean {
+    return profile !== null && projection.observed
+      && profile.hasStaticNames(nodes.map((node: ProxyNode): string => node.name));
+  }
+
+  private async readReplacementPreferredProfile(id: string, before: PreferredRefreshProfile | null,
+    revision: string, fetchedBody: string, projection: PreferredRefreshProjection, nodes: ProxyNode[]): Promise<PreferredRefreshProfile | null> {
+    if (before === null || !projection.observed) { return null; }
+    try {
+      // validateAndStore copies decoded YAML verbatim; age/URI conversion does not
+      // return a per-write digest, so those paths cannot bind a changed profile to
+      // this invocation. The fallback UI table cannot supply that missing evidence.
+      const source = BodyDispatch.classify(fetchedBody).body;
+      if (ProfileRepository.read(id) !== source) { return null; }
+      const digest = SubscriptionService.preferredProfileDigest(source);
+      if (digest.length === 0) { return null; }
+      const next = before.revision === revision && before.digest === digest ? before
+        : await this.readPreferredProfile(id, revision, digest);
+      return this.matchesPreferredProjection(next, projection, nodes) ? next : null;
+    } catch (_error) { return null; }
+  }
+
+  /** Retain the exact intent on a partial view. Never let a recycled positional ID select another leaf. */
+  private async reanchorPreferredAfterReplace(sub: Subscription, snapshot: PreferredRefreshSnapshot,
+    before: PreferredRefreshProfile | null, next: PreferredRefreshProfile | null, revision: string,
+    tableReplaced: boolean): Promise<PreferredNodeRefreshStatus> {
+    const id = sub.id;
+    const s = snapshot.settings;
+    if (s === null) { return PreferredNodeRefreshStatus.UNCONFIRMED; }
+    if (snapshot.oldName.length === 0) { return PreferredNodeRefreshStatus.UNCHANGED; }
+    let decision = new PreferredRefreshDecision(PreferredNodeRefreshStatus.UNCONFIRMED);
+    if (before !== null && next !== null && next.revision === revision && snapshot.override.trim().length === 0) {
+      try { decision = before.decide(next, snapshot.oldName); } catch (_error) {}
+    }
+    // Only use original mihomo names and a unique, visible same-profile row.
+    const matches = this.nodes.filter((node: ProxyNode): boolean => node.subscriptionId === id
+      && node.name === decision.name);
+    const fresh = matches.length === 1 ? matches[0] : undefined;
+    if (decision.name.length > 0 && (!tableReplaced || fresh === undefined)) {
+      decision = new PreferredRefreshDecision(PreferredNodeRefreshStatus.UNCONFIRMED);
+    }
+    let status = decision.status;
+    try {
+      await SettingsService.patchSettings((p: AppSettings): boolean => {
+        const live = SettingsService.peek() ?? p;
+        const unchanged = (current: AppSettings): boolean =>
+          current.preferredNodeId === s.preferredNodeId
+          && current.preferredNodeName === s.preferredNodeName
+          && current.preferredNodeSubscriptionId === s.preferredNodeSubscriptionId
+          && current.selectedSubscriptionId === s.selectedSubscriptionId
+          && current.autoSelectMode === s.autoSelectMode
+          && current.proxyGroupSelections === s.proxyGroupSelections
+          && AppSettings.rememberedPreferredNodeName(current.preferredNodeNamesBySubscription, id) === snapshot.remembered
+          && ProfileOverrideStore.effective(id, current.yamlOverride) === snapshot.override;
+        if (!this.subscriptions.includes(sub) || ProfileRepository.currentId() !== snapshot.currentId
+          || (AppStorage.get<number>('node_switch_revision') ?? 0) !== snapshot.selectionRevision
+          || !unchanged(p) || !unchanged(live)) {
+          status = PreferredNodeRefreshStatus.UNCONFIRMED;
+          return false;
+        }
+        // Reject stale identity decisions, but still retire a recycled legacy ID
+        // in the table this invocation actually committed, even if a newer fetch
+        // gets 304/fails. This never replaces the unchanged name intent.
+        if (this.preferredNodeRefreshGeneration(id) !== snapshot.generation
+          || (next !== null && (ProfileRepository.revisionOf(id) !== revision
+            || SubscriptionService.preferredProfileDigest(ProfileRepository.read(id)) !== next.digest))) {
+          status = PreferredNodeRefreshStatus.UNCONFIRMED;
+        }
+        if (status === PreferredNodeRefreshStatus.UNCONFIRMED) {
+          if (snapshot.globalName.length === 0 || !tableReplaced || s.preferredNodeId.length === 0
+            || s.preferredNodeId.startsWith('core:')) { return false; }
+          const idOwner = this.nodes.find((node: ProxyNode): boolean =>
+            node.subscriptionId === id && node.id === s.preferredNodeId);
+          if (idOwner === undefined || idOwner.name === snapshot.globalName) { return false; }
+          p.preferredNodeId = '';
+          p.preferredNodeName = snapshot.globalName;
+          p.preferredNodeSubscriptionId = id;
+          return true;
+        }
+        if (status === PreferredNodeRefreshStatus.REMOVED) {
+          if (snapshot.ownsGlobal) {
+            p.preferredNodeId = '';
+            p.preferredNodeName = '';
+            p.preferredNodeSubscriptionId = '';
+          }
+          const remembered = AppSettings.forgetPreferredNodeName(
+            p.preferredNodeNamesBySubscription, id, snapshot.oldName);
+          const changed = remembered !== p.preferredNodeNamesBySubscription;
+          p.preferredNodeNamesBySubscription = remembered;
+          return snapshot.ownsGlobal || changed;
+        }
+        if (fresh === undefined) { return false; }
+        if (status === PreferredNodeRefreshStatus.RESTORED) {
+          // Migrate existing references to this exact old leaf only when the
+          // same selector explicitly declares the replacement as a member.
+          if (next !== null && before !== null) {
+            const selections = ProxyPanelMembers.selectionsFor(p.proxyGroupSelections, id);
+            selections.forEach((member: string, group: string): void => {
+              if (member === snapshot.oldName && before.hasExplicitSelectorMember(group, member)
+                && next.hasExplicitSelectorMember(group, fresh.name)) {
+                p.proxyGroupSelections = ProxyPanelMembers.remember(p.proxyGroupSelections, id, group, fresh.name);
+              }
+            });
+          }
+          p.preferredNodeNamesBySubscription = AppSettings.rememberPreferredNodeName(
+            p.preferredNodeNamesBySubscription, id, fresh.name);
+        }
+        if (snapshot.ownsGlobal && (p.preferredNodeId !== fresh.id || p.preferredNodeName !== fresh.name
+          || p.preferredNodeSubscriptionId !== id)) {
+          p.preferredNodeId = fresh.id;
+          p.preferredNodeName = fresh.name;
+          p.preferredNodeSubscriptionId = id;
+          p.preferredNodeNamesBySubscription = AppSettings.rememberPreferredNodeName(
+            p.preferredNodeNamesBySubscription, id, fresh.name);
+          status = PreferredNodeRefreshStatus.RESTORED;
+        }
+        return status === PreferredNodeRefreshStatus.RESTORED;
+      });
+    } catch (_error) {
+      return PreferredNodeRefreshStatus.UNCONFIRMED;
+    }
+    return status;
   }
 
   /**
@@ -3260,7 +3474,7 @@ export class SubscriptionService {
    *
    * 解析顺序（**名称是稳定锚，id 只作快速索引**）：
    *   ① 名称在当前 profile 内精确命中 → 用它（订阅刷新后 id 变了也能找回）；
-   *   ② 名称缺失/未命中时，id 命中且属于当前 profile → 用它（兼容老数据）；
+   *   ② 没有名称快照时才允许 id 命中当前 profile（兼容老数据）；
    *   ③ 都不成立 → null（调用方回落 fallbackConnectionNode）。
    */
   resolveUserPreference(preferredId: string, preferredName: string): ProxyNode | null {
@@ -3277,7 +3491,7 @@ export class SubscriptionService {
       return null;
     }
     const byId = this.findNode(preferredId);
-    if (byId === null) {
+    if (byId === null || (preferredName.length > 0 && byId.name !== preferredName)) {
       return null;
     }
     if (byId.subscriptionId.length > 0 && current.length > 0
@@ -3494,18 +3708,131 @@ export class SubscriptionService {
     return this.hiddenNodes.slice();
   }
 
-  /** 判断是否为默认占位名（"订阅 N"） */
-  static isDefaultName(name: string): boolean {
-    return /^订阅\s*\d+$/.test(name.trim());
+  /** 从订阅链接中提取干净的主机名（去掉协议、路径、查询参数与 userinfo）。 */
+  static defaultHostName(urlStr: string): string {
+    let authority = urlStr.trim().replace(/^https?:\/\//i, '');
+    const cut = authority.search(/[/?#]/);
+    if (cut >= 0) {
+      authority = authority.substring(0, cut);
+    }
+    const at = authority.lastIndexOf('@');
+    if (at >= 0) {
+      authority = authority.substring(at + 1);
+    }
+    return authority.trim();
+  }
+
+  /** 判断是否为默认占位名（空、"订阅 N" 或仅由订阅链接本身/域名自动填充的名字）。 */
+  static isDefaultName(name: string, url: string = ''): boolean {
+    const trimmed = name.trim();
+    if (trimmed.length === 0 || /^订阅\s*\d+$/.test(trimmed)) {
+      return true;
+    }
+    const rawUrl = url.trim();
+    if (rawUrl.length > 0) {
+      const lower = trimmed.toLowerCase();
+      const legacyHost = rawUrl.replace(/^https?:\/\//i, '').split('/')[0];
+      const cleanHost = SubscriptionService.defaultHostName(rawUrl);
+      const hostNoPort = cleanHost.replace(/:\d+$/, '');
+      if (lower === rawUrl.toLowerCase()
+        || (legacyHost.length > 0 && lower === legacyHost.toLowerCase())
+        || (cleanHost.length > 0 && lower === cleanHost.toLowerCase())
+        || (hostNoPort.length > 0 && lower === hostNoPort.toLowerCase())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 清洗自动提取到的机场名称：解码、去引号与配置文件扩展名、过滤占位词与随机 token。 */
+  static cleanAutoProviderName(raw: string): string {
+    let v = raw.trim();
+    if (v.length === 0) {
+      return '';
+    }
+    if (/%[0-9A-Fa-f]{2}/.test(v)) {
+      try {
+        v = decodeURIComponent(v);
+      } catch (e) {
+        // 已是明文或非标准编码时保持原样
+      }
+    }
+    v = v.replace(/[\x00-\x1f\x7f]/g, '').trim();
+    if (v.length >= 2 && ((v.startsWith('"') && v.endsWith('"'))
+      || (v.startsWith("'") && v.endsWith("'")))) {
+      v = v.substring(1, v.length - 1).trim();
+    }
+    v = v.replace(/\.(ya?ml|txt|conf|json)$/i, '').trim();
+    if (v.length === 0 || v.length > 60 || v.includes('://') || /^\d+$/.test(v)) {
+      return '';
+    }
+    if (/^[0-9a-f]{16,}$/i.test(v) || /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(v)) {
+      return '';
+    }
+    const lower = v.toLowerCase();
+    const blocklist: string[] = [
+      'config', 'clash', 'profile', 'sub', 'subscribe', 'subscription', 'mihomo',
+      'download', 'index', 'default', 'nodes', 'proxy', 'proxies', 'file',
+      'yaml', 'yml', 'clash-config', 'clash_config'
+    ];
+    if (blocklist.includes(lower)) {
+      return '';
+    }
+    return v;
+  }
+
+  /** 判断是否为通用的通用策略组名或分流/地区组名，避免误作机场名称。 */
+  private static isGenericSelectGroupName(cleaned: string): boolean {
+    const lower = cleaned.toLowerCase();
+    const genericKeywords: string[] = [
+      'proxy', 'global', 'direct', 'reject', 'select', 'auto', 'manual', 'fallback',
+      'url-test', 'load-balance', 'final', 'match', '选择节点', '节点选择', '手动选择',
+      '手动切换', '自动选择', '故障转移', '负载均衡', '漏网之鱼', '国外流量', '国内流量',
+      '全球直连', '全球拦截', '广告拦截', '苹果服务', '微软服务', '谷歌服务', '电报消息',
+      '油管视频', '奈飞视频', '国外媒体', '国内媒体', '哔哩哔哩', '游戏平台', '流媒体',
+      'openai', 'chatgpt', 'claude', 'ai', 'telegram', 'youtube', 'netflix', 'apple',
+      'microsoft', 'google', 'github', 'discord', 'tiktok', 'spotify', 'disney', 'bahamut',
+      '香港', '日本', '美国', '新加坡', '台湾', '韩国', '英国', '德国', '法国', '狮城'
+    ];
+    for (const kw of genericKeywords) {
+      if (lower === kw || lower.includes(kw)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 按优先级解析机场名称：
+   * 1) `Profile-Title` 响应头；2) `Content-Disposition` 文件名；
+   * 3) URL `#remark` / `?filename=` / `?remarks=` / `?name=`；
+   * 4) 订阅正文注释/首行品牌名或首个非通用 select 组名。
+   */
+  static resolveAutoProviderName(fetched: SubscriptionFetchResult, url: string, body: string,
+    groups: ProxyGroup[] = []): string {
+    const candidates: string[] = [
+      SubscriptionFetchPolicy.titleFromProfileHeader(fetched.profileTitle),
+      SubscriptionFetchPolicy.fileNameFromDisposition(fetched.disposition),
+      SubscriptionFetchPolicy.nameFromUrl(url),
+      SubscriptionService.detectProviderName(body, groups)
+    ];
+    for (const candidate of candidates) {
+      const clean = SubscriptionService.cleanAutoProviderName(candidate);
+      if (clean.length > 0) {
+        return clean;
+      }
+    }
+    return '';
   }
 
   /**
    * 从订阅内容提取机场名（对齐常见订阅面板的 userinfo / 标题行约定）：
    * 1) Base64 整体解码后首行 `name=xxx` 或 `title=xxx`（V2Board 惯例）
    * 2) 解码后首行纯文本（非节点链接）视为品牌名，如 "吹雪云"
-   * 3) Clash YAML 无用户信息头时返回 ''
+   * 3) Clash YAML 顶部注释中的 `profile-title` / `title` / `name` / `名称` / `机场`
+   * 4) 解析出的 `select` 策略组中首个非通用/非地区/非功能组名兜底
    */
-  static detectProviderName(body: string): string {
+  static detectProviderName(body: string, groups: ProxyGroup[] = []): string {
     let text = body;
     // 尝试整体 Base64 解码
     try {
@@ -3521,9 +3848,6 @@ export class SubscriptionService {
     }
 
     const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length > 0);
-    if (lines.length === 0) {
-      return '';
-    }
     // 跳过 YAML/节点链接内容找头部信息行
     for (const line of lines.slice(0, 5)) {
       if (line.startsWith('ssr://') || line.startsWith('ss://') || line.startsWith('vless://')
@@ -3533,22 +3857,54 @@ export class SubscriptionService {
       // name=xxx / title=xxx（URL 编码的中文需解码）
       const kv = line.match(/^(?:name|title)=(.+)$/i);
       if (kv !== null) {
-        let val = kv[1].trim();
-        try {
-          val = decodeURIComponent(val);
-        } catch (e) {
-          // 已是明文
-        }
-        if (val.length > 0 && val.length <= 60) {
+        const val = SubscriptionService.cleanAutoProviderName(kv[1]);
+        if (val.length > 0) {
           return val;
         }
       }
       // 纯文本首行（含中文/字母，不含 yaml 冒号结构）视为品牌名
-      if (!line.includes('://') && !line.startsWith('{') && !line.startsWith('-')
-        && !/^[\w-]+\s*:/.test(line) && /[A-Za-z\u4e00-\u9fa5]/.test(line) && line.length <= 60) {
-        return line;
+      if (!line.startsWith('#') && !line.includes('://') && !line.startsWith('{') && !line.startsWith('-')
+        && !/^[\w-]+\s*:/.test(line) && /[A-Za-z\u4e00-\u9fa5]/.test(line)) {
+        const val = SubscriptionService.cleanAutoProviderName(line);
+        if (val.length > 0) {
+          return val;
+        }
       }
       break; // 首行不匹配即停止（YAML 等格式）
+    }
+
+    // 检查 Clash YAML 顶部注释行：# profile-title: ... / # title: ... / # 机场: ...
+    for (const line of lines.slice(0, 10)) {
+      if (!line.startsWith('#')) {
+        break;
+      }
+      const cm = line.match(/^#\s*(?:profile-title|title|name|名称|机场)\s*[:=]\s*(.+)$/i);
+      if (cm !== null) {
+        const val = SubscriptionService.cleanAutoProviderName(
+          SubscriptionFetchPolicy.titleFromProfileHeader(cm[1]));
+        if (val.length > 0) {
+          return val;
+        }
+      }
+    }
+
+    // 兜底：检查 select 策略组名中首个具有品牌辨识度的名称（如 "🔰 吹雪云"）
+    for (const g of groups) {
+      const gtype = g.groupType.trim().toLowerCase();
+      if (gtype !== 'select' && gtype !== 'selector') {
+        continue;
+      }
+      const stripped = g.name.replace(/^[^A-Za-z0-9\u4e00-\u9fa5]+/, '').trim();
+      if (stripped.length < 2 || stripped.length > 30) {
+        continue;
+      }
+      if (SubscriptionService.isGenericSelectGroupName(stripped)) {
+        continue;
+      }
+      const val = SubscriptionService.cleanAutoProviderName(stripped);
+      if (val.length > 0) {
+        return val;
+      }
     }
     return '';
   }

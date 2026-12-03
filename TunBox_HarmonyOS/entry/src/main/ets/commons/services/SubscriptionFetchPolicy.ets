@@ -50,7 +50,9 @@ const MAX_REDIRECTS = 5;
  * 即 UA 轮换对这类拦截无效，它是自造行为，已按 FlClash 删除。
  */
 export function tunboxUserAgent(): string {
-  return `TunBox/v${AppInfo.version()} clash-verge Platform/OpenHarmony`;
+  // Lead with the mature Clash-Verge token: some panels parse the first product/version pair.
+  // Keeping TunBox metadata after it avoids being classified as an obsolete client.
+  return `clash-verge/v2.4.2 TunBox/v${AppInfo.version()} Platform/OpenHarmony`;
 }
 
 /**
@@ -131,6 +133,8 @@ export class SubscriptionFetchResult {
    * 空串 = 服务端没给，调用方沿用现有名称。
    */
   disposition: string = '';
+  /** `Profile-Title` HTTP 响应头（机场面板常用的明文/UTF-8/`base64:` 品牌标题）。 */
+  profileTitle: string = '';
 }
 
 export enum SubscriptionFetchErrorKind {
@@ -235,6 +239,7 @@ export class SubscriptionFetchPolicy {
       result.etag = native.etag;
       result.userInfo = SubscriptionFetchPolicy.parseUserInfo(native.userInfo);
       result.disposition = native.disposition;
+      result.profileTitle = typeof native.profileTitle === 'string' ? native.profileTitle : '';
       // FlClash 同构：不设最小长度闸门 —— 短 body 也交给 validateAndStore 让原生
       // 解析器判定（R5 前禁文本闸）。空 body 由 CoreBridge 以 EMPTY_RESPONSE 区分。
       AppLogger.info(TAG, `subscription fetched via core (${result.body.length} bytes)`);
@@ -518,6 +523,104 @@ export class SubscriptionFetchPolicy {
       }
     }
     return plain.trim();
+  }
+
+  private static decodeBase64Utf8(raw: string): string {
+    const cleaned = raw.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    if (cleaned.length === 0) {
+      return '';
+    }
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const bytes: number[] = [];
+    let buffer = 0;
+    let bits = 0;
+    for (let i = 0; i < cleaned.length; i++) {
+      const ch = cleaned.charAt(i);
+      if (ch === '=') {
+        break;
+      }
+      const idx = alphabet.indexOf(ch);
+      if (idx < 0) {
+        return '';
+      }
+      buffer = (buffer << 6) | idx;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        bytes.push((buffer >> bits) & 0xff);
+      }
+    }
+    if (bytes.length === 0) {
+      return '';
+    }
+    try {
+      const arr = new Uint8Array(bytes.length);
+      for (let i = 0; i < bytes.length; i++) {
+        arr[i] = bytes[i];
+      }
+      return util.TextDecoder.create('utf-8').decodeToString(arr);
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /** 解码服务端 `Profile-Title` 头（支持 `base64:`、`%XX` URL 编码及明文）。 */
+  static titleFromProfileHeader(raw: string): string {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+      return '';
+    }
+    let decoded = trimmed;
+    if (/^base64:/i.test(trimmed)) {
+      decoded = SubscriptionFetchPolicy.decodeBase64Utf8(trimmed.substring(7).trim());
+    } else if (/%[0-9A-Fa-f]{2}/.test(trimmed)) {
+      decoded = SubscriptionFetchPolicy.percentDecode(trimmed);
+    }
+    const clean = decoded.replace(/[\x00-\x1f\x7f]/g, '').trim();
+    return clean.length > 0 && clean.length <= 60 ? clean : '';
+  }
+
+  /** 从订阅链接自身提取备注/文件名（`#fragment` 或 `?filename`/`?remarks`/`?name`/`?title`）。 */
+  static nameFromUrl(urlStr: string): string {
+    const raw = urlStr.trim();
+    if (raw.length === 0) {
+      return '';
+    }
+    const hashIdx = raw.indexOf('#');
+    if (hashIdx >= 0 && hashIdx + 1 < raw.length) {
+      const frag = SubscriptionFetchPolicy.percentDecode(raw.substring(hashIdx + 1))
+        .replace(/[\x00-\x1f\x7f]/g, '').trim();
+      if (frag.length > 0) {
+        return frag;
+      }
+    }
+    const qStart = raw.indexOf('?');
+    if (qStart < 0) {
+      return '';
+    }
+    const qEnd = hashIdx >= 0 && hashIdx > qStart ? hashIdx : raw.length;
+    const query = raw.substring(qStart + 1, qEnd);
+    const params: Map<string, string> = new Map<string, string>();
+    for (const pair of query.split('&')) {
+      const eq = pair.indexOf('=');
+      if (eq <= 0) {
+        continue;
+      }
+      const key = pair.substring(0, eq).trim().toLowerCase();
+      const val = SubscriptionFetchPolicy.percentDecode(pair.substring(eq + 1).replace(/\+/g, ' '))
+        .replace(/[\x00-\x1f\x7f]/g, '').trim();
+      if (val.length > 0 && !params.has(key)) {
+        params.set(key, val);
+      }
+    }
+    const priority: string[] = ['filename', 'remarks', 'remark', 'name', 'title'];
+    for (const key of priority) {
+      const val = params.get(key);
+      if (val !== undefined && val.length > 0) {
+        return val;
+      }
+    }
+    return '';
   }
 
   /** Strict UTF-8 component decoding; malformed escapes retain the whole component. */

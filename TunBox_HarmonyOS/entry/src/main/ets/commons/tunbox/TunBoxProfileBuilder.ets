@@ -54,6 +54,13 @@ const KEEP_ALIVE_INTERVAL = 30;
 const FIND_PROCESS_MODE_OHOS = 'off';
 /** FlClash `defaultDnsHijack`（Tun.safeFormJson 默认 ['any:53']）。 */
 const DEFAULT_DNS_HIJACK = 'any:53';
+const LEAK_PROTECTION_GROUP = 'TunBox 防泄露';
+const LEAK_PROTECTION_EXCLUDED_TYPES = 'Direct|Compatible|Pass|PassRule|Dns|Rematch|RejectDrop';
+const LEAK_PROTECTION_NON_EGRESS_TYPES = ['direct', 'compatible', 'pass', 'passrule', 'pass-rule',
+  'dns', 'rematch', 'reject', 'rejectdrop', 'reject-drop'];
+const LEAK_PROTECTION_RESERVED_NAMES = ['DIRECT', 'COMPATIBLE', 'REJECT', 'REJECT-DROP', 'PASS',
+  'PASS-RULE', 'GLOBAL', 'BLOCK', '__TUNBOX_OVERLAY__'];
+const WEBRTC_STUN_UDP = 'AND,((NETWORK,UDP),(DST-PORT,3478-3479/5349/19302-19309))';
 
 /** 构建入参（两种 mode 用同一份）。 */
 export class TunBoxProfileInput {
@@ -69,12 +76,13 @@ export class TunBoxProfileInput {
   overlayYaml: string = '';
   /** 每 profile 覆盖层（effectiveOverride：per-profile > 全局；空串 = 无）。 */
   overrideYaml: string = '';
-  /** true 使用应用 DNS；false 优先使用已启用的订阅 DNS，不关闭 DNS 接管。 */
-  dnsOverrideEnabled: boolean = true;
+  /** true 使用应用 DNS；false（默认）优先使用已启用的订阅 DNS，不关闭 DNS 接管。 */
+  dnsOverrideEnabled: boolean = false;
+  dnsLeakProtectionEnabled: boolean = false;
   /** TUN 开关（测速核 false）。 */
   tunEnabled: boolean = true;
-  /** 鸿蒙双栈开关；fake IPv6 池必须与 VPN on-link /64 同源。 */
-  ipv6Enabled: boolean = true;
+  /** 鸿蒙双栈开关（默认 false）；fake IPv6 池必须与 VPN on-link /64 同源。 */
+  ipv6Enabled: boolean = false;
   /** TUN mtu（与 VpnExtensionAbility 同源）。 */
   mtu: number = 0;
   useSmart: boolean = false;
@@ -375,6 +383,141 @@ function mapOf(value: Object | undefined): Record<string, Object> | null {
 }
 
 export class TunBoxProfileBuilder {
+
+  /** 只处理最终配置，避免订阅或覆写将受保护流量重新指向直连。 */
+  static applyLeakProtection(raw: Record<string, Object>, dnsOn: boolean, webRtcOn: boolean,
+    requestedMode: string, dnsPort: number, smartGroupName: string): string {
+    if (!dnsOn && !webRtcOn) { return ''; }
+    const groups: Object[] = Array.isArray(raw['proxy-groups']) ? raw['proxy-groups'] as Object[] : [];
+    const proxies: Object[] = Array.isArray(raw['proxies']) ? raw['proxies'] as Object[] : [];
+    const providers = mapOf(raw['proxy-providers']);
+    const names: Set<string> = new Set<string>(providers === null ? [] : Object.keys(providers));
+    for (const entry of [...groups, ...proxies]) {
+      const item = mapOf(entry);
+      const name = item === null ? undefined : item['name'];
+      if (typeof name === 'string') { names.add(name); }
+    }
+    const name = TunBoxProfileBuilder.uniqueGroupName(LEAK_PROTECTION_GROUP, names);
+    // 两个内核均按显式成员顺序兜底；REJECT 必须排在动态 provider 和所有静态出口之前。
+    const members: string[] = ['REJECT'];
+    const staticEgresses: Set<string> = new Set<string>();
+    for (const entry of proxies) {
+      const proxy = mapOf(entry);
+      if (proxy === null) { continue; }
+      const proxyName = proxy['name'];
+      const proxyType = proxy['type'];
+      if (typeof proxyName === 'string' && proxyName.length > 0
+        && !LEAK_PROTECTION_RESERVED_NAMES.includes(proxyName.toUpperCase())
+        && typeof proxyType === 'string' && proxyType.trim().length > 0
+        && !LEAK_PROTECTION_NON_EGRESS_TYPES.includes(proxyType.trim().toLowerCase())) {
+        staticEgresses.add(proxyName);
+      }
+    }
+    // 只允许引用 TunBox 自己生成、已过滤非代理出口的 Smart 组；订阅策略组可能含 DIRECT。
+    if (smartGroupName.length > 0) {
+      for (const entry of groups) {
+        const group = mapOf(entry);
+        if (group !== null && group['name'] === smartGroupName && group['type'] === 'smart') {
+          group['empty-fallback'] = 'REJECT';
+          group['exclude-type'] = LEAK_PROTECTION_EXCLUDED_TYPES + '|Reject';
+          const safeMembers = stringListOf(group['proxies']).filter((member: string): boolean => staticEgresses.has(member));
+          const hasProviders = stringListOf(group['use']).length > 0;
+          // Go 预检要求至少一个声明成员；两端都通过 exclude-type 排除此占位项。
+          group['proxies'] = safeMembers.length > 0 || hasProviders ? safeMembers : ['REJECT'];
+          if (safeMembers.length > 0 || hasProviders) { members.push(smartGroupName); }
+          break;
+        }
+      }
+    }
+    const guard: Record<string, Object> = {};
+    guard['name'] = name;
+    guard['type'] = 'select';
+    guard['hidden'] = true;
+    staticEgresses.forEach((member: string): void => { members.push(member); });
+    guard['proxies'] = members;
+    guard['include-all-providers'] = true;
+    guard['exclude-type'] = LEAK_PROTECTION_EXCLUDED_TYPES;
+    guard['empty-fallback'] = 'REJECT';
+    groups.push(guard);
+    raw['proxy-groups'] = groups;
+
+    if (dnsOn) {
+      const source = mapOf(raw['dns']);
+      const dns: Record<string, Object> = {};
+      if (source !== null) {
+        for (const key of ['ipv6', 'enhanced-mode', 'fake-ip-range', 'fake-ip-range6',
+          'fake-ip-filter', 'fake-ip-filter-mode', 'cache-algorithm', 'disable-cache',
+          'proxy-server-nameserver', 'proxy-server-nameserver-policy']) {
+          const value = source[key];
+          if (value !== undefined && value !== null) { dns[key] = value; }
+        }
+        // 只保留拒绝策略，不让订阅的业务 DNS 策略绕过受保护上游。
+        const sourcePolicy = mapOf(source['nameserver-policy']);
+        if (sourcePolicy !== null) {
+          const refusalPolicy: Record<string, Object> = {};
+          for (const key of Object.keys(sourcePolicy)) {
+            if (sourcePolicy[key] === 'rcode://refused') { refusalPolicy[key] = sourcePolicy[key]; }
+          }
+          if (Object.keys(refusalPolicy).length > 0) { dns['nameserver-policy'] = refusalPolicy; }
+        }
+      }
+      const bootstrap: string[] = ['tls://223.5.5.5:853', 'tls://1.12.12.12:853'];
+      dns['enable'] = true;
+      dns['listen'] = `127.0.0.1:${dnsPort}`;
+      dns['default-nameserver'] = bootstrap;
+      if (stringListOf(dns['proxy-server-nameserver']).length === 0) {
+        dns['proxy-server-nameserver'] = bootstrap;
+      }
+      // 裸 IP 的 DoT 不需再引导解析；显式组名不受规则、直连、全局模式影响。
+      dns['nameserver'] = [`tls://1.1.1.1:853#${name}`];
+      raw['dns'] = dns;
+      const tun = mapOf(raw['tun']);
+      if (tun === null) { throw new Error('DNS 防泄露要求配置启用 TUN 接管'); }
+      const hijack = stringListOf(tun['dns-hijack']);
+      if (!hijack.includes(DEFAULT_DNS_HIJACK)) { tun['dns-hijack'] = [DEFAULT_DNS_HIJACK, ...hijack]; }
+    }
+
+    if (webRtcOn) {
+      // 内核 Global/Direct 不读 rules；在规则模式中保留对应的普通流量尾规则。
+      // 全局的 UDP 不得因 GLOBAL 不支持而滑到 mihomo 的隐式 DIRECT。
+      const ordinary = requestedMode === 'global' ? ['MATCH,GLOBAL', 'MATCH,REJECT']
+        : (requestedMode === 'direct' ? ['MATCH,DIRECT'] : stringListOf(raw['rules']));
+      raw['mode'] = 'rule';
+      raw['rules'] = [`${WEBRTC_STUN_UDP},${name}`, `${WEBRTC_STUN_UDP},REJECT`, ...ordinary];
+    }
+    return name;
+  }
+
+  /** 恢复会话时从已应用的配置认定保护组，不另存运行模式标记。 */
+  static leakProtectionGroup(raw: Record<string, Object>): string {
+    const groups = Array.isArray(raw['proxy-groups']) ? raw['proxy-groups'] as Object[] : [];
+    for (const entry of groups) {
+      const group = mapOf(entry);
+      if (group === null || typeof group['name'] !== 'string' || group['type'] !== 'select'
+        || group['exclude-type'] !== LEAK_PROTECTION_EXCLUDED_TYPES
+        || group['empty-fallback'] !== 'REJECT' || stringListOf(group['proxies'])[0] !== 'REJECT'
+        || group['hidden'] !== true) { continue; }
+      const name = group['name'];
+      const rules = stringListOf(raw['rules']);
+      const dns = mapOf(raw['dns']);
+      if ((rules[0] === `${WEBRTC_STUN_UDP},${name}` && rules[1] === `${WEBRTC_STUN_UDP},REJECT`)
+        || (dns !== null && stringListOf(dns['nameserver'])[0] === `tls://1.1.1.1:853#${name}`)) {
+        return name;
+      }
+    }
+    return '';
+  }
+
+  static protectedProxyMode(raw: Record<string, Object>, group: string): string {
+    const rules = stringListOf(raw['rules']);
+    if (raw['mode'] === 'rule' && group.length > 0 && rules[0] === `${WEBRTC_STUN_UDP},${group}`
+      && rules[1] === `${WEBRTC_STUN_UDP},REJECT`) {
+      if (rules.length === 3 && rules[2] === 'MATCH,DIRECT') { return 'direct'; }
+      if (rules.length === 4 && rules[2] === 'MATCH,GLOBAL' && rules[3] === 'MATCH,REJECT') { return 'global'; }
+    }
+    const mode = raw['mode'];
+    return typeof mode === 'string' && (mode === 'rule' || mode === 'direct' || mode === 'global') ? mode : '';
+  }
   static smartAvailable(config: Record<string, Object>): boolean {
     const input = new TunBoxProfileInput();
     input.useSmart = true;
@@ -397,6 +540,42 @@ export class TunBoxProfileBuilder {
     while (names.has(name)) { name = `${base} (TunBox ${suffix++})`; }
     names.add(name);
     return name;
+  }
+
+  /**
+   * 仅切出顶层 `dns:` 段供 `decodeYaml` 解码；若存在锚点/别名或顶层 JSON 则退回全文。
+   */
+  private static extractTopLevelDnsYaml(yaml: string): string {
+    const trimmed = yaml.trimStart();
+    if (trimmed.length === 0) {
+      return '';
+    }
+    if (trimmed.startsWith('{') || yaml.indexOf('&') >= 0 || yaml.indexOf('*') >= 0) {
+      return yaml;
+    }
+    const lines = yaml.split('\n');
+    const out: string[] = [];
+    let inDns = false;
+    for (let i = 0; i < lines.length; i++) {
+      const rawLine = lines[i];
+      const line = rawLine.endsWith('\r') ? rawLine.substring(0, rawLine.length - 1) : rawLine;
+      if (!inDns) {
+        if (/^dns\s*:/.test(line)) {
+          out.push(line);
+          const rest = line.substring(line.indexOf(':') + 1).trim();
+          if (rest.length > 0 && !rest.startsWith('#')) {
+            return out.join('\n');
+          }
+          inDns = true;
+        }
+        continue;
+      }
+      if (/^[A-Za-z0-9_-]+\s*:/.test(line) || /^\.\.\.\s*$/.test(line) || /^---\s*$/.test(line)) {
+        break;
+      }
+      out.push(line);
+    }
+    return out.length > 0 ? out.join('\n') : '';
   }
 
   private static addSmart(raw: Record<string, Object>, input: TunBoxProfileInput,
@@ -447,11 +626,6 @@ export class TunBoxProfileBuilder {
     smart['proxies'] = candidates;
     if (providerNames.length > 0) { smart['use'] = providerNames; }
     smart['url'] = input.smartTestUrl || LatencyTestUrl.DEFAULT_URL;
-    smart['interval'] = 300;
-    smart['timeout'] = 5000;
-    smart['uselightgbm'] = true;
-    smart['collectdata'] = false;
-    smart['prefer-asn'] = false;
     smart['exclude-type'] = 'Direct|Reject|RejectDrop|Pass|Compatible';
     smart['exclude-filter'] = ClashConfigGenerator.SMART_INFO_NODE_FILTER;
     if (input.smartPolicyPriority.length > 0) { smart['policy-priority'] = input.smartPolicyPriority; }
@@ -518,8 +692,14 @@ export class TunBoxProfileBuilder {
     data.config = base.config;
     if (input.profileYaml.trim().length > 0) {
       // RawConfig 已填 redir-host/ipv6=false 等默认值，不能用它判断用户是否写过该键。
-      const source = await coreBridge.decodeYaml(input.profileYaml);
-      data.profileDns = mapOf(source['dns']) ?? {} as Record<string, Object>;
+      // 无 YAML 锚点引用时仅切片顶层 dns 段解码，避免将上万条 rules/proxies 再次反序列化到 ArkTS 堆。
+      const dnsYaml = TunBoxProfileBuilder.extractTopLevelDnsYaml(input.profileYaml);
+      if (dnsYaml.length > 0) {
+        const source = await coreBridge.decodeYaml(dnsYaml);
+        data.profileDns = mapOf(source['dns']) ?? {} as Record<string, Object>;
+      } else {
+        data.profileDns = {} as Record<string, Object>;
+      }
     }
     data.digest = base.digest;
     data.proxies = base.proxies;
@@ -792,7 +972,8 @@ export class TunBoxProfileBuilder {
     const sourceDns = base.profileDns ?? baseDns;
     const isEnableDns = baseDns !== null && baseDns['enable'] === true;
     const overlayDns = mapOf(overlay['dns']);
-    const useAppDns = overlayDns !== null && (input.dnsOverrideEnabled !== false || !isEnableDns);
+    const useAppDns = overlayDns !== null
+      && (input.dnsOverrideEnabled || input.dnsLeakProtectionEnabled || !isEnableDns);
     let rawDns: Record<string, Object> = {};
     if (useAppDns && overlayDns !== null) {
       TunBoxProfileBuilder.setAll(rawDns, overlayDns);
@@ -802,7 +983,9 @@ export class TunBoxProfileBuilder {
           rawDns['proxy-server-nameserver'] = baseDns['proxy-server-nameserver'];
         }
         // 默认应用策略与机场策略按域名合并，同域名由机场值覆盖。
-        for (const key of ['nameserver-policy', 'proxy-server-nameserver-policy']) {
+        const policyKeys: string[] = input.dnsLeakProtectionEnabled
+          ? ['proxy-server-nameserver-policy'] : ['nameserver-policy', 'proxy-server-nameserver-policy'];
+        for (const key of policyKeys) {
           const policy = mapOf(baseDns[key]);
           const inheritedPolicy = key === 'proxy-server-nameserver-policy'
             && stringListOf(baseDns['proxy-server-nameserver']).length === 0
@@ -833,13 +1016,18 @@ export class TunBoxProfileBuilder {
         }
       }
       // native 的 ipv6=false 是默认值；仅原文显式 false 才代表用户关闭 DNS IPv6。
-      if (!authored.includes('ipv6')) { rawDns['ipv6'] = input.ipv6Enabled !== false; }
+      if (!authored.includes('ipv6')) { rawDns['ipv6'] = input.ipv6Enabled === true; }
     }
     const overridesDns = overrides !== null ? mapOf(overrides['dns']) : null;
-    if (overridesDns !== null) {
+    if (overridesDns !== null && !input.dnsLeakProtectionEnabled) {
       rawDns = TunBoxProfileBuilder.mergeDnsOverride(rawDns, overridesDns);
+    } else if (overridesDns !== null) {
+      for (const key of ['proxy-server-nameserver', 'proxy-server-nameserver-policy']) {
+        const value = overridesDns[key];
+        if (value !== undefined && value !== null) { rawDns[key] = value; }
+      }
     }
-    if (input.appendSystemDns) {
+    if (input.appendSystemDns && !input.dnsLeakProtectionEnabled) {
       const nameserver = stringListOf(rawDns['nameserver']);
       if (!nameserver.includes('system://')) {
         rawDns['nameserver'] = [...nameserver, 'system://'];
@@ -848,7 +1036,7 @@ export class TunBoxProfileBuilder {
     // 与旧 enforceTunnelContract 相同的平台约束，只处理 map，不改任何解析上游。
     const dnsMode = rawDns['enhanced-mode'];
     const fake = typeof dnsMode === 'string' && dnsMode.toLowerCase() === 'fake-ip';
-    const dns6 = input.ipv6Enabled !== false && fake && rawDns['ipv6'] !== false;
+    const dns6 = input.ipv6Enabled === true && fake && rawDns['ipv6'] !== false;
     rawDns['ipv6'] = dns6;
     if (dns6) {
       rawDns['fake-ip-range6'] = 'fdfe:dcba:9876::/64';
@@ -913,6 +1101,11 @@ export class TunBoxProfileBuilder {
     raw['rules'] = [...finalAddedRules, ...profileRules];
     applied.push('rules');
 
+    // Meow's top-level `lan-*-ips` accepts only a CIDR list. mihomo configs
+    // commonly carry `lan-allowed-ips: null` / `lan-disallowed-ips: null`,
+    // which the kernel rejects ("lan-*-ips must be a list of CIDRs, not
+    // null"). A null value means unset, so drop the key instead of guessing
+    // a range and silently widening inbound access.
     TunBoxProfileBuilder.addSmart(raw, input, out);
     out.applied = applied.join(',');
     return TunBoxProfileBuilder.finish(raw, out);
@@ -954,7 +1147,17 @@ export class TunBoxProfileBuilder {
 
     // ⑤ dump：JSON（JSON ⊂ YAML；内核同一解析器加载，mihomo -t 实测通过）
     try {
-      out.yaml = JSON.stringify(raw);
+      // Meow 的顶层 `lan-*-ips` 只接受 CIDR 列表；mihomo 配置常见
+      // `lan-allowed-ips: null` / `lan-disallowed-ips: null`，内核直接拒绝。
+      // null 即未设置，序列化时丢键（ArkTS 禁用 delete）。
+      const dump: Record<string, Object> = {};
+      for (const name of Object.keys(raw)) {
+        if ((name === 'lan-allowed-ips' || name === 'lan-disallowed-ips') && raw[name] === null) {
+          continue;
+        }
+        dump[name] = raw[name];
+      }
+      out.yaml = JSON.stringify(dump);
       out.ok = true;
     } catch (e) {
       out.error = `配置序列化失败：${String(e)}`;

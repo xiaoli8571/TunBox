@@ -14,6 +14,27 @@
 
 /** 含凭据的运行时文件（相对 cacheDir） */
 export const PRIVATE_CONFIG_FILE = 'mihomo_config.yaml';
+
+/** Cold launch and in-process recovery share only this generation's file. */
+export function tunnelSessionConfigPath(cacheDir: string, generation: number): string {
+  if (!Number.isSafeInteger(generation) || generation <= 0 || cacheDir.length === 0) { return ''; }
+  return `${cacheDir}/mihomo_config.session-${generation}.yaml`;
+}
+
+/** Recognize only canonical generation paths directly inside this cache directory. */
+export function tunnelSessionConfigGeneration(cacheDir: string, path: string): number {
+  const prefix = `${cacheDir}/`;
+  if (cacheDir.length === 0 || !path.startsWith(prefix)) { return 0; }
+  const match = /^mihomo_config[.]session-([1-9][0-9]*)[.]yaml$/.exec(path.substring(prefix.length));
+  if (match === null) { return 0; }
+  const generation = Number(match[1]);
+  return Number.isSafeInteger(generation) ? generation : 0;
+}
+
+/** The hot candidate is never passed to the extension as a restart source. */
+export function tunnelReloadConfigPath(sessionPath: string): string {
+  return `${sessionPath}.reload.next`;
+}
 /**
  * 测速配置的**旧版固定文件名**。现在每次启动用自己的文件名（见 testConfigFileName），
  * 这个常量只用于清理旧版本留下的文件。

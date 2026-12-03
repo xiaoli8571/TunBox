@@ -31,7 +31,9 @@ export class AppRoutingRuntime {
 
 export class AppRoutingPolicy {
   static readonly MAX_PACKAGES: number = 256;
-  static readonly MAX_BUNDLE_LENGTH: number = 127;
+  /** bundleName 官方长度 7–128 字节；下方正则只允许 ASCII，字符数即字节数。 */
+  static readonly MIN_BUNDLE_LENGTH: number = 7;
+  static readonly MAX_BUNDLE_LENGTH: number = 128;
 
   /** 只做无损语义归一化；无效/空包名不丢弃，交给 validationError 显式报错。 */
   static normalizePackages(packages: string[]): string[] {
@@ -48,7 +50,7 @@ export class AppRoutingPolicy {
   /** 单个包名是否为合法的鸿蒙 BundleName（输入框即时高亮与保存校验同一口径）。 */
   static isBundleName(value: string): boolean {
     const name = value.trim();
-    if (name.length < 3 || name.length > AppRoutingPolicy.MAX_BUNDLE_LENGTH) {
+    if (name.length < AppRoutingPolicy.MIN_BUNDLE_LENGTH || name.length > AppRoutingPolicy.MAX_BUNDLE_LENGTH) {
       return false;
     }
     return new RegExp('^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$').test(name);
@@ -65,7 +67,7 @@ export class AppRoutingPolicy {
     for (const name of normalized) {
       if (!AppRoutingPolicy.isBundleName(name)) {
         return label + '含无效包名：' + (name.length === 0 ? '（空包名）' : name) +
-          '。包名须为 3–127 位字母、数字、下划线及点，禁止逗号和空白';
+          '。包名须为 7–128 位字母、数字、下划线及点，禁止逗号和空白';
       }
     }
     return '';

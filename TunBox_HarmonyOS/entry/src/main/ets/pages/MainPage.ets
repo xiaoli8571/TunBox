@@ -8,7 +8,7 @@
  * 只留页签项浮在内容之上；见 components/FloatingBottomBar.ets 头注释。
  * 2026-10-28 用户要求：**去掉底部那条渐变渐隐底**（dockScrim），内容直接透到栏体下方；
  * 各页自身的下边距（TunBoxGeometry.dockClearance）继续保证内容不被页签压住。
- * 因此不再有宽屏侧边页签形态（文档未定义该形态），四种窗口尺寸共用同一底部悬浮栏。
+ * 页签继续共用同一底部悬浮栏；内容根据实际窗口断点在单列与双列之间切换。
  *
  * 页面容器（与旧版宿主语义一致，只是页签栏换成自绘）：
  *  - 内容层：四个页签组件按需创建（visited 懒挂载）后常驻（visibility 切换），
@@ -47,6 +47,7 @@ struct MainPage {
   @StorageLink('tb_main_tab') @Watch('onTabChanged') activeIndex: number = TAB_HOME;
   /** 已创建过的页签（懒挂载 + 常驻） */
   @State private visited: boolean[] = [true, false, false];
+  @State private wideLayout: boolean = false;
   /** 页签切入方向：+1 向右切（新页从右滑入），-1 向左切（新页从左滑入） */
   @State private slideDir: number = 1;
   private prevTab: number = TAB_HOME;
@@ -132,11 +133,18 @@ struct MainPage {
     return this.homeBridge;
   }
 
+  pageTransition() {
+    PageTransitionEnter({ duration: TunBoxMotion.ms, curve: TunBoxMotion.curve })
+      .translate({ x: TunBoxMotion.slidePercent, y: 0 }).opacity(0)
+    PageTransitionExit({ duration: TunBoxMotion.ms, curve: TunBoxMotion.curve })
+      .translate({ x: `-${TunBoxMotion.slidePercent}`, y: 0 }).opacity(0)
+  }
+
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
       Stack() {
         if (this.visited[TAB_HOME]) {
-          HomePage({ shownBridge: this.homeBridge })
+          HomePage({ shownBridge: this.homeBridge, wideLayout: this.wideLayout })
             .width('100%').height('100%')
             .visibility(this.activeIndex === TAB_HOME ? Visibility.Visible : Visibility.None)
             .transition(TransitionEffect.asymmetric(
@@ -146,7 +154,7 @@ struct MainPage {
                 .animation({ duration: TunBoxMotion.ms, curve: TunBoxMotion.curve })))
         }
         if (this.visited[TAB_SUBS]) {
-          StatsPage({ shownBridge: this.statsBridge })
+          StatsPage({ shownBridge: this.statsBridge, wideLayout: this.wideLayout })
             .width('100%').height('100%')
             .visibility(this.activeIndex === TAB_SUBS ? Visibility.Visible : Visibility.None)
             .transition(TransitionEffect.asymmetric(
@@ -156,7 +164,7 @@ struct MainPage {
                 .animation({ duration: TunBoxMotion.ms, curve: TunBoxMotion.curve })))
         }
         if (this.visited[TAB_SETTINGS]) {
-          SettingsView({ shownBridge: this.settingsBridge })
+          SettingsView({ shownBridge: this.settingsBridge, wideLayout: this.wideLayout })
             .width('100%').height('100%')
             .visibility(this.activeIndex === TAB_SETTINGS ? Visibility.Visible : Visibility.None)
             .transition(TransitionEffect.asymmetric(
@@ -174,6 +182,8 @@ struct MainPage {
       // 要不要给顶栏补白、要不要把 Dock 往下沉。取第一次非零值，偏差 2vp 内算「没避让」。
       .onAreaChange((_old: Area, cur: Area) => {
         SafeArea.calibrate(Number(cur.height));
+        const ui = this.getUIContext();
+        this.wideLayout = TunBoxGeometry.isWideWindow(ui.getWindowWidthBreakpoint(), ui.getWindowHeightBreakpoint());
       })
 
       // 底部悬浮导航栏（文档 §2.2，浮在内容之上，栏体完全透明）
@@ -189,6 +199,7 @@ struct MainPage {
           })
         }
         .width('100%')
+        .constraintSize({ maxWidth: TunBoxGeometry.dockMaxWidth + 68 })
         .padding({ left: 12, right: 12 })
         .align(Alignment.Bottom)
       } else {

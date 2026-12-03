@@ -197,13 +197,24 @@ export class RawProxyYaml {
  * 只在内存：不落盘 → 不新增明文凭据面；冷启动后未刷新过则自动退回解析链。
  */
 export class RawBodyCache {
+  private static readonly MAX_ENTRIES: number = 4;
   private static bodies: Map<string, string> = new Map<string, string>();
 
   static put(subscriptionId: string, body: string): void {
     if (subscriptionId.length === 0 || body.length === 0) {
       return;
     }
+    if (RawBodyCache.bodies.has(subscriptionId)) {
+      RawBodyCache.bodies.delete(subscriptionId);
+    }
     RawBodyCache.bodies.set(subscriptionId, body);
+    while (RawBodyCache.bodies.size > RawBodyCache.MAX_ENTRIES) {
+      const oldest = RawBodyCache.bodies.keys().next();
+      if (oldest.done || oldest.value === undefined) {
+        break;
+      }
+      RawBodyCache.bodies.delete(oldest.value);
+    }
   }
 
   static get(subscriptionId: string): string {

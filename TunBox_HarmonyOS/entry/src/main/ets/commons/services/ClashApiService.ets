@@ -200,6 +200,8 @@ export class ControllerProbe {
 }
 
 export class ClashApiService {
+  /** 上一次观察到的自动选路出口（Smart 的 per-site 摘要），用于触发出口 IP 重查。 */
+  private static lastDynamicExit: string = '';
   static readonly GROUP_TYPES: string[] = GROUP_TYPES;
   private apiPort: number = 9090;
   private secret: string = '';
@@ -662,14 +664,30 @@ export class ClashApiService {
       selectedPath.add(out.now);
       const child = table[out.now] as Record<string, Object>;
       const next = typeof child['now'] === 'string' ? child['now'] as string : '';
-      if (child['type'] === 'Smart' && (!Array.isArray(child['all']) || !(child['all'] as string[]).includes(next))) {
+      if (child['type'] === 'Smart') {
         out.dynamic = this.hasSmartCandidate(table, out.now, new Set<string>());
+        // Meow 的 Smart 组回报「最近一次真实拨号的成员」（per-site 自动选路没有
+        // 单一固定出口，这是最真实的摘要）。它是本组成员时就是当前出口，
+        // 主页/节点页据此显示，并用于触发出口 IP 重查。
+        if (next.length > 0 && Array.isArray(child['all'])
+          && (child['all'] as string[]).includes(next)) {
+          out.now = next;
+        }
         break;
       }
       out.now = next;
     }
     for (const leaf of out.leafMembers) {
       if (leaf === out.now) { out.nowIsLeaf = true; break; }
+    }
+    // Smart 自动选路换了出口 → 主页的出口 IP 必须重查，否则会停在旧节点
+    //（真机：主页香港 / 数据页新加坡）。只在值真的变化时 bump，避免刷屏。
+    if (out.dynamic && out.nowIsLeaf) {
+      if (ClashApiService.lastDynamicExit.length > 0 && ClashApiService.lastDynamicExit !== out.now) {
+        const ipRevision: number = AppStorage.get<number>('public_ip_revision') ?? 0;
+        AppStorage.setOrCreate('public_ip_revision', ipRevision + 1);
+      }
+      ClashApiService.lastDynamicExit = out.now;
     }
     AppLogger.info(TAG, `kernel selection: group="${out.group}" now="${out.now}" `
       + `nowIsLeaf=${out.nowIsLeaf} members=${out.members.length} leaves=${out.leafMembers.length}`);

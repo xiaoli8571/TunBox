@@ -51,8 +51,6 @@
  * profile.apiPort = this.apiPort;
  * profile.dnsPort = this.dnsPort;
  * profile.apiSecret = this.apiSecret;
- * profile.smartModelReady = this.isSmartModelReady();  // Model.bin 是否就绪
- *   （只查询手动安装事实；构建、测速和启动均不得自动安装或下载模型）
  * profile.geoipReady = this.isGeoipReady();
  * profile.ruleProviderFileReady = this.isRuleProviderReady();
  * // hosts 提前解析（与端口探测并行推进），来源只有 DoHResolver 共享快照这一处
@@ -81,6 +79,7 @@ import { TunBoxProfileBuilder, TunBoxProfileInput, TunBoxProfileResult, TunBoxGr
 import { ProfileRepository } from '../tunbox/ProfileRepository';
 import { AppLogger } from '../utils/AppLogger';
 import { BASE_MTU } from '../services/VpnRecoveryPolicy';
+import { coreBridge } from '../../core/CoreBridge';
 
 const TAG = 'RuntimeConfigBuilder';
 
@@ -152,8 +151,6 @@ export class RuntimeConfigProfile {
   /** controller secret（两种 mode 各自生成、各自独立）。 */
   apiSecret: string = '';
 
-  /** Model.bin 是否就绪（决定能否声明 type: smart 组）。 */
-  smartModelReady: boolean = false;
   /** GEOIP 数据是否就绪（缺失时内核启动会联网下载 MMDB 并卡死）。 */
   geoipReady: boolean = false;
   /** 去广告规则集文件是否已落盘（缺失时内核启动会联网下载并卡死）。 */
@@ -246,6 +243,7 @@ export class RuntimeConfigResult {
    * 要靠它去内核 `/proxies` 里找真实成员。空串 = YAML 里没有可用的策略组。
    */
   ruleGroupName: string = '';
+  leakProtectionGroupName: string = '';
   /**
    * `effectiveNodeName` 是否就是用户所选节点（见 `ConnectionTarget.matched`）。
    * 连接路径据此决定「能不能覆盖内核旧出口」「要不要回写偏好」。
@@ -378,8 +376,8 @@ export class RuntimeConfigBuilder {
    * **唯一的决策点**（审计 F5 / F6）。
    *
    * 运行决策只在这里做一次，两种 mode 共享。
-   * Smart 组来自最终 profile；模型按组的 uselightgbm 配置在启动前准备，
-   * 不由 App 模式或模型文件存在与否生成策略组。
+   * Smart 组随当前订阅的自动选择模式启用；Meow 在内核用真实连接更新评分，
+   * 不依赖 LightGBM 模型文件。
    *   · ruleProviderReady：**必须含 adRulesOn 闸门** —— 旧实现测速核漏了这个判断
    *     （只判「文件在不在」），于是「去广告开关关闭」时隧道不声明规则集、测速核
    *     却声明 → 两份 YAML 的规则集不一致（审计 F5）。
@@ -390,7 +388,7 @@ export class RuntimeConfigBuilder {
     const options = new RuntimeConfigOptions();
     const settings = profile.settings;
 
-    options.useSmart = settings.autoSelectMode === AutoSelectModes.AUTO && profile.smartModelReady
+    options.useSmart = settings.autoSelectMode === AutoSelectModes.AUTO
       && profile.profileId.length > 0
       && settings.preferredNodeSubscriptionId === profile.profileId;
 
@@ -531,9 +529,9 @@ export class RuntimeConfigBuilder {
     // 测速核是 headless 的延迟探测内核：不开 TUN（避免抢设备的 TUN 设备）。
     const tunEnabled = mode !== RuntimeConfigMode.TEST;
     // IPv6 双栈：**唯一**决策点就在这里。生产值来自 settings.ipv6Enabled（设置页开关，
-    // 默认开）；缺失/脏值按「开」处理，与 AppSettings.fromJson 的口径一致。
+    // 默认关）；缺失/脏值按「关」处理，与 AppSettings.fromJson 的口径一致。
     // 生成器只收这一个布尔，不再自己读设置 —— 隧道与测速核共用同一决策结果。
-    const ipv6Enabled: boolean = profile.settings.ipv6Enabled !== false;
+    const ipv6Enabled: boolean = profile.settings.ipv6Enabled === true;
 
     const yaml = ClashConfigGenerator.generate(
       profileBacked ? overlayNode : node, profileBacked ? [overlayNode] : profile.nodes, profile.settings,
@@ -573,7 +571,8 @@ export class RuntimeConfigBuilder {
       input.profilesDir = ProfileRepository.dir();
       input.overlayYaml = yaml;
       input.overrideYaml = effectiveOverride;
-      input.dnsOverrideEnabled = profile.settings.dnsOverrideEnabled !== false;
+      input.dnsOverrideEnabled = profile.settings.dnsOverrideEnabled === true;
+      input.dnsLeakProtectionEnabled = tunEnabled && profile.settings.dnsLeakProtectionEnabled;
       input.tunEnabled = tunEnabled;
       input.ipv6Enabled = ipv6Enabled;
       input.mtu = BASE_MTU;
@@ -644,6 +643,15 @@ export class RuntimeConfigBuilder {
     result.smartGroupName = builtProfile !== null ? builtProfile.smartGroupName : '';
     result.ruleGroupName = builtProfile !== null && builtProfile.smartParentGroupName.length > 0
       ? builtProfile.smartParentGroupName : resolvedPin.groupName;
+    const dnsProtection = tunEnabled && profile.settings.dnsLeakProtectionEnabled;
+    const webRtcProtection = tunEnabled && profile.settings.webRtcLeakProtectionEnabled;
+    if (dnsProtection || webRtcProtection) {
+      const raw = builtProfile === null ? await coreBridge.decodeYaml(finalYaml)
+        : JSON.parse(finalYaml) as Record<string, Object>;
+      result.leakProtectionGroupName = TunBoxProfileBuilder.applyLeakProtection(raw, dnsProtection,
+        webRtcProtection, profile.settings.proxyMode, profile.dnsPort, result.smartGroupName);
+      finalYaml = JSON.stringify(raw);
+    }
     result.yaml = finalYaml;
     result.pinMatched = resolvedPin.matched;
     // provider-only 订阅的组在文本里只有内部占位 outbound（__tunbox_overlay__），

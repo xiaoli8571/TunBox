@@ -42,9 +42,10 @@ import { TaskProgressUpdater } from './TaskProgressUpdater';
 import { TunnelAuthorityState, resolveAuthority, parseExtensionStatus, ExtensionStatusView, deriveUiPhase } from './TunnelAuthority';
 import {
   MAX_STATE_FILE_BYTES,
-  SyncReadResult, clearPrivateArtifacts, heartbeatAgeFromText, parseHeartbeatTimestamp, testConfigFileName
+  SyncReadResult, clearPrivateArtifacts, heartbeatAgeFromText, parseHeartbeatTimestamp, testConfigFileName,
+  tunnelSessionConfigPath, tunnelReloadConfigPath
 } from './RuntimeFilePolicy';
-import { chmodPrivate, ensurePrivateDir, privateFs, removeTestConfigs } from './PrivateFileStore';
+import { chmodPrivate, ensurePrivateDir, privateFs, removeTestConfigs, removeTunnelSessionConfigs } from './PrivateFileStore';
 import { ConnState } from './connection/ConnState';
 import { ConnectionStateMachine } from './connection/ConnectionStateMachine';
 import { ConnectionAttempt, ConnectionAttemptClock } from './connection/ConnectionAttempt';
@@ -201,6 +202,7 @@ class RuntimeEndpoint {
   public mixedPort: number = 0;
   public dnsPort: number = 0;
   public mode: string = '';
+  public leakProtectionGroupName: string = '';
 }
 /** 测速内核停扩展的重试次数与间隔：停失败必须重试，或至少让下次启动能正确重建 */
 const TEST_CORE_STOP_ATTEMPTS = 2;
@@ -420,8 +422,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    */
   private lastProxyHostFailed: string[] = [];
   private lastGeoipReady: boolean = false;
-  /** 上次连接是否启用了内核 smart 组（热重载复用同一决策，避免两次生成不一致） */
-  private lastSmartModelReady: boolean = false;
   /** 去广告规则集文件是否已就绪（事实位；是否声明由 builder 统一决策）。 */
   private lastRuleProviderFileReady: boolean = false;
   /**
@@ -882,10 +882,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
           }
           const out = new RuntimeEndpoint();
           out.apiPort = apiPort;
-          const modeRaw = map['mode'];
-          if (modeRaw === 'rule' || modeRaw === 'global' || modeRaw === 'direct') {
-            out.mode = modeRaw as string;
-          }
+          out.leakProtectionGroupName = TunBoxProfileBuilder.leakProtectionGroup(map);
+          out.mode = TunBoxProfileBuilder.protectedProxyMode(map, out.leakProtectionGroupName);
           const mixedRaw = map['mixed-port'];
           const mixedNum = typeof mixedRaw === 'number' ? mixedRaw
             : (typeof mixedRaw === 'string' ? Number(mixedRaw) : 0);
@@ -943,7 +941,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
     const seq = this.connectSeq;
     try {
-      const configFile = `${this.context.cacheDir}/${CONFIG_FILE}`;
+      const sessionFile = tunnelSessionConfigPath(this.context.cacheDir, snapshot.sessionGeneration);
+      const configFile = sessionFile.length > 0 && privateFs.exists(sessionFile)
+        ? sessionFile : `${this.context.cacheDir}/${CONFIG_FILE}`;
       let raw = await privateFs.readCappedAsync(configFile, 4096);
       if (!raw.ok) {
         return false;
@@ -970,6 +970,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       }
       this.apiPort = port;
       if (endpoint.mode.length > 0) { this.runtimeProxyMode = endpoint.mode; }
+      this.leakProtectionGroupName = endpoint.leakProtectionGroupName;
       if (endpoint.mixedPort > 0) { this.mixedPort = endpoint.mixedPort; }
       if (endpoint.dnsPort > 0) { this.dnsPort = endpoint.dnsPort; }
       this.apiSecret = secret;
@@ -1018,6 +1019,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private restarting: boolean = false;
   private restartRevision: number = 0;
   private runtimeProxyMode: string = '';
+  private leakProtectionGroupName: string = '';
   private pendingProxyMode: string = '';
 
   isRestarting(): boolean { return this.restarting; }
@@ -1036,7 +1038,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private smartAvailability: Map<string, boolean> = new Map<string, boolean>();
 
   async smartAvailableFor(subId: string, subs: SubscriptionService): Promise<boolean> {
-    if (!this.isSmartModelAvailable() || subId.length === 0) { return false; }
+    if (subId.length === 0) { return false; }
     if (ProfileRepository.exists(subId)) {
       const key = subId + ':' + ProfileRepository.revisionOf(subId);
       const cached = this.smartAvailability.get(key);
@@ -1054,7 +1056,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   }
 
   async selectSmartSubscription(subId: string, subs: SubscriptionService): Promise<boolean> {
-    if (!await this.smartAvailableFor(subId, subs)) { throw new Error('请先更新 Smart 模型，并确认本订阅有可用节点'); }
+    if (!await this.smartAvailableFor(subId, subs)) { throw new Error('当前订阅没有可用于 Smart 自动选择的节点'); }
     if (ProfileRepository.currentId() !== subId) { await ProfileRepository.setCurrent(subId); }
     const target = subs.nodesOf(subId).find((node: ProxyNode): boolean =>
       node.name !== 'DIRECT' && node.name !== 'REJECT') ?? new ProxyNode();
@@ -1205,19 +1207,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     } catch (e) {
       throw new Error(`配置校验未通过：最终配置未通过内核检查（${AppLogger.errText(e)}）。已保留原配置`);
     }
-    // 检查最终合并后的策略（包括 profile override），三种执行面共用。
-    // Smart 的 LightGBM 是可选项；不根据旧 App AUTO 或模型存在来改写策略。
-    const config = await coreBridge.decodeYaml(candidate);
-    const groups = config['proxy-groups'] as Record<string, Object>[];
-    if (Array.isArray(groups) && groups.some((group: Record<string, Object>): boolean => {
-      const enabled = group['uselightgbm'];
-      // 原生 group decoder 也接受非零整数布尔；字符串由上面的内核校验拒绝。
-      return group['type'] === 'smart' && (enabled === true || (typeof enabled === 'number' && enabled !== 0));
-    })) {
-      if (!this.isSmartModelAvailable()) {
-        throw new Error('Smart 分组需要模型，请先到设置手动更新 Smart 选点模型；下载失败时请先使用普通节点启动代理，再次更新。已保留原配置');
-      }
-    }
     return candidate;
   }
 
@@ -1259,7 +1248,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    * 原子性：先写 `${target}.tmp` 再同目录 rename（rename 在 POSIX 语义下原子），
    * 任何时刻磁盘上都有一份完整文件；写完再收权限 0600（含 API secret 与节点口令）。
    *
-   * @param staged 扩展实际加载的暂存文件（保留不删：扩展后续可能再读它）
+   * @param staged 扩展实际加载的会话文件（保留供同会话恢复，不用作热更候选）
    * @param target 正式配置路径（下一轮冷启动 / 热重载的基准）
    * @param content 已过写盘闸门的配置文本（不回读暂存文件，避免并发改写）
    */
@@ -1282,9 +1271,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   }
 
   /**
-   * 暂存配置（`.next`）提升为正式 `mihomo_config.yaml` 后，把启动参数回退文件与
-   * Preferences 里的分流快照路径同步为正式路径：避免系统在无 want 参数下重启扩展时，
-   * 扩展按 mtime 选出 `mihomo_config.yaml` 却与快照里的 `.next` 路径不匹配而被拒。
+   * 冷启动验收后刷新分流回退快照，继续绑定本次会话文件。
+   * 无 want 重启时仍可按持久化代次读取同一份配置与路由参数。
    */
   private syncPromotedStartParams(configPath: string, mode: string, needsReview: boolean,
     packagesJson: string): void {
@@ -1358,8 +1346,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     const seq = this.connectSeq;
     const generation = this.sessionGeneration;
     let receipt: HotProfileApplyEvidence | null = null;
+    let stagedPath: string = '';
     try {
       const settings: AppSettings = await SettingsService.load();
+      if (this.leakProtectionGroupName.length > 0 || settings.dnsLeakProtectionEnabled
+        || settings.webRtcLeakProtectionEnabled) {
+        settings.proxyMode = this.currentProxyMode(settings.proxyMode);
+      }
       let target = node;
       const requestedProfile = ProfileRepository.currentId();
       if (requestedProfile.length > 0 && requestedProfile !== this.appliedProfileId) {
@@ -1390,7 +1383,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       hotPorts.mixedPort = this.mixedPort;
       hotPorts.dnsPort = this.dnsPort;
       const hotProfile = await this.hydrateAndBuildProfile(subs, settings, target.name, hotPorts, this.apiSecret,
-        this.lastProxyHosts, this.lastSmartModelReady, this.lastGeoipReady, ruleProviderFileReady);
+        this.lastProxyHosts, this.lastGeoipReady, ruleProviderFileReady);
       const submittedId = this.pendingProfileId;
       const submittedRevision = this.pendingProfileRevision;
       receipt = new HotProfileApplyEvidence();
@@ -1438,14 +1431,16 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       const safeYaml = await this.prepareConfigYaml(yaml, 'hot-reload');
       if (!profileCurrent()) { return false; }
       const configPath = `${this.context.cacheDir}/${CONFIG_FILE}`;
+      const sessionPath = tunnelSessionConfigPath(this.context.cacheDir, generation);
+      if (sessionPath.length === 0) { return false; }
       const lastGoodPath = `${this.context.cacheDir}/${LAST_GOOD_CONFIG_FILE}`;
-      const rollbackPath = privateFs.exists(lastGoodPath) ? lastGoodPath : configPath;
+      const rollbackPath = privateFs.exists(sessionPath) ? sessionPath
+        : (privateFs.exists(lastGoodPath) ? lastGoodPath : configPath);
       ensurePrivateDir(this.context.cacheDir);
-      // 两步落盘（对齐 FlClash：临时文件 → 内核校验 → 成功才替换）：
-      // 先把新配置写成 .next 暂存文件，让内核加载校验；只有内核接受才原子替换正式配置。
-      // 内核拒载时磁盘上那份「上次能用的配置」保持原样 —— 否则一次坏规则就是重启即整份拒载。
-      const stagedPath = `${configPath}.next`;
+      // 热更专用候选：未验收前，扩展始终能读取本会话上一份配置。
+      stagedPath = tunnelReloadConfigPath(sessionPath);
       privateFs.writePrivate(stagedPath, safeYaml);
+      chmodPrivate(stagedPath, 0o600);
       const hadConfirmedTunnel = this.isRuleSessionCurrent(this.tunnelProfileSeq, this.tunnelProfileGeneration);
       const priorConfigSeq = this.kernelConfigSeqValue;
       this.hotProfileApply = receipt;
@@ -1456,11 +1451,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         return false;
       }
       if (!reloaded) {
-        try {
-          fs.unlinkSync(stagedPath);
-        } catch (cleanupError) {
-          // 暂存文件已不存在属正常
-        }
         // HTTP 超时也会返回 false，不能据此宣称内核一定没有应用。
         AppLogger.warn(TAG, `[hot-reload] candidate not confirmed; accepted file kept (${reason})`);
         return false;
@@ -1472,9 +1462,20 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         ? await this.api.selectSmartInGroup(entryGroup, smartName, current)
         : (useProfileDefault || await this.api.selectNode(hotEffectiveName, manualGroup, current));
       if (!profileCurrent()) { return false; }
-      if (!pinned) {
-        const knownPrevious = hadConfirmedTunnel && rollbackPath === lastGoodPath
-          && this.hasKnownLastGoodConfig(lastGoodPath, priorConfigSeq);
+      let promoted = false;
+      if (pinned) {
+        try {
+          // 这是同一会话唯一的恢复来源。原子替换前仍可读旧配置。
+          fs.renameSync(stagedPath, sessionPath);
+          stagedPath = '';
+          promoted = true;
+        } catch (promoteError) {
+          AppLogger.warn(TAG, `[hot-reload] recovery config promotion failed: ${AppLogger.errText(promoteError)}`);
+        }
+      }
+      if (!promoted) {
+        const knownPrevious = hadConfirmedTunnel && (rollbackPath === sessionPath || rollbackPath === lastGoodPath)
+          && this.hasKnownLastGoodConfig(rollbackPath, priorConfigSeq);
         const restored = await this.api.reloadFromPath(rollbackPath);
         // 回滚成功同样是「内核换了一份配置」（暂存配置已被它加载过，各组选择已重置）。
         if (!profileCurrent()) { return false; }
@@ -1487,6 +1488,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
             selectionRestored = await this.api.selectNode(previousTarget !== null ? previousTarget.nodeName : previousName,
               previousGroup, current);
           }
+          if (selectionRestored && this.leakProtectionGroupName.length > 0) {
+            await this.syncLeakProtectionExit(this.leakProtectionGroupName,
+              previousTarget !== null ? previousTarget.nodeName : previousName, profileCurrent);
+          }
           if (knownPrevious && selectionRestored && profileCurrent()) {
             this.lastGoodConfigSeq = this.kernelConfigSeqValue;
             this.tunnelProfileSeq = seq;
@@ -1494,18 +1499,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
             receipt.rolledBack = true;
           }
         }
-        AppLogger.warn(TAG, `[hot-reload] selection failed; rollback config=${restored} selection=${selectionRestored}`);
+        AppLogger.warn(TAG, `[hot-reload] selection or recovery promotion failed; rollback config=${restored} selection=${selectionRestored}`);
         return false;
       }
       this.confirmProfileApplied('hot-reload');
       if (!this.hasAppliedProfileRevision(submittedId, submittedRevision)) { this.tunnelProfileSeq = -1; }
-      // 内核已接受暂存配置 → 原子替换正式配置（同目录 rename）。
-      // 即便这一步失败，内核已按暂存文件生效，本轮功能不受影响，只是下次连接会重写。
-      try {
-        fs.renameSync(stagedPath, configPath);
-      } catch (promoteError) {
-        AppLogger.warn(TAG, `[hot-reload] staged config accepted but promote failed: ${AppLogger.errText(promoteError)}`);
-      }
+      // 兼容正式路径的读取者；恢复不依赖这份副本写入成功。
+      this.acceptStagedConfig(sessionPath, configPath, safeYaml);
       // 隧道配置已按当前节点集重写 → 登记新指纹（测速前的过期判定用）
       this.tunnelConfigFingerprint = SubscriptionService.nodeSetFingerprint(subs.nodes);
       this.lastRuleProviderFileReady = ruleProviderFileReady;
@@ -1520,6 +1520,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
           this.kernelSelection.clear(); // provider 默认入口被接受，但尚未确认具体出口。
         }
       }
+      this.leakProtectionGroupName = hotBuilt.leakProtectionGroupName;
+      if (this.leakProtectionGroupName.length > 0) {
+        const selected = smartName.length === 0 ? await this.api.readKernelSelection(manualGroup) : null;
+        const protectedExit = smartName.length > 0 ? smartName : (selected === null ? '' : selected.now);
+        await this.syncLeakProtectionExit(this.leakProtectionGroupName, protectedExit, profileCurrent);
+        if (!profileCurrent()) { return false; }
+      }
       this.snapshotLastGoodConfig(safeYaml);
       await this.updateSessionSnapshot(generation, true, 'connected', this.lastNodeName, this.startedAt);
       if (!current()) { return false; }
@@ -1532,6 +1539,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       AppLogger.warn(TAG, `[hot-reload] exception: ${AppLogger.errText(e)} (${reason})`);
       return false;
     } finally {
+      if (stagedPath.length > 0) {
+        try { fs.unlinkSync(stagedPath); } catch (e) { /* candidate already gone */ }
+      }
       this.reloading = false;
     }
   }
@@ -1559,6 +1569,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // another exit). Only a confirmed current leaf may become the Home name.
       const selection = await this.api.readKernelSelection(this.kernelSelection.groupName());
       if (!current() || selection === null || (!selection.nowIsLeaf || selection.now !== nodeName)) { return false; }
+      if (this.leakProtectionGroupName.length > 0) {
+        await this.syncLeakProtectionExit(this.leakProtectionGroupName, nodeName, current);
+        if (!current()) { return false; }
+      }
       this.lastNode = node;
       this.lastNodeName = nodeName;
       await this.refreshExitFromKernel(selection.group);
@@ -1613,6 +1627,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       throw new Error('分组选择未能确认：' + groupName + ' -> ' + memberName);
     }
     CoreCatalogService.noteGroupSelection(profileId, groupName, memberName);
+    if (this.leakProtectionGroupName.length > 0 && groupName !== this.leakProtectionGroupName) {
+      await this.refreshExitFromKernel();
+    }
     this.notify();
     AppLogger.info(TAG, 'group member selected: ' + groupName + ' -> ' + memberName
       + ' (profile=' + profileId + ')');
@@ -2476,11 +2493,11 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       AppLogger.info(TAG, `[failover] disabled by settings; skip (${trigger})`);
       return false;
     }
-    if (settings.autoSelectMode !== AutoSelectModes.AUTO || !this.isSmartModelAvailable()) {
+    if (settings.autoSelectMode !== AutoSelectModes.AUTO) {
       AppLogger.info(TAG, `[failover] autoSelectMode=manual (用户固定节点); skip (${trigger})`);
       return false;
     }
-    if (this.isSmartModelAvailable() && settings.preferredNodeSubscriptionId === this.appliedProfile()) {
+    if (settings.preferredNodeSubscriptionId === this.appliedProfile()) {
       return false;
     }
     if (this.state === ConnState.CONNECTING) {
@@ -2647,7 +2664,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     const peeked = SettingsService.peek();
     // Smart 保存的 preferredNode 只是启动候选，不能把它显示成用户的手动选择。
     // 未取得当前配置的在线出口时先展示已保存的选择意图；在线真出口仍由上面的分支优先返回。
-    if (autoSelectMode === AutoSelectModes.AUTO && this.isSmartModelAvailable() && peeked !== null
+    if (autoSelectMode === AutoSelectModes.AUTO && peeked !== null
       && peeked.preferredNodeSubscriptionId === ProfileRepository.currentId()) {
       return ClashConfigGenerator.SMART_GROUP_NAME;
     }
@@ -2687,18 +2704,37 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       return;
     }
     const profileId = ProfileRepository.currentId();
+    const seq = this.connectSeq;
+    const generation = this.sessionGeneration;
+    const current = (): boolean => this.isRuleSessionCurrent(seq, generation)
+      && profileId === ProfileRepository.currentId() && profileId === this.appliedProfile();
     try {
-      const changed: ConnectionTarget | null =
-        await this.kernelSelection.syncFromKernel(this.api, groupName.length > 0 ? groupName : this.kernelSelection.groupName(),
-          profileId, (): boolean => this.state === ConnState.CONNECTED
-            && profileId === ProfileRepository.currentId() && profileId === this.appliedProfile());
-      if (changed === null) { return; }
+      const changed = await this.kernelSelection.syncFromKernel(this.api,
+        groupName.length > 0 ? groupName : this.kernelSelection.groupName(), profileId, current);
+      if (changed === null || !current()) { return; }
+      await this.syncLeakProtectionExit(this.leakProtectionGroupName, changed.nodeName, current);
+      if (!current()) { return; }
       this.lastNodeName = changed.nodeName;
       AppLogger.info(TAG, `exit changed on kernel: ${changed.label()}`);
       ConnectionEvents.emit(ConnEvent.exit(changed.groupName, changed.nodeName));
       await this.selfHealPreferredNode(changed.nodeName, [], '');
     } catch (e) {
       AppLogger.warn(TAG, `refresh exit from kernel failed: ${AppLogger.errText(e)}`);
+    }
+  }
+
+  /** 让保护组跟随已确认的出口；没有获准的出口时保持 REJECT。 */
+  private async syncLeakProtectionExit(group: string, nodeName: string,
+    current: () => boolean): Promise<void> {
+    if (group.length === 0 || !current()) { return; }
+    const selection = await this.api.readKernelSelection(group);
+    if (!current()) { return; }
+    const member = selection !== null && selection.group === group && selection.members.includes(nodeName)
+      ? nodeName : 'REJECT';
+    if (!await this.api.applyGroupSelection(group, member) && current()) {
+      // 例如 provider 恰好移除了节点；不允许回落到其他代理或 DIRECT。
+      if (member !== 'REJECT') { await this.api.applyGroupSelection(group, 'REJECT'); }
+      AppLogger.warn(TAG, '防泄露出口未能切换至本次选择');
     }
   }
 
@@ -3648,7 +3684,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 唯一配置生成入口：测速核与隧道共用同一份事实与同一处决策，
       // 选中的节点也一致（审计 F6：旧实现测速核写死 subs.nodes[0]）。
       const testProfile = await this.hydrateAndBuildProfile(subs, settings, this.lastNodeName, testPorts,
-        this.testCoreSecret, hosts, this.isSmartModelReady(), this.isGeoipReady(), this.isRuleProviderReady());
+        this.testCoreSecret, hosts, this.isGeoipReady(), this.isRuleProviderReady());
       const testBuilt = await RuntimeConfigBuilder.buildRuntimeConfig(testProfile, RuntimeConfigMode.TEST);
       if (!this.isCurrentTestCoreLaunch(generation, seq)) { return false; }
       const yaml = testBuilt.yaml;
@@ -4054,25 +4090,25 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     const subs = SubscriptionService.instance();
     const hosts: Record<string, string> = {};
     const profile = await this.hydrateAndBuildProfile(subs, settings, '', ports, secret, hosts,
-      this.isSmartModelReady(), this.isGeoipReady(), this.isRuleProviderReady(), profileId);
+      this.isGeoipReady(), this.isRuleProviderReady(), profileId);
     const result = await RuntimeConfigBuilder.buildRuntimeConfig(profile, RuntimeConfigMode.TEST);
     return this.prepareConfigYaml(result.yaml, 'isolated-test');
   }
 
   private async hydrateAndBuildProfile(subs: SubscriptionService, settings: AppSettings,
     selectedNodeName: string, ports: RuntimePorts, secret: string,
-    proxyHosts: Record<string, string>, smartModelReady: boolean,
+    proxyHosts: Record<string, string>,
     geoipReady: boolean, ruleProviderFileReady: boolean, isolatedProfileId: string = ''): Promise<RuntimeConfigProfile> {
     // 冷启动时凭据引导在后台跑（列表先上屏）；这里把它等齐再生成配置 ——
     // 生成配置/测速是唯一真正需要凭据的入口。
     await subs.ensureCredentials();
     await this.hydrateNodeCredentials(subs);
     return this.buildRuntimeProfile(subs, settings, selectedNodeName, ports, secret,
-      proxyHosts, smartModelReady, geoipReady, ruleProviderFileReady, isolatedProfileId);
+      proxyHosts, geoipReady, ruleProviderFileReady, isolatedProfileId);
   }
   private async buildRuntimeProfile(subs: SubscriptionService, settings: AppSettings,
     selectedNodeName: string, ports: RuntimePorts, secret: string,
-    proxyHosts: Record<string, string>, smartModelReady: boolean,
+    proxyHosts: Record<string, string>,
     geoipReady: boolean, ruleProviderFileReady: boolean, isolatedProfileId: string = ''): Promise<RuntimeConfigProfile> {
     const profile = new RuntimeConfigProfile();
     profile.nodes = isolatedProfileId.length > 0 ? subs.nodesOf(isolatedProfileId) : subs.nodes;
@@ -4089,7 +4125,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     profile.apiPort = ports.apiPort;
     profile.dnsPort = ports.dnsPort;
     profile.apiSecret = secret;
-    profile.smartModelReady = smartModelReady;
     profile.geoipReady = geoipReady;
     profile.ruleProviderFileReady = ruleProviderFileReady;
     profile.proxyHosts = proxyHosts;
@@ -4426,6 +4461,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       } else {
         AppLogger.info(TAG, 'no live tunnel to tear down; skip 400ms extension-exit grace');
       }
+      removeTunnelSessionConfigs(this.context.cacheDir, intentGeneration - 1);
       tPrep = Date.now() - connectT0;
 
       // geoip.metadb 缺失/损坏时降级生成（不含 GEOIP 规则、不含 dns.fallback）,
@@ -4532,9 +4568,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         return false;
       }
       tPrelaunch = Date.now() - connectT0;
-      // Smart 由订阅最终策略声明；prepareConfigYaml 按实际 uselightgbm
-      // 只查询手动安装状态；启动过程绝不补盘或下载模型。
-      const smartReady = this.isSmartModelReady();
+      // Meow Smart 由最终订阅策略启用，在真实连接中学习，不依赖模型文件。
       const configGenT0 = Date.now();
       // 凭据回填收敛在 hydrateAndBuildProfile（生成配置的唯一入口）。
       // 唯一配置生成入口：隧道与测速核共用同一份事实与同一处决策。
@@ -4543,7 +4577,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       tunnelPorts.mixedPort = this.mixedPort;
       tunnelPorts.dnsPort = this.dnsPort;
       const tunnelProfile = await this.hydrateAndBuildProfile(subs, settings, target.name, tunnelPorts, this.apiSecret,
-        proxyHosts, smartReady, geoipReady, ruleProviderFileReady);
+        proxyHosts, geoipReady, ruleProviderFileReady);
       const built = await RuntimeConfigBuilder.buildRuntimeConfig(tunnelProfile, RuntimeConfigMode.TUNNEL);
       // 配置构建含 DoH 刷新/合并/校验，是连接中最长的一步之一：用户可能已停止，
       // 或订阅已被刷新（revision 变了）—— 旧事务不得把旧配置推到内核上。
@@ -4592,7 +4626,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 这里**不再**用入参域名表覆盖 —— 用域名表会把「故意没查的短 TTL 域名」
       // 误报成解析失败（假 dns_unresolved）。
       this.lastGeoipReady = geoipReady;
-      this.lastSmartModelReady = smartReady;
       this.lastRuleProviderFileReady = ruleProviderFileReady;
       const configPath = `${this.context.cacheDir}/${CONFIG_FILE}`;
       // 含 API secret 与节点口令：最小权限目录(0700) + 文件(0600)，fd 由 writePrivate 兜底关闭
@@ -4603,7 +4636,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 这样「拿最后一份能用的配置去赌」的窗口消失：拒载时正式配置一个字节都没动。
       // 写盘前闸门（C23）仍在前面：内核对 yaml 重复键是整份拒载，能拦就早拦，
       // 不通过 → 不写任何文件、直接中止本次连接并给可行动提示。
-      const stagedConfigPath = `${configPath}.next`;
+      const stagedConfigPath = tunnelSessionConfigPath(this.context.cacheDir, intentGeneration);
+      if (stagedConfigPath.length === 0) { throw new Error('缺少 VPN 会话配置代次'); }
       // 闸门产物（可能已按受控降级修过）留在变量里：内核确认接受后要原样提升为正式配置，
       // 重新读盘既多一次 IO 也可能读到被并发改写的版本。
       const preparedConfig = await this.prepareConfigYaml(yaml, 'main');
@@ -4612,6 +4646,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         return false;
       }
       privateFs.writePrivate(stagedConfigPath, preparedConfig);
+      chmodPrivate(stagedConfigPath, 0o600);
       AppLogger.info(TAG, `config staged: ${stagedConfigPath} (${yaml.length} bytes)`);
       this.clearStartError();
       // want 可能被系统丢弃（新装首连授权弹窗链路，真机实证 2026-09-19）——
@@ -4898,7 +4933,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         finalNodeName = built.smartGroupName;
         AppLogger.info(TAG, `smart selected: group="${built.smartGroupName}" parent="${startupGroupName}"`);
       }
-      const explicitPick: boolean = (settings.autoSelectMode !== AutoSelectModes.AUTO || !this.isSmartModelAvailable())
+      const explicitPick: boolean = settings.autoSelectMode !== AutoSelectModes.AUTO
         && !target.id.startsWith('profile:');
       const profileDefault: boolean = target.id.startsWith('profile:');
       if (!pinned && (explicitPick || profileDefault)) {
@@ -5101,6 +5136,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
       // 连接成功事件会同步通知数据页；必须先把 App HTTP 请求接入 mixed-port 并探测就绪，
       // 否则订阅方在事件回调里立刻查询出口 IP 时，usingProxy 会是 false，绕过代理。
+      if (built.leakProtectionGroupName.length > 0) {
+        await this.syncLeakProtectionExit(built.leakProtectionGroupName, finalNodeName, selectionCurrent);
+      }
       await this.activateAppHttpProxy('connect');
       if (!attempt.checkpoint(this.attempts.currentGeneration()) || seq !== this.connectSeq
         || this.disconnectRequested || !await this.isCurrentSession(intentGeneration)) {
@@ -5109,6 +5147,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       }
       this.runtimeProxyMode = settings.proxyMode;
       this.startedAt = Date.now();
+      this.leakProtectionGroupName = built.leakProtectionGroupName;
       this.recoveryAttempts = 0;
       this.automaticRecoveryActive = false;
       this.clearStartError(false); // 连接成功，清掉启动标记文件（保留扩展刚发布的权威状态 vpn_status.json）
@@ -5118,7 +5157,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       this.acceptStagedConfig(stagedConfigPath, configPath, preparedConfig);
       // 本次配置已被内核接受并真的连上 → 留作 last-good，供未来拒载时回滚。
       this.snapshotLastGoodConfig(preparedConfig);
-      this.syncPromotedStartParams(configPath, appRouting.mode, appRouting.needsReview, packagesJson);
+      this.syncPromotedStartParams(stagedConfigPath, appRouting.mode, appRouting.needsReview, packagesJson);
       // 重连成功 → 取消挂起的退避定时器并复位尝试计数（禁止重连风暴）
       this.reconnectManager().resetAttempts();
       this.reconnectManager().cancel('connected');
@@ -5353,23 +5392,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return GeoAssetManager.isGeoipReady(this.context);
   }
 
-  private isSmartModelReady(): boolean {
-    return GeoAssetManager.isSmartModelReady(this.context);
-  }
-
-  isSmartModelAvailable(): boolean {
-    return this.isSmartModelReady();
-  }
-
-  isSmartModelDownloading(): boolean {
-    return this.geoAssets.smartModelDownloading;
-  }
-
-  private async downloadSmartModelAsset(source: string): Promise<boolean> {
-    return this.geoAssets.downloadSmartModelAsset(this.context, source, this.assetTransport);
-  }
-
-
   private isRuleProviderReady(): boolean {
     return GeoAssetManager.isRuleProviderReady(this.context);
   }
@@ -5415,11 +5437,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     let ok = false;
     if (id === 'geoip') {
       ok = await this.downloadGeoipAsset(source);
-    } else if (id === 'model') {
-      if (this.geoAssets.smartModelDownloading) {
-        return '模型正在更新，请稍候再看状态';
-      }
-      ok = await this.downloadSmartModelAsset(source);
     } else if (id === 'ruleset') {
       ok = await this.downloadRuleProviderAsset(source);
     } else {
@@ -5428,17 +5445,11 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     if (ok && id === 'ruleset' && this.isRuleSessionCurrent(seq, generation)) {
       await this.applyRulesChanged('ruleset-updated');
     }
-    if (ok && id === 'model') {
-      const modelSeq = AppStorage.get<number>('smart_model_seq');
-      AppStorage.setOrCreate<number>('smart_model_seq', (modelSeq ?? 0) + 1);
-    }
-    return ok ? '' : (id === 'model'
-      ? '模型下载失败，请先使用普通节点启动代理，再点击更新重试'
-      : '全部下载源均失败，请稍后重试或切换下载源');
+    return ok ? '' : '全部下载源均失败，请稍后重试或切换下载源';
   }
 
   /**
-   * 删除可按需重下的资产（仅 Smart 选点模型与去广告规则集）。
+   * 删除可按需重下的资产（去广告规则集）。
    * @returns '' = 成功；非空 = 用户可读的失败原因
    */
   deleteGeoAsset(id: string): string {
@@ -5446,15 +5457,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       return '应用尚未初始化完成';
     }
     try {
-      if (id === 'model') {
-        if (this.state !== ConnState.DISCONNECTED) { return '删除模型前请先断开代理'; }
-        if (this.geoAssets.smartModelDownloading) { return '模型正在更新，请稍后再删除'; }
-        GeoAssetManager.deleteModel(this.context);
-        const modelSeq = AppStorage.get<number>('smart_model_seq');
-        AppStorage.setOrCreate<number>('smart_model_seq', (modelSeq === undefined ? 0 : modelSeq) + 1);
-        AppLogger.info(TAG, 'smart model deleted; auto-select entry hidden');
-        return '';
-      }
       if (id === 'ruleset') {
         GeoAssetManager.deleteRuleset(this.context);
         this.lastRuleProviderFileReady = false;
@@ -5481,6 +5483,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    *        隧道拆除本身不受影响，始终照常执行。
    */
   private async disconnectInternal(expectedGeneration: number = 0, preserveIntent: boolean = false): Promise<void> {
+    const retiredGeneration = expectedGeneration > 0 ? expectedGeneration : this.sessionGeneration;
     this.invalidateStateProbeCache();
     this.stopMonitors();
     TaskProgressUpdater.setSessionStartedAt(0);
@@ -5526,6 +5529,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     // 逐文件独立容错: 任一文件不存在或删除失败都不阻断其余文件。
     const removed = clearPrivateArtifacts(this.context.cacheDir, privateFs)
       .concat(removeTestConfigs(this.context.cacheDir));
+    if (!preserveIntent) { removed.push(...removeTunnelSessionConfigs(this.context.cacheDir, retiredGeneration)); }
     this.apiSecret = '';
     AppLogger.info(TAG, `runtime artifacts cleared: ${removed.join(',')}`);
   }

@@ -218,6 +218,33 @@ export function isEligible(c: NodeCandidate, nowMs: number, opts?: SelectorOptio
   return c.consecutiveFailures < o.failThreshold;
 }
 
+export interface SmartSelectorNativeBackend {
+  smartScoreOf(candidateJson: string, nowMs: number, optsJson: string): number;
+  smartRankNodes(listJson: string, nowMs: number, optsJson: string): string;
+  smartNextBestNode(curJson: string, listJson: string, nowMs: number, optsJson: string): string;
+  smartFailoverAllowed(curJson: string, consecutiveFailures: number, nowMs: number, optsJson: string): boolean;
+  smartMarkSuccess(candidateJson: string, nowMs: number): string;
+  smartMarkFailure(candidateJson: string, nowMs: number, optsJson: string): string;
+}
+
+let smartNativeBackend: SmartSelectorNativeBackend | null = null;
+
+export function setSmartSelectorNativeBackend(backend: SmartSelectorNativeBackend | null): void {
+  smartNativeBackend = backend;
+}
+
+function candidateFromRecord(rec: Record<string, Object>): NodeCandidate {
+  const n = new NodeCandidate();
+  n.name = typeof rec['name'] === 'string' ? rec['name'] as string : '';
+  n.latency = typeof rec['latency'] === 'number' ? rec['latency'] as number : LATENCY_UNTESTED;
+  n.consecutiveFailures = typeof rec['consecutiveFailures'] === 'number' ? rec['consecutiveFailures'] as number : 0;
+  n.recentSuccessRate = typeof rec['recentSuccessRate'] === 'number' ? rec['recentSuccessRate'] as number : SUCCESS_RATE_UNKNOWN;
+  n.lastSuccessAt = typeof rec['lastSuccessAt'] === 'number' ? rec['lastSuccessAt'] as number : 0;
+  n.cooldownUntil = typeof rec['cooldownUntil'] === 'number' ? rec['cooldownUntil'] as number : 0;
+  n.protocol = typeof rec['protocol'] === 'string' ? rec['protocol'] as string : '';
+  return n;
+}
+
 /**
  * 纯函数：综合评分（**越小越好**，单位 ms 等价）。
  * 评分 = 延迟基值 + 成功率惩罚 + 连续失败惩罚 + 冷却惩罚 + 陈旧惩罚
@@ -228,6 +255,10 @@ export function isEligible(c: NodeCandidate, nowMs: number, opts?: SelectorOptio
  *  - 陈旧惩罚：距上次成功超过 staleAfterMs（且曾成功过）→ stalePenalty
  */
 export function scoreOf(c: NodeCandidate, nowMs: number, opts?: SelectorOptions): number {
+  if (smartNativeBackend !== null) {
+    const optsJson = opts === undefined || opts === null ? '' : JSON.stringify(opts);
+    return smartNativeBackend.smartScoreOf(JSON.stringify(c), nowMs, optsJson);
+  }
   const o = normalizeOptions(opts);
   let base: number;
   if (c.latency === LATENCY_UNTESTED) {
@@ -269,6 +300,23 @@ export class RankedNode {
  * 评分相同按原始下标升序 → 确定性、稳定，绝不因排序改变同分节点相对次序。
  */
 export function rankNodes(list: NodeCandidate[], nowMs: number, opts?: SelectorOptions): RankedNode[] {
+  if (smartNativeBackend !== null) {
+    const optsJson = opts === undefined || opts === null ? '' : JSON.stringify(opts);
+    const raw = smartNativeBackend.smartRankNodes(JSON.stringify(list), nowMs, optsJson);
+    const arr = JSON.parse(raw) as Object[];
+    const out: RankedNode[] = [];
+    for (const item of arr) {
+      const rec = item as Record<string, Object>;
+      const r = new RankedNode();
+      r.name = typeof rec['name'] === 'string' ? rec['name'] as string : '';
+      r.score = typeof rec['score'] === 'number' ? rec['score'] as number : 0;
+      r.index = typeof rec['index'] === 'number' ? rec['index'] as number : 0;
+      r.inCooldown = rec['inCooldown'] === true;
+      r.eligible = rec['eligible'] === true;
+      out.push(r);
+    }
+    return out;
+  }
   const o = normalizeOptions(opts);
   const out: RankedNode[] = [];
   for (let i = 0; i < list.length; i++) {
@@ -311,6 +359,15 @@ export function orderedNames(list: NodeCandidate[], nowMs: number, opts?: Select
  */
 export function nextBestNode(cur: NodeCandidate | null, list: NodeCandidate[], nowMs: number,
   opts?: SelectorOptions): NodeCandidate | null {
+  if (smartNativeBackend !== null) {
+    const curJson = cur === null ? '' : JSON.stringify(cur);
+    const optsJson = opts === undefined || opts === null ? '' : JSON.stringify(opts);
+    const raw = smartNativeBackend.smartNextBestNode(curJson, JSON.stringify(list), nowMs, optsJson);
+    if (raw.length === 0 || raw === 'null') {
+      return null;
+    }
+    return candidateFromRecord(JSON.parse(raw) as Record<string, Object>);
+  }
   const o = normalizeOptions(opts);
   if (!o.autoSwitch) {
     return null;
@@ -357,6 +414,11 @@ export function nextBestNode(cur: NodeCandidate | null, list: NodeCandidate[], n
  */
 export function failoverAllowed(cur: NodeCandidate | null, consecutiveFailures: number,
   nowMs: number, opts?: SelectorOptions): boolean {
+  if (smartNativeBackend !== null) {
+    const curJson = cur === null ? '' : JSON.stringify(cur);
+    const optsJson = opts === undefined || opts === null ? '' : JSON.stringify(opts);
+    return smartNativeBackend.smartFailoverAllowed(curJson, consecutiveFailures, nowMs, optsJson);
+  }
   const o = normalizeOptions(opts);
   if (!o.autoSwitch) {
     return false;
@@ -379,6 +441,10 @@ export function failoverAllowed(cur: NodeCandidate | null, consecutiveFailures: 
  *   - 之前是失败哨兵(-1)的延迟回退为「未测」(-2)，避免继续用陈旧失败值排序
  */
 export function markSuccess(c: NodeCandidate, nowMs: number): NodeCandidate {
+  if (smartNativeBackend !== null) {
+    const raw = smartNativeBackend.smartMarkSuccess(JSON.stringify(c), nowMs);
+    return candidateFromRecord(JSON.parse(raw) as Record<string, Object>);
+  }
   const n = c.copy();
   n.consecutiveFailures = 0;
   if (c.recentSuccessRate < 0) {
@@ -403,6 +469,11 @@ export function markSuccess(c: NodeCandidate, nowMs: number): NodeCandidate {
  *   - 连续失败达阈值 → cooldownUntil = nowMs + cooldownMs（进入冷却，防抖）
  */
 export function markFailure(c: NodeCandidate, nowMs: number, opts?: SelectorOptions): NodeCandidate {
+  if (smartNativeBackend !== null) {
+    const optsJson = opts === undefined || opts === null ? '' : JSON.stringify(opts);
+    const raw = smartNativeBackend.smartMarkFailure(JSON.stringify(c), nowMs, optsJson);
+    return candidateFromRecord(JSON.parse(raw) as Record<string, Object>);
+  }
   const o = normalizeOptions(opts);
   const n = c.copy();
   n.consecutiveFailures = c.consecutiveFailures + 1;

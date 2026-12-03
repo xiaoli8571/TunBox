@@ -206,14 +206,39 @@ function parseWorkerOutcome(raw: string, actionLabel: string): BackupCryptoResul
   return out;
 }
 
+export interface BackupCryptoNativeBackend {
+  backupEncrypt(plainJson: string, password: string): string;
+  backupEncryptAsync(plainJson: string, password: string): Promise<string>;
+  backupDecrypt(envelopeJson: string, password: string): string;
+  backupDecryptAsync(envelopeJson: string, password: string): Promise<string>;
+  backupIsEncrypted(text: string): boolean;
+}
+
 export class BackupCrypto {
+  private static nativeBackend: BackupCryptoNativeBackend | null = null;
+
+  static setNativeBackend(backend: BackupCryptoNativeBackend | null): void {
+    BackupCrypto.nativeBackend = backend;
+  }
+
   /** 用密码加密备份明文 JSON → 封装 JSON 字符串 */
   static encrypt(plainJson: string, password: string): BackupCryptoResult {
+    if (BackupCrypto.nativeBackend !== null) {
+      return parseWorkerOutcome(BackupCrypto.nativeBackend.backupEncrypt(plainJson, password), 'encrypt');
+    }
     return parseWorkerOutcome(runBackupEncryptWorker(plainJson, password), 'encrypt');
   }
 
   /** 在后台任务池中执行 PBKDF2 + AES-256-GCM 加密，避免阻塞 UI 线程。 */
   static async encryptAsync(plainJson: string, password: string): Promise<BackupCryptoResult> {
+    if (BackupCrypto.nativeBackend !== null) {
+      try {
+        const raw = await BackupCrypto.nativeBackend.backupEncryptAsync(plainJson, password);
+        return parseWorkerOutcome(raw, 'encrypt');
+      } catch (e) {
+        return BackupCrypto.encrypt(plainJson, password);
+      }
+    }
     try {
       const raw = await taskpool.execute(runBackupEncryptWorker, plainJson, password) as string;
       return parseWorkerOutcome(raw, 'encrypt');
@@ -225,6 +250,9 @@ export class BackupCrypto {
 
   /** 判断备份文本是否为加密封装 */
   static isEncrypted(text: string): boolean {
+    if (BackupCrypto.nativeBackend !== null) {
+      return BackupCrypto.nativeBackend.backupIsEncrypted(text);
+    }
     try {
       const parsed = JSON.parse(text) as Object;
       const app = (parsed as Record<string, Object>)['app'];
@@ -236,11 +264,22 @@ export class BackupCrypto {
 
   /** 用密码解密封装 JSON → 明文 JSON 字符串 */
   static decrypt(envelopeJson: string, password: string): BackupCryptoResult {
+    if (BackupCrypto.nativeBackend !== null) {
+      return parseWorkerOutcome(BackupCrypto.nativeBackend.backupDecrypt(envelopeJson, password), 'decrypt');
+    }
     return parseWorkerOutcome(runBackupDecryptWorker(envelopeJson, password), 'decrypt');
   }
 
   /** 在后台任务池中执行 PBKDF2 + AES-256-GCM 解密，避免阻塞 UI 线程。 */
   static async decryptAsync(envelopeJson: string, password: string): Promise<BackupCryptoResult> {
+    if (BackupCrypto.nativeBackend !== null) {
+      try {
+        const raw = await BackupCrypto.nativeBackend.backupDecryptAsync(envelopeJson, password);
+        return parseWorkerOutcome(raw, 'decrypt');
+      } catch (e) {
+        return BackupCrypto.decrypt(envelopeJson, password);
+      }
+    }
     try {
       const raw = await taskpool.execute(runBackupDecryptWorker, envelopeJson, password) as string;
       return parseWorkerOutcome(raw, 'decrypt');

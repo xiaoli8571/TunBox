@@ -501,12 +501,26 @@ class Checksums {
  * ```
  * 不是压缩流时返回的**就是传入的那个对象**（零拷贝、零改写）。
  */
+export interface HttpBodyCodecNativeBackend {
+  httpBodyLooksCompressed(bytes: Uint8Array): boolean;
+  httpBodyDecompress(bytes: Uint8Array): Uint8Array;
+}
+
 export class HttpBodyCodec {
+  private static nativeBackend: HttpBodyCodecNativeBackend | null = null;
+
+  static setNativeBackend(backend: HttpBodyCodecNativeBackend | null): void {
+    HttpBodyCodec.nativeBackend = backend;
+  }
+
   /**
    * 魔数识别：gzip（`1f 8b`）或 zlib（`0x78` 且 `(0x78 << 8 | b1) % 31 === 0`）。
    * 空 / 少于 2 字节 ⇒ false（FlClash 的 pattern match 同样要求至少 2 字节）。
    */
   static looksCompressed(bytes: Uint8Array): boolean {
+    if (HttpBodyCodec.nativeBackend !== null) {
+      return HttpBodyCodec.nativeBackend.httpBodyLooksCompressed(bytes);
+    }
     if (bytes.length < 2) {
       return false;
     }
@@ -521,6 +535,9 @@ export class HttpBodyCodec {
    * 同步方法（调用方在 async 里直接调用即可）。
    */
   static decompress(bytes: Uint8Array): Uint8Array {
+    if (HttpBodyCodec.nativeBackend !== null) {
+      return HttpBodyCodec.nativeBackend.httpBodyDecompress(bytes);
+    }
     if (!HttpBodyCodec.looksCompressed(bytes)) {
       return bytes;
     }

@@ -610,6 +610,8 @@ export default function logicTest() {
       const def = AppSettings.fromJson(new AppSettings().toJson());
       expect(def.nodeSortMode).assertEqual(NodeSortModes.DEFAULT);
       expect(def.nodeSortSnapshot).assertEqual('');
+      expect(def.ipv6Enabled).assertFalse();
+      expect(def.dnsOverrideEnabled).assertFalse();
     });
 
     it('preferred_node_memory_is_scoped_per_subscription', 0, () => {

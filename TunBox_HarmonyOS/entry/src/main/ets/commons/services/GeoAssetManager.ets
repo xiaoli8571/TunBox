@@ -3,11 +3,11 @@
  *
  * Handles magic-byte validation, mirror reordering, atomic downloads, rawfile
  * seeding, last-good snapshot/quarantine healing, status inspection, and deletion
- * for geoip.metadb, Model.bin, and hyper_adrules_ads.mrs.
+ * for geoip.metadb and hyper_adrules_ads.mrs.
  */
 import { http } from '@kit.NetworkKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { ensurePrivateDir, privateFs } from './PrivateFileStore';
+import { ensurePrivateDir } from './PrivateFileStore';
 import { AppProxyRoute } from './AppProxyRoute';
 import { AppLogger } from '../utils/AppLogger';
 
@@ -26,7 +26,6 @@ export const RULE_SET_GOOD_SUFFIX = '.good';
 /** Bundled offline fallback ruleset shipped in rawfile/. */
 export const BUNDLED_RULE_SET_RAWFILE = 'hyper_adrules_ads.mrs';
 
-const MODEL_MAGIC: number[] = [0x74, 0x72, 0x65, 0x65]; // "tree"
 const MMDB_TAIL_MARKER: number[] = [
   0xAB, 0xCD, 0xEF, 0x4D, 0x61, 0x78, 0x4D, 0x69, 0x6E, 0x64, 0x2E, 0x63, 0x6F, 0x6D
 ];
@@ -51,12 +50,6 @@ export const GEOIP_MIRRORS: AssetMirror[] = [
   new AssetMirror('https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb', 'jsdelivr'),
   new AssetMirror('https://gh-proxy.com/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geoip.metadb', 'ghproxy'),
   new AssetMirror('https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geoip.metadb', 'github')
-];
-
-export const MODEL_MIRRORS: AssetMirror[] = [
-  new AssetMirror('https://gh-proxy.com/https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin', 'ghproxy'),
-  new AssetMirror('https://ghproxy.net/https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin', 'ghproxy'),
-  new AssetMirror('https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin', 'github')
 ];
 
 export const HYPER_AD_RULES_MIRRORS: AssetMirror[] = [
@@ -117,10 +110,9 @@ function readHeaderIfValidSize(path: string, minSize: number, magicLen: number):
   }
 }
 
-/** Manages GeoIP, LightGBM model, and ad-block rule-provider files under cacheDir. */
+/** Manages GeoIP and ad-block rule-provider files under cacheDir. */
 export class GeoAssetManager {
   geoipDownloading: boolean = false;
-  smartModelDownloading: boolean = false;
   private ruleProviderDownloadTask: Promise<boolean> | null = null;
 
   /** Check leading magic bytes of an asset buffer or file header. */
@@ -173,7 +165,7 @@ export class GeoAssetManager {
           expectDataType: http.HttpDataType.ARRAY_BUFFER,
           connectTimeout: 15000,
           usingProxy: AppProxyRoute.isReady(),
-          readTimeout: what === 'Model.bin' ? 300000 : 90000,
+          readTimeout: 90000,
           maxLimit: maxSize
         });
         const buf = resp.result as ArrayBuffer;
@@ -231,21 +223,6 @@ export class GeoAssetManager {
           // ignore
         }
       }
-    }
-  }
-
-  /** Whether LightGBM Model.bin was manually installed and passes header verification. */
-  static isSmartModelReady(context: Context | null): boolean {
-    if (context === null) {
-      return false;
-    }
-    const path = `${context.cacheDir}/Model.bin`;
-    try {
-      if (!fs.accessSync(`${path}.manual`)) { return false; }
-      const head = readHeaderIfValidSize(path, 1024 * 1024, MODEL_MAGIC.length);
-      return head !== null && GeoAssetManager.bufferMagicOk(head, MODEL_MAGIC);
-    } catch (_e) {
-      return false;
     }
   }
 
@@ -406,16 +383,7 @@ export class GeoAssetManager {
     };
     out.push(item('geoip', 'GeoIP 数据库', 'GEOIP,CN 直连分流与 DNS fallback 依赖',
       stat('geoip.metadb'), GeoAssetManager.isGeoipReady(context)));
-    out.push(item('model', 'Smart 选点模型', 'LightGBM 自动选点依赖（需手动更新）',
-      stat('Model.bin'), GeoAssetManager.isSmartModelReady(context)));
     return out;
-  }
-
-  /** Remove downloaded LightGBM model and its manual-install marker. */
-  static deleteModel(context: Context): void {
-    const path = `${context.cacheDir}/Model.bin`;
-    if (fs.accessSync(path)) { fs.unlinkSync(path); }
-    if (fs.accessSync(`${path}.manual`)) { fs.unlinkSync(`${path}.manual`); }
   }
 
   /** Remove downloaded/seeded ruleset and its last-good copy so recovery cannot resurrect it. */
@@ -438,24 +406,6 @@ export class GeoAssetManager {
         source, 'geoip.metadb');
     } finally {
       this.geoipDownloading = false;
-    }
-  }
-
-  async downloadSmartModelAsset(context: Context | null, source: string,
-    transport: AssetDownloadFn = GeoAssetManager.downloadAsset): Promise<boolean> {
-    if (this.smartModelDownloading || context === null) {
-      return false;
-    }
-    this.smartModelDownloading = true;
-    try {
-      const dest = `${context.cacheDir}/Model.bin`;
-      const ok = await transport(MODEL_MIRRORS, dest, 1024 * 1024,
-        (buf: ArrayBuffer): boolean => GeoAssetManager.bufferMagicOk(buf, MODEL_MAGIC),
-        source, 'Model.bin');
-      if (ok) { privateFs.writePrivate(`${dest}.manual`, 'manual-v1'); }
-      return ok && GeoAssetManager.isSmartModelReady(context);
-    } finally {
-      this.smartModelDownloading = false;
     }
   }
 

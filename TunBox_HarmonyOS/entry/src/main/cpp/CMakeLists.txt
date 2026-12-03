@@ -1,24 +1,121 @@
-﻿cmake_minimum_required(VERSION 3.5.0)
-project(tunbox_core_napi)
+﻿cmake_minimum_required(VERSION 3.13)
+project(tunbox_core_napi C CXX)
 
 set(NATIVERENDER_ROOT_PATH ${CMAKE_CURRENT_SOURCE_DIR})
 add_definitions(-DOHOS_PLATFORM)
 
-add_library(tunbox_core_napi SHARED tunbox_core_napi.cpp)
+# ── Rust Core Engine + N-API Static Library ─────────────────────────────────
+set(RUST_CRATE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../rust")
+set(RUST_MANIFEST "${RUST_CRATE_DIR}/Cargo.toml")
 
-target_include_directories(tunbox_core_napi PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../../libs/${OHOS_ARCH})
+if(OHOS_ARCH STREQUAL "arm64-v8a")
+    set(RUST_TARGET "aarch64-unknown-linux-ohos")
+elseif(OHOS_ARCH STREQUAL "armeabi-v7a")
+    set(RUST_TARGET "armv7-unknown-linux-ohos")
+elseif(OHOS_ARCH STREQUAL "x86_64")
+    set(RUST_TARGET "x86_64-unknown-linux-ohos")
+else()
+    message(FATAL_ERROR "Unsupported OHOS_ARCH for Rust build: ${OHOS_ARCH}")
+endif()
 
-# Register libgojni.so as an imported HAP library. IMPORTED_NO_SONAME forces
-# a basename-only DT_NEEDED entry (libgojni.so), avoiding the invalid Windows
-# build path that HarmonyOS cannot resolve inside the VPN extension process.
-add_library(gojni SHARED IMPORTED)
-set_target_properties(gojni PROPERTIES
-    IMPORTED_LOCATION "${CMAKE_CURRENT_SOURCE_DIR}/../../../libs/${OHOS_ARCH}/libgojni.so"
-    IMPORTED_NO_SONAME TRUE)
+find_program(CARGO_BIN cargo
+    HINTS "$ENV{USERPROFILE}/.cargo/bin" "$ENV{HOME}/.cargo/bin"
+    REQUIRED)
+
+# Rust and BoringSSL/lwIP use the same SDK compilers and sysroot as the HAP.
+string(REPLACE "-" "_" RUST_ENV_TARGET "${RUST_TARGET}")
+string(TOUPPER "${RUST_ENV_TARGET}" RUST_ENV_TARGET_UPPER)
+get_filename_component(OHOS_LLVM_BIN "${CMAKE_C_COMPILER}" DIRECTORY)
+get_filename_component(OHOS_LLVM_DIR "${OHOS_LLVM_BIN}" DIRECTORY)
+get_filename_component(OHOS_NATIVE_ROOT "${OHOS_LLVM_DIR}" DIRECTORY)
+get_filename_component(OHOS_CMAKE_BIN "${CMAKE_COMMAND}" DIRECTORY)
+if(CMAKE_HOST_WIN32)
+    set(RUST_PATH_SEPARATOR ";")
+else()
+    set(RUST_PATH_SEPARATOR ":")
+endif()
+set(RUST_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/cargo-target")
+file(MAKE_DIRECTORY "${RUST_TARGET_DIR}/tmp")
+set(RUST_STATICLIB "${RUST_TARGET_DIR}/${RUST_TARGET}/release/libtunbox_core_napi.a")
+
+# libclang resolves its builtin headers (stddef.h, ...) from a resource
+# directory derived from the invoking process, so select the SDK one.
+set(OHOS_CLANG_RESOURCE_ARG "")
+if(CMAKE_HOST_WIN32)
+    file(GLOB OHOS_CLANG_RESOURCE_CANDIDATES "${OHOS_LLVM_BIN}/../lib/clang/*")
+    list(SORT OHOS_CLANG_RESOURCE_CANDIDATES)
+    list(LENGTH OHOS_CLANG_RESOURCE_CANDIDATES OHOS_CLANG_RESOURCE_COUNT)
+    if(OHOS_CLANG_RESOURCE_COUNT GREATER 0)
+        math(EXPR OHOS_CLANG_RESOURCE_INDEX "${OHOS_CLANG_RESOURCE_COUNT} - 1")
+        list(GET OHOS_CLANG_RESOURCE_CANDIDATES ${OHOS_CLANG_RESOURCE_INDEX} OHOS_CLANG_RESOURCE_DIR)
+        set(OHOS_CLANG_RESOURCE_ARG "-resource-dir='${OHOS_CLANG_RESOURCE_DIR}'")
+    endif()
+endif()
+
+add_custom_target(tunbox_rust_build ALL
+    COMMAND "${CMAKE_COMMAND}" -E env
+        "CARGO_TARGET_DIR=${RUST_TARGET_DIR}"
+        "CARGO_TARGET_${RUST_ENV_TARGET_UPPER}_LINKER=${CMAKE_C_COMPILER}"
+        # rustc does not forward --target to the gcc-flavor linker driver, so
+        # the cdylib link (meow-lwip) would fall back to the host mingw target
+        # and fail to exec "ld". Forward the OHOS target explicitly.
+        "CARGO_TARGET_${RUST_ENV_TARGET_UPPER}_RUSTFLAGS=-Clink-arg=--target=${RUST_TARGET}"
+        "CC_${RUST_ENV_TARGET}=${CMAKE_C_COMPILER}"
+        "CXX_${RUST_ENV_TARGET}=${CMAKE_CXX_COMPILER}"
+        "AR_${RUST_ENV_TARGET}=${CMAKE_AR}"
+        "CMAKE=${CMAKE_COMMAND}"
+        "CMAKE_GENERATOR=Ninja"
+        # The nested cmake run only inherits environment variables, so the
+        # HMS wrapper toolchain (which expects OHOS_SDK_NATIVE as a cache
+        # variable) cannot resolve its include. Use the self-contained OHOS
+        # toolchain the SDK compilers belong to.
+        "CMAKE_TOOLCHAIN_FILE_${RUST_ENV_TARGET}=${OHOS_NATIVE_ROOT}/build/cmake/ohos.toolchain.cmake"
+        "OHOS_ARCH=${OHOS_ARCH}"
+        # clang creates temporary files for preprocessed assembly; the SDK
+        # build must not inherit a POSIX-style TMPDIR from the shell.
+        "TMP=${RUST_TARGET_DIR}/tmp"
+        "TEMP=${RUST_TARGET_DIR}/tmp"
+        "TMPDIR=${RUST_TARGET_DIR}/tmp"
+        "OHOS_SDK_NATIVE=${OHOS_NATIVE_ROOT}"
+        "BORING_BSSL_RUST_CPPLIB_${RUST_ENV_TARGET}=c++"
+        "LIBCLANG_PATH=${OHOS_LLVM_BIN}"
+        # bindgen drives libclang, whose resource dir is derived from the
+        # invoking process rather than the SDK. Pass the OHOS target, sysroot
+        # and clang builtin-header directory as shlex-quoted arguments.
+        "BINDGEN_EXTRA_CLANG_ARGS_${RUST_ENV_TARGET}=--target=${RUST_TARGET} --sysroot='${CMAKE_SYSROOT}' ${OHOS_CLANG_RESOURCE_ARG}"
+        "PATH=${OHOS_CMAKE_BIN}${RUST_PATH_SEPARATOR}$ENV{PATH}"
+        "${CARGO_BIN}" build --locked --lib --release --target "${RUST_TARGET}" --manifest-path "${RUST_MANIFEST}"
+    BYPRODUCTS "${RUST_STATICLIB}"
+    WORKING_DIRECTORY "${RUST_CRATE_DIR}"
+    COMMENT "Building TunBox Meow/Paws for ${RUST_TARGET}"
+    VERBATIM
+)
+
+add_library(tunbox_core_rust STATIC IMPORTED GLOBAL)
+set_target_properties(tunbox_core_rust PROPERTIES
+    IMPORTED_LOCATION "${RUST_STATICLIB}")
+add_dependencies(tunbox_core_rust tunbox_rust_build)
+
+# ── Thin Pure-C N-API Module Registration Shim ──────────────────────────────
+add_library(tunbox_core_napi SHARED napi_module_register.c)
+add_dependencies(tunbox_core_napi tunbox_rust_build)
+
+# The module uses the Go library only through dlopen for the legacy profile
+# parser/age importer/subscription transport. The HAP still includes it in
+# entry/libs for this transitional surface; Meow alone handles VPN/TUN.
+set_property(TARGET tunbox_core_napi PROPERTY LINKER_LANGUAGE CXX)
 
 find_library(hilog-lib hilog_ndk.z)
 find_library(libnapi-lib libace_napi.z.so)
 
-target_link_options(tunbox_core_napi PRIVATE -Wl,--no-as-needed)
-target_link_libraries(tunbox_core_napi PUBLIC ${hilog-lib} ${libnapi-lib} gojni libnet_connection.so)
+target_link_options(tunbox_core_napi PRIVATE
+    -Wl,--exclude-libs,ALL
+    -Wl,--gc-sections
+    -Wl,--no-as-needed)
+target_link_libraries(tunbox_core_napi PUBLIC
+    tunbox_core_rust
+    ${hilog-lib}
+    ${libnapi-lib}
+    libnet_connection.so
+    dl
+    m)

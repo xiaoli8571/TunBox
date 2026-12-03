@@ -2,7 +2,7 @@ import { describe, it, expect } from '@ohos/hypium';
 import { ArrayDataSource } from '../../../main/ets/commons/utils/ArrayDataSource';
 import { CoreLogLine, CoreLogStream } from '../../../main/ets/commons/services/CoreLogStream';
 import {
-  AssetMirror, GeoAssetManager, MODEL_MIRRORS, reorderAssetMirrors, ZSTD_MAGIC
+  AssetMirror, GeoAssetManager, GEOIP_MIRRORS, reorderAssetMirrors, ZSTD_MAGIC
 } from '../../../main/ets/commons/services/GeoAssetManager';
 import { BackupCrypto, ENCRYPTED_APP } from '../../../main/ets/commons/services/BackupCrypto';
 import { OrchestratorNetChecks } from '../../../main/ets/commons/services/OrchestratorNetChecks';
@@ -90,11 +90,11 @@ export default function feature090Test() {
       expect(GeoAssetManager.bufferTailMagicOk(tailBytes.buffer as ArrayBuffer)).assertTrue();
       expect(GeoAssetManager.bufferTailMagicOk(new Uint8Array([1, 2, 3]).buffer as ArrayBuffer)).assertFalse();
 
-      const reordered = reorderAssetMirrors(MODEL_MIRRORS, 'github');
-      expect(reordered.length).assertEqual(MODEL_MIRRORS.length);
+      const reordered = reorderAssetMirrors(GEOIP_MIRRORS, 'github');
+      expect(reordered.length).assertEqual(GEOIP_MIRRORS.length);
       expect(reordered[0].tag).assertEqual('github');
-      const autoCopy: AssetMirror[] = reorderAssetMirrors(MODEL_MIRRORS, 'auto');
-      expect(autoCopy[0].url).assertEqual(MODEL_MIRRORS[0].url);
+      const autoCopy: AssetMirror[] = reorderAssetMirrors(GEOIP_MIRRORS, 'auto');
+      expect(autoCopy[0].url).assertEqual(GEOIP_MIRRORS[0].url);
     });
 
     it('backup_crypto_envelope_detection', 0, () => {
@@ -119,7 +119,6 @@ export default function feature090Test() {
       profile.nodes = [node];
       profile.selectedNodeName = 'HK-Test';
       profile.profileId = 'sub-1';
-      profile.smartModelReady = true;
       profile.geoipReady = true;
       profile.ruleProviderFileReady = true;
       profile.settings.autoSelectMode = AutoSelectModes.AUTO;

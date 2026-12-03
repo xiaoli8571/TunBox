@@ -44,9 +44,7 @@
  * 系统会连带回收本进程（exit 0）。会话驻留由 QuickToggleAbility 的 dataTransfer
  * 守护承担；本文件只负责隧道数据面与其内部自愈。
  */
-import { vpnExtension, VpnExtensionAbility } from '@kit.NetworkKit';
-import { taskpool } from '@kit.ArkTS';
-import { sampleProcessPss } from '../commons/services/MemorySampler';
+import { connection, vpnExtension, VpnExtensionAbility } from '@kit.NetworkKit';
 import { PersistentLogStore } from '../commons/services/PersistentLogStore';
 import { UnifiedScheduler } from '../commons/services/UnifiedScheduler';
 import { ReconnectReason } from '../commons/services/ConnectionEvents';
@@ -66,7 +64,8 @@ import {
 import { BusinessError } from '@kit.BasicServicesKit';
 import { AbilityConstant } from '@kit.AbilityKit';
 import { AppRoutingModes, AppRoutingPolicy, AppRoutingRuntime } from '../commons/services/AppRoutingPolicy';
-import { isTestConfigFileName, isTestConfigPath } from '../commons/services/RuntimeFilePolicy';
+import { isTestConfigFileName, isTestConfigPath, PRIVATE_CONFIG_FILE,
+  tunnelSessionConfigPath, tunnelSessionConfigGeneration } from '../commons/services/RuntimeFilePolicy';
 import { SettingsService } from '../commons/services/SettingsService';
 
 const TAG = 'VpnExtensionAbility';
@@ -119,8 +118,11 @@ const START_PARAMS_MAX_AGE_MS = 180000;
  */
 const MEM_FILE = 'vpn_mem.json';
 const MEM_TMP_FILE = 'vpn_mem.json.tmp';
-/** 内存采样周期（ms）：比心跳慢，避免高频 stat 拖慢 ArkTS 线程 */
-const MEM_SAMPLE_MS = 5000;
+/** 内存采样周期（ms）：10s 仍在 MemorySamplePolicy 的 15s 新鲜窗口内，比 5s 少一半 taskpool 唤醒 */
+const MEM_SAMPLE_MS = 10000;
+/** 进程内存日志节流窗口（ms）与显著变化阈值（KiB），避免高频写盘刷爆持久日志 */
+const MEM_LOG_INTERVAL_MS = 60000;
+const MEM_LOG_DELTA_KB = 4096;
 const HEARTBEAT_FILE = 'vpn_heartbeat.txt';
 /** 存活租约的原子替换临时文件（先写 .tmp，再 rename 覆盖心跳本体） */
 const HEARTBEAT_TMP_FILE = 'vpn_heartbeat.txt.tmp';
@@ -163,11 +165,14 @@ const CORE_START_SLOW_MS = 3000;
 /** 转存 core.log 尾部的字节上限 / 行数上限 */
 const CORE_LOG_TAIL_BYTES = 6144;
 const CORE_LOG_TAIL_LINES = 24;
-/** protect 轮询自适应节奏：命中请求后回到底线 10ms；空闲时指数退避、封顶 100ms */
-const PROTECT_POLL_BASE_MS = 10;
-const PROTECT_POLL_MAX_MS = 100;
-/** 单轮最多排空的 protect 请求数（原实现常量，语义保持不变） */
-const PROTECT_DRAIN_MAX = 16;
+/** 内存压力观测记录（供诊断导出，不自杀正在运行的 VPN 隧道） */
+class MemoryPressureRecord {
+  sampledAt: number = 0;
+  reason: string = '';
+  action: string = '';
+  count: number = 0;
+  pssKb: number = -1;
+}
 
 /** 单个 native 阶段的等待结果（ArkTS 不允许无类型对象字面量，显式声明类） */
 class StageOutcome {
@@ -260,6 +265,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
   private stableSince: number = 0;
   private resetFlowsPending: boolean = false;
   private networkReady: boolean = false;
+  private headlessSession: boolean = false;
   /** Core 存活监控与有界恢复状态。 */
   private coreMonitorTimer: number = -1;
   /** 存活租约独立刷新定时器（与内核探针解耦，见 LEASE_REFRESH_MS 注释）。 */
@@ -269,10 +275,15 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
   private memSampleWarned: boolean = false;
   private memSampleLogged: boolean = false;
   private memSampleBusy: boolean = false;
-  private protectFailureCount: number = 0;
-  private memoryStopFlight: Promise<void> | null = null;
+  private lastPssKb: number = -1;
+  private lastPssLogAt: number = 0;
+  private memCriticalCount: number = 0;
   /** 连续判定"内核已死"的次数（累计到 CORE_DEATH_CONFIRMATIONS 才动手）。 */
   private coreDeathStrikes: number = 0;
+  /** 是否在本会话中成功观测到系统 BEARER_VPN / vpn-tun 接口（防止部分 ROM 不回报时误判）。 */
+  private sawVpnBearerOnce: boolean = false;
+  /** 连续观测到系统 VPN 接口消失的次数（累计到 CORE_DEATH_CONFIRMATIONS 才触发重建/报障）。 */
+  private vpnBearerLossStrikes: number = 0;
   private recoveryTimer: number = -1;
   /** TUN 重建专用定时器与门控（与内核热恢复互不干扰）。 */
   private rebuildTimer: number = -1;
@@ -281,8 +292,6 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
   private rebuildFlight: Promise<void> | null = null;
   private recoveryFlight: Promise<void> | null = null;
   private stopped: boolean = false;
-  /** Candidate used only for socket protection while startCore is pending, never published as running. */
-  private protectCandidate: vpnExtension.VpnConnection | null = null;
   private recoveryAttempts: number = 0;
   private recoveryRunning: boolean = false;
   private networkAvailable: boolean = true;
@@ -315,13 +324,17 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
   private lastStatusJson: string = '';
   /** 事件状态快照所在目录（cleanup 时删除兼容快照文件）。 */
   private heartbeatDir: string = '';
-  /** Protect socket 请求轮询器，由 Go 核心请求逐 socket 绕过 VPN。 */
-  private protectTimer: number = -1;
-  /** protect 轮询当前间隔（自适应：空闲退避 / 命中回底线） */
-  private protectPollDelayMs: number = PROTECT_POLL_BASE_MS;
+  /** 进程级实例序号：同一 `:vpn` 进程内快速停启时用于串行化跨实例清理并阻止旧 onDestroy 误杀新会话。 */
+  private static processInstanceSeq: number = 0;
+  /** 当前持有进程级共享资源（Go 内核单例 + cacheDir 心跳/状态文件）的实例序号。 */
+  private static activeOwnerSeq: number = 0;
+  /** 进程级清理串行链：新实例 onCreate 必须等待旧实例在途 cleanupResources 结束再启动内核。 */
+  private static activeCleanupChain: Promise<void> = Promise.resolve();
+  /** 本实例在 `:vpn` 进程内的序号（0 仅出现在绕过 onCreate 的单测桩实例）。 */
+  private instanceSeq: number = 0;
   /** 统一清理的幂等门控。 */
   private cleanupPromise: Promise<void> | null = null;
-  /** 本次会话的配置路径（onDestroy 时删除含 API secret 的 YAML） */
+  /** 本实例的启动与恢复路径；热更候选从不作为此路径。 */
   private configPathForCleanup: string = '';
   /** 该配置是否为临时测速配置（UI 侧每次启动生成一份 mihomo_test_config.<token>.yaml） */
   private configIsTransient: boolean = false;
@@ -334,13 +347,14 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
    * 下一个实例的配置。旧版共用固定文件名时，正在退出的实例会把 UI 刚为下一轮写好的
    * 配置删掉（2026-11-11 真机：冷启动后点测速 `config file missing`）。
    *
-   * @param force 内核启动失败/无头测速失败时即使不是临时配置也删除
+   * @param force 仅迁移前的固定 .next 启动失败时也可删除；新会话文件由 UI 按代次回收。
    */
   private removePrivateConfig(force: boolean): void {
     if (this.configPathForCleanup.length === 0) {
       return;
     }
-    if (!force && !this.configIsTransient) {
+    if (!this.configIsTransient
+      && (!force || this.configPathForCleanup !== `${this.context.cacheDir}/${PRIVATE_CONFIG_FILE}.next`)) {
       return;
     }
     try {
@@ -407,7 +421,46 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     return this.readStartParamsFromPreferences(configPath);
   }
 
-  /** cacheDir 回退文件：只接受「≤3 分钟 + configPath 逐字相等」，防串用别的会话。 */
+  /**
+   * 新旧会话路径必须精确匹配；只为迁移前的固定主配置与其 .next 保留别名。
+   */
+  private isSameTunnelConfigPath(savedPath: string, currentPath: string): boolean {
+    if (savedPath.length === 0 || currentPath.length === 0) {
+      return false;
+    }
+    if (savedPath === currentPath) {
+      return true;
+    }
+    const cacheDir = (this.context !== undefined && this.context !== null
+      && typeof this.context.cacheDir === 'string') ? this.context.cacheDir : '';
+    if (cacheDir.length === 0) {
+      return false;
+    }
+    const canonical = `${cacheDir}/${PRIVATE_CONFIG_FILE}`;
+    const staged = `${canonical}.next`;
+    return (savedPath === canonical || savedPath === staged)
+      && (currentPath === canonical || currentPath === staged);
+  }
+
+  /** 无 want 时用持久化连接代次定位真实配置，不从旧候选或 mtime 猜新版会话。 */
+  private async readCurrentTunnelConfigPath(): Promise<string> {
+    try {
+      await SettingsService.init(this.context);
+      const snapshot = await SettingsService.loadSnapshot();
+      if (!snapshot.desiredConnected) { return ''; }
+      const path = tunnelSessionConfigPath(this.context.cacheDir, snapshot.sessionGeneration);
+      if (path.length === 0) { return ''; }
+      try {
+        if (fs.statSync(path).size > 0) { return path; }
+      } catch (e) { /* check whether the generation had already reserved this path */ }
+      const routing = await SettingsService.loadAppRoutingSnapshot();
+      return routing !== null && routing.configPath === path ? path : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /** cacheDir 回退文件：只接受「≤3 分钟 + 同会话主隧道 configPath 匹配」，防串用别的会话。 */
   private readStartParamsFile(configPath: string): StartParamsSnapshot | null {
     try {
       const file = fs.openSync(`${this.context.cacheDir}/${START_PARAMS_FILE}`, fs.OpenMode.READ_ONLY);
@@ -428,7 +481,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
         ? rec['appRoutingPackagesJson'] as string : '';
       const needsReview = typeof rec['appRoutingNeedsReview'] === 'boolean'
         ? rec['appRoutingNeedsReview'] as boolean : false;
-      if (filePath.length === 0 || filePath !== configPath || age < 0 || age > START_PARAMS_MAX_AGE_MS ||
+      if (!this.isSameTunnelConfigPath(filePath, configPath) || age < 0 || age > START_PARAMS_MAX_AGE_MS ||
         typeof rec['appRoutingMode'] !== 'string' ||
         typeof rec['appRoutingPackagesJson'] !== 'string' ||
         typeof rec['appRoutingNeedsReview'] !== 'boolean') {
@@ -454,7 +507,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
    *
    * 仍然不猜任何默认值，三重校验缺一不可：
    *  1. 持久化用户意图仍是"想连着"（否则这是用户主动断开后的残留启动）；
-   *  2. configPath 与本次解析出的路径逐字相等（防止串用别的会话的分流范围）；
+   *  2. configPath 与本次解析出的路径同属主隧道配置（允许 `.next` 提升等价，防止串用别的配置）；
    *  3. 三个字段类型完整（脏数据一律拒绝）。
    */
   private async readStartParamsFromPreferences(configPath: string): Promise<StartParamsSnapshot | null> {
@@ -469,7 +522,9 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       if (routing === null) {
         return null;
       }
-      if (routing.configPath.length === 0 || routing.configPath !== configPath) {
+      const generation = tunnelSessionConfigGeneration(this.context.cacheDir, configPath);
+      if ((generation > 0 && generation !== conn.sessionGeneration)
+        || !this.isSameTunnelConfigPath(routing.configPath, configPath)) {
         AppLogger.warn(TAG, `appRouting params: persisted snapshot belongs to another config`
           + ` (${routing.configPath}); keep refusing`);
         return null;
@@ -1046,79 +1101,17 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     this.writeStatus('running', true, 'tunnel-up');
   }
 
-  /**
-   * 排空 Go 内核的逐 fd protect 请求队列, 并发 protect 并按 fd 回执。
-   *
-   * 语义(v3, 真机双实证): protectProcessNet 在本机对 Go socket 不生效, "先
-   * protect 后 connect" 的顺序保证全靠这条通道 —— 必须回执(Go 等自己的 fd 回执
-   * 才放行 connect, 上限 800ms, 超时 fail-open)。同时按批排空 + 并发 promise,
-   * 杜绝旧版"5s 串行等待→排队超时→会话退役→全线 unavailable"的死亡螺旋。
-   *
-   * 自适应节奏（2026-10-07 评审）：原实现固定 10ms 轮询（100Hz）在整个连接期空转，
-   * 与官方对后台进程的 CPU 配额/长时任务"典型负载"管控口径相悖。现改为空闲指数
-   * 退避（10→20→…→100ms 封顶），一旦本轮命中请求立即回到底线 —— 新请求最多多等
-   * 一个退避窗口（≤100ms），远小于 Go 侧 800ms 回执预算。
-   */
-  private startProtectMonitor(): void {
-    this.stopProtectMonitor();
-    this.protectPollDelayMs = PROTECT_POLL_BASE_MS;
-    this.scheduleProtectTick();
-  }
-
-  private scheduleProtectTick(): void {
-    this.protectTimer = setTimeout((): void => {
-      this.protectTimer = -1;
-      this.drainProtectRequests();
-      this.scheduleProtectTick();
-    }, this.protectPollDelayMs);
-  }
-
-  /** 排空一批 protect 请求并更新自适应节奏。 */
-  private drainProtectRequests(): void {
-    // Rebuild publishes the candidate only after startCore succeeds; while start is
-    // pending the candidate must still serve protect, otherwise Go's 800ms receipt
-    // budget expires and safe outbound dials are rejected during the gap.
-    const connection = this.connection !== null ? this.connection : this.protectCandidate;
-    if (connection === null) {
-      // 无连接的窗口（重入/清理间隙）：直接退到上限，避免固定 10ms 空转唤醒
-      this.protectPollDelayMs = PROTECT_POLL_MAX_MS;
-      return;
+  /** Paws binds each egress socket before connect. No ArkTS polling loop. */
+  private requirePhysicalNetwork(): void {
+    const snapshot = this.networkWatcher?.readPhysicalSnapshot();
+    if (snapshot === undefined || snapshot === null || snapshot.netId <= 0
+      || !coreBridge.setPhysicalNetId(snapshot.netId, snapshot.dnsServers)) {
+      throw new Error('未找到可用于 Meow 的物理网络');
     }
-    let drained = 0;
-    for (let i = 0; i < PROTECT_DRAIN_MAX; i++) {
-      const request: number[] = coreBridge.readProtectSocketFd();
-      const fd: number = request[0];
-      if (fd < 0) {
-        break;
-      }
-      drained += 1;
-      const seq: number = request[1];
-      // Both synchronous API throws and Promise rejections must acknowledge failure.
-      try {
-        connection.protect(fd).then(() => {
-          coreBridge.setProtectResultForFd(fd, seq, true);
-        }).catch((e: Error): void => this.reportProtectFailure(fd, seq, e));
-      } catch (e) { this.reportProtectFailure(fd, seq, e); }
-    }
-    // 有请求 → 回底线（活跃期保持低延迟）；空闲 → 指数退避到上限
-    this.protectPollDelayMs = drained > 0
-      ? PROTECT_POLL_BASE_MS
-      : Math.min(this.protectPollDelayMs * 2, PROTECT_POLL_MAX_MS);
-  }
-
-  private reportProtectFailure(fd: number, seq: number, e: Object): void {
-    try { coreBridge.setProtectResultForFd(fd, seq, false); } catch (_e) { /* Go timeout still rejects */ }
-    this.protectFailureCount++;
-    if (this.protectFailureCount === 1 || this.protectFailureCount % 100 === 0) {
-      AppLogger.warn(TAG, `socket protect rejected fd=${fd} seq=${seq} total=${this.protectFailureCount}: ${AppLogger.errText(e)}`);
-    }
-  }
-
-  private stopProtectMonitor(): void {
-    if (this.protectTimer >= 0) {
-      clearTimeout(this.protectTimer);
-      this.protectTimer = -1;
-    }
+    // Startup already consumed this network and its DNS; do not replay an older queued snapshot.
+    this.appliedNetwork = snapshot;
+    this.pendingNetwork = null;
+    this.resetFlowsPending = false;
   }
 
   /** Shared MTU policy (currently 1360 on every physical bearer). */
@@ -1140,9 +1133,10 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     this.networkUpdateAttempts = 0;
     if (this.networkUpdateTimer >= 0) { clearTimeout(this.networkUpdateTimer); this.networkUpdateTimer = -1; }
     if (!this.networkAvailable) {
+      coreBridge.setPhysicalNetId(-1);
       this.resetFlowsPending = true;
       this.cancelRecovery();
-      this.writeStatus('leak-blocked', this.coreAliveGuess(), 'network-lost');
+      if (!this.headlessSession) { this.writeStatus('leak-blocked', this.coreAliveGuess(), 'network-lost'); }
       return;
     }
     this.flushNetworkUpdate();
@@ -1150,7 +1144,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
 
   /** Busy lifecycle work retains the newest pending snapshot; its finally path drains it. */
   private flushNetworkUpdate(): void {
-    if (this.stopped || this.cleanupPromise !== null || !this.networkReady || !this.networkAvailable || this.connection === null
+    if (this.stopped || this.cleanupPromise !== null || !this.networkReady || !this.networkAvailable || (this.connection === null && !this.headlessSession)
       || this.recoveryRunning || this.recoveryTimer >= 0 || this.rebuilding || this.networkUpdateFlight !== null
       || this.networkUpdateTimer >= 0 || this.pendingNetwork === null) { return; }
     const next = this.pendingNetwork;
@@ -1161,7 +1155,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     const dnsChanged = previous === null || previous.dnsServers.join(',') !== next.dnsServers.join(',');
     if (!resetFlows && !dnsChanged) {
       this.appliedNetwork = next;
-      this.writeStatus('running', true, 'network-metadata-updated');
+      if (!this.headlessSession) { this.writeStatus('running', true, 'network-metadata-updated'); }
       return;
     }
     this.networkUpdateFlight = this.applyNetworkUpdate(next, resetFlows, generation).finally((): void => {
@@ -1172,6 +1166,9 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
 
   private async applyNetworkUpdate(next: NetworkSnapshot, resetFlows: boolean, generation: number): Promise<void> {
     try {
+      if (next.netId <= 0 || !coreBridge.setPhysicalNetId(next.netId, next.dnsServers)) {
+        throw new Error('Meow 无法绑定物理网络');
+      }
       const ok = await coreBridge.updateNetwork(next.dnsServers, resetFlows);
       if (generation !== this.lifecycleGeneration || this.stopped) { return; }
       if (!ok) { throw new Error('native network update unavailable'); }
@@ -1180,7 +1177,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
         this.resetFlowsPending = false;
       }
       this.networkUpdateAttempts = 0;
-      if (this.networkAvailable) { this.writeStatus('running', true, 'network-updated'); }
+      if (this.networkAvailable && !this.headlessSession) { this.writeStatus('running', true, 'network-updated'); }
     } catch (e) {
       if (generation !== this.lifecycleGeneration || this.stopped) { return; }
       if (this.pendingNetwork !== null && this.pendingNetwork.fingerprint() !== next.fingerprint()) {
@@ -1200,10 +1197,11 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
         const alive = await coreBridge.isCoreAlive();
         if (generation !== this.lifecycleGeneration || this.stopped) { return; }
         if (!alive) {
+          if (this.headlessSession) { return; }
           this.scheduleCoreRecovery(ReconnectReason.CORE_NOT_ALIVE);
           // Retain snapshot; recoverCore finally drains it after the Core is ready.
         } else {
-          this.writeStatus('running', true, 'network-update-retry-pending');
+          if (!this.headlessSession) { this.writeStatus('running', true, 'network-update-retry-pending'); }
           this.networkUpdateTimer = setTimeout((): void => {
             this.networkUpdateTimer = -1;
             this.flushNetworkUpdate();
@@ -1258,7 +1256,6 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     let committed = false;
     let retry = false;
     this.stopCoreMonitor();
-    this.stopProtectMonitor();
     try {
       await coreBridge.stopCore();
       if (!current()) { return; }
@@ -1278,12 +1275,8 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       const attached = await coreBridge.attachTun(tunFd, this.activeMtu);
       if (!current()) { return; }
       if (!attached) { throw new Error('内核桥重挂载失败（attachTun）'); }
-      const protectReady = await coreBridge.initProtect();
-      if (!current()) { return; }
-      if (!protectReady) { throw new Error('内核 Protect 通道初始化失败'); }
-      this.protectCandidate = candidate;
-      this.startProtectMonitor();
-      this.ensureConfigMtu();
+      this.requirePhysicalNetwork();
+      // 会话配置已按统一 MTU 生成；自愈不回写，避免和 UI 的原子热更互相覆盖。
       // 恢复/重建路径与 onCreate 同样可能因 provider/MMDB 联网下载而永不 settle，
       // 必须套硬超时（CORE_START_TIMEOUT_MS；onCreate 路径的 startCoreWithTimeout 就是为此而设）。
       const ok = await this.startCoreWithTimeout(this.configPathForCleanup);
@@ -1295,10 +1288,11 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       }
       this.connection = candidate;
       this.platformTunFd = tunFd;
-      this.protectCandidate = null;
       candidate = null;
       committed = true;
       this.recoveryAttempts = 0;
+      this.sawVpnBearerOnce = false;
+      this.vpnBearerLossStrikes = 0;
       this.writeStatus('running', true, `tun-rebuilt:${reason}`);
     } catch (e) {
       if (current()) {
@@ -1307,8 +1301,6 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       }
     } finally {
       if (!committed) {
-        this.stopProtectMonitor();
-        this.protectCandidate = null;
         // Cleanup waits for this flight: even an obsolete start must settle then stop.
         try { await coreBridge.stopCore(); } catch (e) { AppLogger.warn(TAG, 'rebuild rollback stop failed'); }
         if (candidate !== null) {
@@ -1367,14 +1359,93 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
    *    旧实现一次 false 就 writeStatus('recovering', false)，而 writeStatus 旧版会
    *    **删除心跳文件** → UI 侧立刻判死并拆隧道重连。
    */
+  /**
+   * 探测系统网络栈里是否仍存在 VPN 承载（BEARER_VPN 或 vpn-tun 接口）。
+   *
+   * 安全门禁：只有本会话此前**确实观测到过** BEARER_VPN / vpn-tun（sawVpnBearerOnce=true），
+   * 后续消失才返回 false；若设备 ROM 从不在 getAllNetsSync() 中回报 VPN 承载、或接口抛错/
+   * 返回空表，一律返回 null（unknown），绝不对正常隧道误杀。
+   */
+  private isVpnInterfaceActive(): boolean | null {
+    try {
+      const nets = connection.getAllNetsSync();
+      if (!Array.isArray(nets) || nets.length === 0) {
+        return null;
+      }
+      let inspected: number = 0;
+      for (const handle of nets) {
+        if (handle === null || handle === undefined || handle.netId === 0) {
+          continue;
+        }
+        try {
+          const caps = connection.getNetCapabilitiesSync(handle);
+          inspected++;
+          const bearers = caps.bearerTypes || [];
+          for (const bearer of bearers) {
+            if ((bearer as number) === 4) {
+              this.sawVpnBearerOnce = true;
+              return true;
+            }
+          }
+        } catch (_capErr) {
+          // 忽略单个句柄查询异常
+        }
+        try {
+          const props = connection.getConnectionPropertiesSync(handle);
+          inspected++;
+          if (props.interfaceName === TUN_IFNAME) {
+            this.sawVpnBearerOnce = true;
+            return true;
+          }
+        } catch (_propErr) {
+          // 忽略单个句柄属性查询异常
+        }
+      }
+      if (inspected === 0) {
+        return null;
+      }
+      return this.sawVpnBearerOnce ? false : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
   private startCoreMonitor(): void {
     this.stopCoreMonitor();
     this.startLeaseTimer();
     this.startMemSampler();
     this.coreDeathStrikes = 0;
+    this.vpnBearerLossStrikes = 0;
     this.coreMonitorTimer = UnifiedScheduler.every((): void => {
       if (this.connection === null || this.recoveryRunning || this.rebuilding || !this.networkAvailable) {
         return;
+      }
+      const vpnActive = (this.networkUpdateFlight !== null || this.pendingNetwork !== null)
+        ? null
+        : this.isVpnInterfaceActive();
+      if (vpnActive === true) {
+        this.vpnBearerLossStrikes = 0;
+      } else if (vpnActive === false) {
+        this.vpnBearerLossStrikes = this.vpnBearerLossStrikes + 1;
+        if (this.vpnBearerLossStrikes >= CORE_DEATH_CONFIRMATIONS) {
+          this.vpnBearerLossStrikes = 0;
+          this.stableSince = 0;
+          AppLogger.warn(TAG,
+            `system VPN interface (${TUN_IFNAME}) disappeared while extension remained alive; `
+            + `rebuilds=${this.tunnelRebuilds}`);
+          if (this.tunnelRebuilds < 1) {
+            this.writeStatus('recovering', false, 'vpn-interface-lost');
+            this.scheduleTunnelRebuild('vpn-interface-lost');
+          } else {
+            this.writeStatus('failed', false, 'vpn-interface-lost: 系统 VPN 连接已断开，请重新连接');
+            this.cleanupResources().catch((e: Error): void => {
+              AppLogger.warn(TAG, `cleanup after vpn interface loss failed: ${AppLogger.errText(e)}`);
+            });
+          }
+          return;
+        }
+        AppLogger.warn(TAG,
+          `system VPN interface missing (${this.vpnBearerLossStrikes}/${CORE_DEATH_CONFIRMATIONS}), awaiting confirmation`);
       }
       coreBridge.isCoreAlive().then((alive: boolean): void => {
         if (this.connection === null || this.recoveryRunning || this.rebuilding) {
@@ -1464,9 +1535,9 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     const generation = this.lifecycleGeneration;
     try {
       // 2026-10-28：鸿蒙沙箱的 /proc/self/status 被裁剪（实测拿不到 VmRSS 行），
-      // 改用系统 API `hidebug.getPss()`（Pss+SwapPss，单位 KB）。
-      // 内核就跑在本扩展进程里，所以这个值就是「内核进程内存占用」。
-      const kb: number = await taskpool.execute(sampleProcessPss) as number;
+      // 改用原生异步 `coreBridge.sampleProcessPss()`（Pss+SwapPss，单位 KB），
+      // 避免在 :vpn 扩展进程内拉起 taskpool Worker EcmaVM 实例。
+      const kb: number = await coreBridge.sampleProcessPss();
       if (generation !== this.lifecycleGeneration || this.stopped) { return; }
       if (!Number.isFinite(kb) || kb <= 0) {
         if (!this.memSampleWarned) {
@@ -1481,14 +1552,22 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       }
       const target = `${this.heartbeatDir}/${MEM_FILE}`;
       const tmp = `${this.heartbeatDir}/${MEM_TMP_FILE}`;
+      const sampleNow = Date.now();
       const hb = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(hb.fd, JSON.stringify({ sampledAt: Date.now(), pssKb: kb }));
+        fs.writeSync(hb.fd, JSON.stringify({ sampledAt: sampleNow, pssKb: kb }));
       } finally {
         fs.closeSync(hb);
       }
       fs.renameSync(tmp, target);
-      AppLogger.info(TAG, `resource pssKb=${kb} sampledAt=${Date.now()}`);
+      if (this.lastPssKb < 0 || Math.abs(kb - this.lastPssKb) >= MEM_LOG_DELTA_KB
+        || sampleNow - this.lastPssLogAt >= MEM_LOG_INTERVAL_MS) {
+        this.lastPssKb = kb;
+        this.lastPssLogAt = sampleNow;
+        AppLogger.info(TAG, `resource pssKb=${kb} sampledAt=${sampleNow}`);
+      } else {
+        this.lastPssKb = kb;
+      }
     } catch (e) {
       if (!this.memSampleWarned) {
         this.memSampleWarned = true;
@@ -1567,7 +1646,6 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     this.stableSince = 0;
     let retry = false;
     this.stopCoreMonitor();
-    this.stopProtectMonitor();
     try {
       await coreBridge.stopCore();
       if (!current()) { return; }
@@ -1576,11 +1654,8 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       const attached = await coreBridge.attachTun(tunFd, this.activeMtu);
       if (!current()) { return; }
       if (!attached) { throw new Error('core recovery attachTun failed'); }
-      const protectReady = await coreBridge.initProtect();
-      if (!current()) { return; }
-      if (!protectReady) { throw new Error('core recovery initProtect failed'); }
-      this.startProtectMonitor();
-      this.ensureConfigMtu();
+      this.requirePhysicalNetwork();
+      // 会话配置由 UI 原子更新；恢复只读，不重写热更快照。
       // 热恢复路径同样要硬超时（CORE_START_TIMEOUT_MS，与 onCreate/rebuild 同口径）：
       // provider/规则集联网下载阻塞时 startCore 可能永不 settle。
       const ok = await this.startCoreWithTimeout(this.configPathForCleanup);
@@ -1595,7 +1670,6 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       AppLogger.info(TAG, `extension core recovered without rebuilding TUN (${reason})`);
     } catch (e) {
       if (!current()) { return; }
-      this.stopProtectMonitor();
       try {
         await coreBridge.stopCore();
       } catch (stopError) {
@@ -1623,19 +1697,45 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     }
   }
 
+  /** 当前实例是否仍持有进程级共享资源（Go 内核单例 + cacheDir 状态/心跳文件）。 */
+  private ownsSharedResources(): boolean {
+    if (!(this.instanceSeq > 0)) {
+      return true;
+    }
+    return this.instanceSeq === TunBoxVpnExtension.activeOwnerSeq
+      || (TunBoxVpnExtension.activeOwnerSeq === 0
+        && this.instanceSeq === TunBoxVpnExtension.processInstanceSeq);
+  }
+
+  /** 当前实例是否已被更新的 onCreate 实例取代或已被请求停止。 */
+  private isSupersededOrStopped(): boolean {
+    return this.stopped
+      || (this.instanceSeq > 0 && this.instanceSeq !== TunBoxVpnExtension.processInstanceSeq);
+  }
+
   private cleanupResources(): Promise<void> {
     if (this.cleanupPromise !== null) {
       return this.cleanupPromise;
     }
-    this.cleanupPromise = this.cleanupResourcesInternal().finally(() => {
-      this.cleanupPromise = null;
-    });
-    return this.cleanupPromise;
+    const chained: Promise<void> = TunBoxVpnExtension.activeCleanupChain
+      .then((): Promise<void> => this.cleanupResourcesInternal(),
+        (): Promise<void> => this.cleanupResourcesInternal())
+      .finally((): void => {
+        if (this.cleanupPromise === chained) {
+          this.cleanupPromise = null;
+        }
+      });
+    this.cleanupPromise = chained;
+    TunBoxVpnExtension.activeCleanupChain = chained.then((): void => {}, (): void => {});
+    return chained;
   }
 
   private async cleanupResourcesInternal(): Promise<void> {
     this.stopped = true;
     this.networkReady = false;
+    this.headlessSession = false;
+    this.sawVpnBearerOnce = false;
+    this.vpnBearerLossStrikes = 0;
     this.lifecycleGeneration++;
     const connection = this.connection;
     this.connection = null;
@@ -1644,10 +1744,10 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     this.stopLeaseTimer();
     this.stopMemSampler();
     this.stopNetworkAuthority();
-    this.stopProtectMonitor();
-    // 状态文件清理：删除权威态与兼容心跳文件，防止其他进程在陈旧窗口内把
-    // "已断开"误判为"内核还活着"（与 orchestrator.clearTunnelMarkers 双保险）。
-    if (this.heartbeatDir.length > 0) {
+    const isOwnerAtStart: boolean = this.ownsSharedResources();
+    // 状态文件清理：仅在仍持有进程级所有权时删除权威态与兼容心跳文件，防止同进程内
+    // 晚到的旧实例 onDestroy 把新实例刚写好的心跳/状态文件删除，诱发 UI 误判内核无响应。
+    if (isOwnerAtStart && this.heartbeatDir.length > 0) {
       const stale: string[] = [HEARTBEAT_FILE, HEARTBEAT_TMP_FILE, STATUS_FILE, MEM_FILE, MEM_TMP_FILE];
       for (const name of stale) {
         try {
@@ -1661,14 +1761,21 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     if (this.rebuildFlight !== null) { await this.rebuildFlight; }
     if (this.recoveryFlight !== null) { await this.recoveryFlight; }
     if (this.networkUpdateFlight !== null) { await this.networkUpdateFlight; }
-    this.protectCandidate = null;
     // 临时测速配置随扩展退出删除（无头测速无 TUN，配置不会被内核长期需要）。
     // 删的只是本实例自己的那份（文件名每次启动唯一，见 removePrivateConfig 注释）。
     this.removePrivateConfig(false);
-    try {
-      await coreBridge.stopCore();
-    } catch (e) {
-      AppLogger.warn(TAG, 'core cleanup failed');
+    if (this.ownsSharedResources()) {
+      try {
+        await coreBridge.stopCore();
+      } catch (e) {
+        AppLogger.warn(TAG, 'core cleanup failed');
+      }
+      if (this.instanceSeq > 0 && TunBoxVpnExtension.activeOwnerSeq === this.instanceSeq) {
+        TunBoxVpnExtension.activeOwnerSeq = 0;
+      }
+    } else {
+      AppLogger.info(TAG,
+        `skip shared core/state teardown for superseded instance (seq=${this.instanceSeq} owner=${TunBoxVpnExtension.activeOwnerSeq})`);
     }
     if (connection !== null) {
       try {
@@ -1682,8 +1789,21 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
 
   async onCreate(want: Want): Promise<void> {
     PersistentLogStore.init(this.context, 'vpn');
+    const mySeq: number = ++TunBoxVpnExtension.processInstanceSeq;
+    this.instanceSeq = mySeq;
+    // 进程级串行：同 `:vpn` 进程快速停启时必须等前一个实例的异步 cleanup 完成，
+    // 否则旧实例的 coreBridge.stopCore() 与 unlink(vpn_heartbeat.txt) 会直接击杀新会话。
+    await TunBoxVpnExtension.activeCleanupChain;
     if (this.cleanupPromise !== null) { await this.cleanupPromise; }
+    if (this.instanceSeq !== TunBoxVpnExtension.processInstanceSeq) {
+      AppLogger.info(TAG, `vpn onCreate superseded before start (seq=${mySeq})`);
+      return;
+    }
+    TunBoxVpnExtension.activeOwnerSeq = mySeq;
     this.stopped = false;
+    this.sawVpnBearerOnce = false;
+    this.vpnBearerLossStrikes = 0;
+    this.memCriticalCount = 0;
     this.lifecycleGeneration++;
     AppLogger.info(TAG, 'vpn onCreate');
     // 扩展进程可能先于 UIAbility 被系统拉起：geo 数据在这里也要保证就位。
@@ -1714,13 +1834,18 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       && ((params['headless'] as number) === 1);
     let configPath = (params !== undefined && params !== null) ? (params['configPath'] as string) : '';
     if (configPath === undefined || configPath.length === 0) {
-      // 自愈：系统冷启动扩展时 want.parameters 可能整体丢失（实测偶发，
+      configPath = await this.readCurrentTunnelConfigPath();
+      if (this.isSupersededOrStopped()) { return; }
+      if (configPath.length > 0) { headless = false; }
+    }
+    if (configPath === undefined || configPath.length === 0) {
+      // 旧版会话兼容：系统冷启动扩展时 want.parameters 可能整体丢失（实测偶发，
       // 表现为 configPath/headless 全空 → 走隧道分支建 TUN → 因找不到配置失败）。
       // 按 mtime 消歧恢复意图：测速配置较新 → headless；隧道配置存在 → 隧道。
       const cacheDir = this.context.cacheDir;
       // 测速配置每次启动一个文件名：取目录里最新的那份
       const testCfg = TunBoxVpnExtension.newestTestConfig(cacheDir);
-      const tunCfg = `${cacheDir}/mihomo_config.yaml`;
+      const tunCfg = `${cacheDir}/${PRIVATE_CONFIG_FILE}`;
       let testMtime = -1;
       let tunMtime = -1;
       if (testCfg.length > 0) {
@@ -1768,6 +1893,9 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
         // 旧连接可能已失效，忽略
       }
     }
+    if (this.isSupersededOrStopped()) {
+      return;
+    }
 
     // headless 测速模式(UI 预启动内核做真实协议测速): 不建 TUN、不请求 VPN
     // 授权、不启 protect/心跳 —— 只拉起内核开 127.0.0.1 的 mixed+API 端口。
@@ -1798,6 +1926,9 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       }
       if (!gateOk) {
         const recovered = await this.readStartParamsFallback(configPath);
+        if (this.isSupersededOrStopped()) {
+          return;
+        }
         if (recovered === null) {
           throw new Error('应用分流参数缺失或冲突，已拒绝恢复 VPN，请在应用内重新连接');
         }
@@ -1807,6 +1938,9 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       }
       this.appRouting = AppRoutingPolicy.fromTransport(mode, packagesJson, needsReview);
     } catch (e) {
+      if (this.isSupersededOrStopped()) {
+        return;
+      }
       const message = AppLogger.errText(e);
       this.reportStartError(configPath, message);
       AppLogger.error(TAG, message);
@@ -1863,40 +1997,58 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       this.applyAppRouting(config);
       this.connection = vpnExtension.createVpnConnection(this.context);
       const tunFd = await this.connection.create(config);
+      if (this.isSupersededOrStopped()) {
+        await this.cleanupResources();
+        return;
+      }
       this.platformTunFd = tunFd;
       AppLogger.info(TAG, 'TUN created');
 
-      // 同时启用进程级保护与逐 socket Protect 通道，避免出站流量回灌 TUN。
+      // 保留系统进程保护；Meow 的每个出站 socket 仍须先绑定物理网络。
       await this.connection.protectProcessNet();
+      if (this.isSupersededOrStopped()) {
+        await this.cleanupResources();
+        return;
+      }
       AppLogger.info(TAG, 'protectProcessNet enabled');
 
       const attached = await coreBridge.attachTun(tunFd, this.activeMtu);
+      if (this.isSupersededOrStopped()) {
+        await this.cleanupResources();
+        return;
+      }
       if (!attached) {
         throw new Error('内核桥加载失败（attachTun）');
       }
       AppLogger.info(TAG, 'attachTun ok');
-      const protectReady = await coreBridge.initProtect();
-      if (!protectReady) {
-        throw new Error('内核 Protect 通道初始化失败');
-      }
-      AppLogger.info(TAG, 'initProtect ok');
-      this.startProtectMonitor();
+      this.requirePhysicalNetwork();
 
       // 内核用户态栈的 MTU 必须与 VpnConfig.mtu 一致：启动前把配置里的 tun.mtu 对齐。
       this.ensureConfigMtu();
-      // startCore 在线程池执行，ArkTS 事件循环持续处理 Protect 请求。
+      // startCore 在线程池执行，不阻塞 ArkTS。
       const ok = await this.startCoreWithTimeout(configPath);
+      if (this.isSupersededOrStopped()) {
+        await this.cleanupResources();
+        return;
+      }
       AppLogger.info(TAG, `core start result: ${ok}`);
       if (!ok) {
         const coreErr = await coreBridge.lastError();
         throw new Error(coreErr.length > 0 ? coreErr : '内核启动失败（未知原因）');
       }
-      this.reportStartOk(configPath);
+      // 先发布权威状态快照并启动监控（同步落盘首份存活租约 vpn_heartbeat.txt），
+      // 再写 START_OK_FILE 通知 UI 就绪，避免 UI 刚建连即在首轮存活探针里撞见空白租约。
       this.publishStateSnapshot(configPath);
       this.networkReady = true;
       this.startCoreMonitor();
+      this.reportStartOk(configPath);
       this.flushNetworkUpdate();
+      if (typeof coreBridge.reclaimNativeMemory === 'function') { coreBridge.reclaimNativeMemory(); }
     } catch (e) {
+      if (this.isSupersededOrStopped()) {
+        await this.cleanupResources();
+        return;
+      }
       const msg = AppLogger.errText(e);
       const err = e as BusinessError;
       const code = typeof err.code === 'number' ? err.code : -1;
@@ -1912,11 +2064,18 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
   private async runHeadless(configPath: string): Promise<void> {
     try {
       AppLogger.info(TAG, 'headless test-core starting (no TUN / no VPN permission)');
+      this.headlessSession = true;
+      this.startNetworkAuthority();
+      this.requirePhysicalNetwork();
       // 测速核同样会在启动期同步加载订阅自带的 provider：硬超时取内核原生上界
       // （CORE_START_TIMEOUT_MS），早于它的都是内核在合法等待，不能打断。
       const startedAt = Date.now();
       const outcome = await this.runStage('headless startCore', coreBridge.startCore(configPath),
         CORE_START_TIMEOUT_MS);
+      if (this.isSupersededOrStopped()) {
+        await this.cleanupResources();
+        return;
+      }
       this.logCoreTailIfNeeded('headless startCore', outcome, Date.now() - startedAt);
       if (outcome.timedOut) {
         throw new Error(`测速内核启动超时（${Math.round(CORE_START_TIMEOUT_MS / 1000)}s 无响应），请导出诊断日志查看启动阶段`);
@@ -1925,9 +2084,15 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
         const coreErr = await coreBridge.lastError();
         throw new Error(coreErr.length > 0 ? coreErr : 'headless 内核启动失败');
       }
+      this.networkReady = true;
       this.reportStartOk(configPath);
+      this.flushNetworkUpdate();
       AppLogger.info(TAG, 'headless test-core started');
     } catch (e) {
+      if (this.isSupersededOrStopped()) {
+        await this.cleanupResources();
+        return;
+      }
       const msg = AppLogger.errText(e);
       this.reportStartError(configPath, `测速内核启动失败: ${msg}`);
       AppLogger.error(TAG, `headless start failed: ${msg}`);
@@ -1940,46 +2105,51 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
   }
 
   /**
-   * 内存压力自适应降级（P2，对标 iOS 50MB 上限的 oomKiller 自救）：
-   * - MEMORY_LEVEL_MODERATE：记日志（观察点，不动隧道）；
-   * - MEMORY_LEVEL_CRITICAL：留存原因、停止 VPN、清除自动连接意图，防止恢复风暴。
-   *   这是系统严重内存压力回调，不是根据固定 PSS 阈值误杀大规则配置。
+   * 内存压力观测回调：
+   *
+   * 2026-11-19 稳定性修复：HarmonyOS 在用户切换到大型前台应用（游戏/相机/视频/浏览器）时，
+   * 会常规向后台扩展广播 `MEMORY_LEVEL_CRITICAL` 作为缓存回收提醒，并不代表本进程已经 OOM。
+   * 旧实现在首次收到 `MEMORY_LEVEL_CRITICAL` 时就主动调用 `cleanupResources()` 拆掉正在工作的
+   * TUN 并把 `desiredConnected` 改成 `false` —— 直接造成「切去其他 App 就掉线且 VPN 图标消失」。
+   *
+   * 现在：只记诊断、刷日志、保持隧道与用户连接意图不变；若极端情况下系统 LMK 真把 `:vpn`
+   * 杀掉，持久化 `desiredConnected=true` 保持完整，UI 侧会准确同步真实状态或按有界策略恢复。
    */
   onMemoryLevel(level: number): void {
     if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL) {
-      if (this.memoryStopFlight !== null || this.stopped) { return; }
-      AppLogger.error(TAG, 'memory pressure CRITICAL; stopping VPN and disabling automatic recovery');
-      this.memoryStopFlight = this.stopForMemoryPressure().catch((e: Error): void => {
-        AppLogger.error(TAG, `memory pressure cleanup failed: ${AppLogger.errText(e)}`);
-      }).finally((): void => { this.memoryStopFlight = null; PersistentLogStore.flush(); });
+      if (this.stopped) { return; }
+      if (typeof coreBridge.reclaimNativeMemory === 'function') { coreBridge.reclaimNativeMemory(); }
+      this.memCriticalCount = (this.memCriticalCount > 0 ? this.memCriticalCount : 0) + 1;
+      AppLogger.warn(TAG,
+        `memory pressure CRITICAL in vpn extension (count=${this.memCriticalCount}, pssKb=${this.lastPssKb}); `
+        + 'keeping active VPN tunnel alive');
+      PersistentLogStore.flush();
+      this.recordMemoryPressureDiagnostic('system-memory-critical', 'kept-alive');
     } else if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE) {
-      AppLogger.info(TAG, 'memory pressure MODERATE in vpn extension');
+      if (typeof coreBridge.reclaimNativeMemory === 'function') { coreBridge.reclaimNativeMemory(); }
+      AppLogger.info(TAG, `memory pressure MODERATE in vpn extension (pssKb=${this.lastPssKb})`);
     }
   }
 
-  private async stopForMemoryPressure(): Promise<void> {
-    const expectedGeneration = this.lifecycleGeneration + 1;
-    // Preserve the reason outside transient tunnel markers (which cleanup removes).
+  private recordMemoryPressureDiagnostic(reason: string, action: string): void {
     try {
-      const f = fs.openSync(`${this.context.filesDir}/diagnostics/memory-pressure.json`,
+      const dir = `${this.context.filesDir}/diagnostics`;
+      try { fs.mkdirSync(dir, true); } catch (_mkErr) {}
+      const rec = new MemoryPressureRecord();
+      rec.sampledAt = Date.now();
+      rec.reason = reason;
+      rec.action = action;
+      rec.count = this.memCriticalCount;
+      rec.pssKb = this.lastPssKb;
+      const f = fs.openSync(`${dir}/memory-pressure.json`,
         fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      try { fs.writeSync(f.fd, JSON.stringify({ sampledAt: Date.now(), reason: 'system-memory-critical' })); }
-      finally { fs.closeSync(f); }
-    } catch (_e) { /* persistent app log is the fallback */ }
-    const cleanup = this.cleanupResources(); // synchronously cancels timers/recovery first
-    try {
-      await SettingsService.init(this.context);
-      const snap = await SettingsService.loadSnapshot();
-      if (this.lifecycleGeneration === expectedGeneration && this.stopped) {
-        snap.desiredConnected = false;
-        snap.phase = 'failed';
-        snap.sessionGeneration += 1;
-        snap.savedAt = Date.now();
-        await SettingsService.saveSnapshot(snap);
+      try {
+        fs.writeSync(f.fd, JSON.stringify(rec));
+      } finally {
+        fs.closeSync(f);
       }
-    } finally { await cleanup; }
-    if (this.lifecycleGeneration === expectedGeneration && this.stopped) {
-      this.writeStatus('failed', false, 'memCritical: 系统内存严重不足，已停止 VPN，请手动重新连接');
+    } catch (_e) {
+      // 持久日志已作为兜底
     }
   }
 

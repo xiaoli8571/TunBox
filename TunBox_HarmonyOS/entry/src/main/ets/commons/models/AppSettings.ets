@@ -219,13 +219,17 @@ export class AppSettingsJson {
    * 与扩展下发的 TUN sentinel 始终保持同步，确保全设备 DNS 经内核处理。
    */
   dnsOverrideEnabled: boolean = false;
+  /** 保护隧道接管的业务 DNS；不改变代理服务器的引导解析。 */
+  dnsLeakProtectionEnabled: boolean = false;
+  /** 保护隧道中的常见 WebRTC STUN UDP 流量。 */
+  webRtcLeakProtectionEnabled: boolean = false;
   /**
    * 订阅配额提醒（流量不足/即将到期发系统通知）。默认开启。
    * 阈值常量见 SubscriptionQuotaService：流量剩 <10% 或 3 天内到期。
    */
   quotaNotifyEnabled: boolean = true;
   /**
-   * geo 资产下载源偏好（geoip.metadb / Model.bin / 去广告 MRS）：
+   * geo 资产下载源偏好（geoip.metadb / 去广告 MRS）：
    * auto=实测可达性默认序 / jsdelivr=CDN 优先 / ghproxy=加速前缀优先 / github=官方直链优先。
    * 偏好源排在候选表最前，失败仍按余下顺序回退；非法值回落 auto。
    */
@@ -400,6 +404,10 @@ export class AppSettings {
   ipv6Enabled: boolean = false;
   /** DNS 覆写开关（默认 false；语义见 AppSettingsJson.dnsOverrideEnabled 注释） */
   dnsOverrideEnabled: boolean = false;
+  /** 保护隧道接管的业务 DNS；不改变代理服务器的引导解析。 */
+  dnsLeakProtectionEnabled: boolean = false;
+  /** 保护隧道中的常见 WebRTC STUN UDP 流量。 */
+  webRtcLeakProtectionEnabled: boolean = false;
   /** 订阅配额提醒开关（默认 true；阈值见 SubscriptionQuotaService） */
   quotaNotifyEnabled: boolean = true;
   /** geo 资产下载源偏好：auto/jsdelivr/ghproxy/github（非法回落 auto） */
@@ -460,6 +468,8 @@ export class AppSettings {
     j.coreLogLevel = this.coreLogLevel;
     j.ipv6Enabled = this.ipv6Enabled;
     j.dnsOverrideEnabled = this.dnsOverrideEnabled;
+    j.dnsLeakProtectionEnabled = this.dnsLeakProtectionEnabled;
+    j.webRtcLeakProtectionEnabled = this.webRtcLeakProtectionEnabled;
     j.quotaNotifyEnabled = this.quotaNotifyEnabled;
     j.assetSource = this.assetSource;
     j.quotaAlertMarks = this.quotaAlertMarks;
@@ -723,6 +733,8 @@ export class AppSettings {
     // DNS 配置覆写：默认 false（缺字段/非法值优先使用已启用的订阅 DNS），
     // 保留显式保存的 true/false；两种来源都保留 DNS 与 TUN 劫持，订阅 DNS 不可用时回退应用默认块。
     s.dnsOverrideEnabled = typeof j.dnsOverrideEnabled === 'boolean' ? j.dnsOverrideEnabled : false;
+    s.dnsLeakProtectionEnabled = j.dnsLeakProtectionEnabled === true;
+    s.webRtcLeakProtectionEnabled = j.webRtcLeakProtectionEnabled === true;
     // 2026-10-23 用户口径：配额提醒恒开（设置页已去掉这个开关，默认就是开）。
     // 旧配置里存过 false 的也一律置 true —— 否则升级后「开关没了却也不提醒」，
     // 等于悄悄把功能弄丢。

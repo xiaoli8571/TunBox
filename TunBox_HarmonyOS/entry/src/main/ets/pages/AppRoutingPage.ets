@@ -113,6 +113,7 @@ const PRESET_APPS: PresetApp[] = [
 @Entry
 @Component
 struct AppRoutingPage {
+  @State private wideLayout: boolean = false;
   @StorageLink('theme_revision') themeRevision: number = 0;
   @State mode: string = 'all';
   @State included: string[] = [];
@@ -123,7 +124,6 @@ struct AppRoutingPage {
   @State needsReview: boolean = false;
   @State query: string = '';
   @State selectedOnly: boolean = false;
-  @State nameSort: boolean = false;
   @State rows: RoutingRow[] = [];
   @State busy: boolean = true;
   @State ready: boolean = false;
@@ -133,6 +133,9 @@ struct AppRoutingPage {
   @State batchMode: boolean = false;
   @State pendingDeletes: string[] = [];
   private original: string = '';
+  /** 搜索防抖与入场延迟加载的定时器句柄（页面销毁时清理）。 */
+  private searchTimer: number = -1;
+  private loadTimer: number = -1;
   private orchestrator: ConnectionOrchestrator = ConnectionOrchestrator.instance();
   private inputDialog: CustomDialogController = new CustomDialogController({
     builder: RoutingInputDialog({ onAdd: (text: string, label: string): boolean => this.addPackages(text, label) }),
@@ -140,7 +143,18 @@ struct AppRoutingPage {
   });
 
   // 入场转场期间不抢 UI 线程：读配置延到转场之后（2026-10-17 用户反馈进入页面卡顿）
-  aboutToAppear(): void { setTimeout((): void => { this.load(); }, 240); }
+  aboutToAppear(): void { this.loadTimer = setTimeout((): void => { this.loadTimer = -1; this.load(); }, 240); }
+
+  aboutToDisappear(): void {
+    if (this.loadTimer >= 0) { clearTimeout(this.loadTimer); this.loadTimer = -1; }
+    if (this.searchTimer >= 0) { clearTimeout(this.searchTimer); this.searchTimer = -1; }
+  }
+
+  /** 输入停顿 150ms 后再重建列表，避免每个按键都整表过滤排序。 */
+  private scheduleSearch(): void {
+    if (this.searchTimer >= 0) { clearTimeout(this.searchTimer); }
+    this.searchTimer = setTimeout((): void => { this.searchTimer = -1; this.rebuild(); }, 150);
+  }
 
   private async load(): Promise<void> {
     try {
@@ -174,28 +188,31 @@ struct AppRoutingPage {
     this.rebuild();
   }
 
-  private addRow(rows: RoutingRow[], name: string, label: string, source: string): void {
-    if (rows.some((r: RoutingRow) => r.bundleName === name)) { return; }
+  private addRow(rows: RoutingRow[], seen: Set<string>, selected: Set<string>, name: string, label: string, source: string): void {
+    if (seen.has(name)) { return; }
+    seen.add(name);
     const row = new RoutingRow();
     row.bundleName = name;
     row.label = label.length > 0 ? label : name;
     row.source = source;
-    row.selected = this.mode !== 'all' && this.current().includes(name);
+    row.selected = this.mode !== 'all' && selected.has(name);
     rows.push(row);
   }
 
   private rebuild(): void {
     const rows: RoutingRow[] = [];
+    const seen: Set<string> = new Set<string>();
+    const selected: Set<string> = new Set<string>(this.current());
     // 预置鸿蒙常用应用包名（用户 2026-10-14 提供）：默认全部不勾选，
     // 用户按需勾选（selected 仅在已存名单中才置位，见 addRow）。
     // 2026-10-18 用户要求：**自带包名也必须能删** —— 这里跳过用户已删除的那些
     // （removedPresets 已持久化），否则删掉后 rebuild() 又把它们加回来。
     for (const preset of PRESET_APPS) {
       if (this.removedPresets.includes(preset.bundleName)) { continue; }
-      this.addRow(rows, preset.bundleName, preset.label, '预置 · 常用应用');
+      this.addRow(rows, seen, selected, preset.bundleName, preset.label, '预置 · 常用应用');
     }
-    for (const app of this.customApps) { this.addRow(rows, app.bundleName, app.label, '手动添加 · 安装状态未确认'); }
-    for (const name of this.included.concat(this.excluded)) { this.addRow(rows, name, '', '已有名单 · 安装状态未确认'); }
+    for (const app of this.customApps) { this.addRow(rows, seen, selected, app.bundleName, app.label, '手动添加 · 安装状态未确认'); }
+    for (const name of this.included.concat(this.excluded)) { this.addRow(rows, seen, selected, name, '', '已有名单 · 安装状态未确认'); }
     const keyword = this.query.trim().toLowerCase();
     // 顺序必须稳定（仅按名称）：此前"已选排前面"会让每次勾选都整列跳动，
     // ForEach 复用 Checkbox 时视觉/事件错位（第一次点落在错位的行上）。
@@ -204,7 +221,7 @@ struct AppRoutingPage {
       && (r.label.toLowerCase().includes(keyword) || r.bundleName.toLowerCase().includes(keyword)))
       .sort((a: RoutingRow, b: RoutingRow) => a.label.localeCompare(b.label));
     // 批量删除的勾选只保留仍存在的条目（搜索过滤不清空勾选，删除后不留幽灵计数）
-    this.pendingDeletes = this.pendingDeletes.filter((name: string) => rows.some((r: RoutingRow) => r.bundleName === name));
+    this.pendingDeletes = this.pendingDeletes.filter((name: string) => seen.has(name));
     this.dirty = this.fingerprint() !== this.original;
   }
 
@@ -328,10 +345,22 @@ struct AppRoutingPage {
     } catch (e) { /* 取消不改变草稿。 */ }
   }
 
+  /** 名单中应用的显示名：预置或手动目录优先，没有则返回空串。 */
+  private labelOf(name: string): string {
+    const preset = PRESET_APPS.find((p: PresetApp): boolean => p.bundleName === name);
+    if (preset !== undefined) { return preset.label; }
+    const custom = this.customApps.find((app: AppRoutingCustomApp): boolean => app.bundleName === name);
+    return custom !== undefined ? custom.label : '';
+  }
+
   private async exportList(): Promise<void> {
     try {
-      await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.current().join('\n')));
-      this.toast('当前名单已复制，每行一个包名');
+      const lines: string[] = this.current().map((name: string): string => {
+        const label: string = this.labelOf(name);
+        return label.length > 0 ? `${label}|${name}` : name;
+      });
+      await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, lines.join('\n')));
+      this.toast('当前名单已复制，格式为“名称|包名”，可直接粘贴导入');
     } catch (e) { this.toast('复制失败，请重试'); }
   }
 
@@ -408,8 +437,6 @@ struct AppRoutingPage {
       .fontColor(this.mode === mode ? TunBoxColors.primaryFor(this.themeRevision) : TunBoxColors.textSecondaryFor(this.themeRevision))
       .padding({ top: 8, bottom: 8 }).layoutWeight(1).textAlign(TextAlign.Center).borderRadius(8)
       .backgroundColor(this.mode === mode ? TunBoxColors.surfaceCard(this.themeRevision) : Color.Transparent)
-      // 分段切换：选中块的底色淡过去，不再硬切
-      .animation(TunBoxMotion.stateChange())
       .onClick(() => this.selectMode(mode))
   }
 
@@ -428,7 +455,7 @@ struct AppRoutingPage {
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
       Column() {
         // 顶部导航（文档 §2.1）：返回接既有 back()（含未保存草稿确认），rightSlot 承载既有「保存」按钮
-        TopNavBar({ title: '应用分流', hasBack: true, onBack: (): void => { this.back(); } }) {
+        TopNavBar({ title: '应用分流', hasBack: true, wideLayout: this.wideLayout, onBack: (): void => { this.back(); } }) {
           Row({ space: 8 }) {
             Button(this.busy ? '请稍候' : '保存').fontSize(14)
               .backgroundColor(TunBoxColors.primaryFor(this.themeRevision)).fontColor(TunBoxColors.textOnPrimary)
@@ -437,165 +464,189 @@ struct AppRoutingPage {
               .onClick(() => { this.save(); })
           }
         }
-        Column({ space: 12 }) {
-          // 三段分流模式条（文档 §3.3：整条 92% 宽 / controlTrackSoft 轨道 / 圆角 12 / padding 4；
-          // 模式值 'all' | 'exclude' | 'include'、判定与保存格式全部沿用既有实现，只替换标签文案）
-          Row({ space: 4 }) {
-            this.ModeChip('all', '全部代理')
-            this.ModeChip('exclude', '排除所选 (分流直连)')
-            this.ModeChip('include', '仅限所选')
-          }.width('92%').padding(4).borderRadius(12).backgroundColor(TunBoxColors.controlTrackSoft(this.themeRevision))
-            .alignSelf(ItemAlign.Center)
-            .enabled(this.ready && !this.busy)
-          // 既有模式说明卡（文案与判定不变；视觉换成描边卡配方，去掉玻璃/模糊/backgroundEffect/阴影）
-          Column({ space: 7 }) {
-            Text(this.needsReview ? '旧名单存在冲突，请先明确选择一种模式'
-              : this.mode === 'all' ? '所有应用进入 VPN'
-              : `${this.mode === 'include' ? '仅接管' : '已排除'} ${this.current().length} 个应用`)
-              .fontSize(16).fontWeight(FontWeight.Bold).fontColor(TunBoxColors.textPrimaryFor(this.themeRevision)).width('100%')
-            Text(this.mode === 'all' ? '两份名单仍保留，但当前均不启用。'
-              : this.mode === 'include' ? '仅所选应用进入 VPN，其余应用直接联网。' : '所选应用直接联网，其余应用进入 VPN。')
-              .fontSize(12).fontColor(TunBoxColors.textSecondaryFor(this.themeRevision)).width('100%')
-            Text('进入 VPN 后仍按规则 / 全局模式处理，不代表强制走代理节点。')
+        Flex({ direction: this.wideLayout ? FlexDirection.Row : FlexDirection.Column,
+          alignItems: ItemAlign.Stretch }) {
+          Column({ space: 12 }) {
+            // 三段分流模式条（文档 §3.3：整条 92% 宽 / controlTrackSoft 轨道 / 圆角 12 / padding 4；
+            // 模式值 'all' | 'exclude' | 'include'、判定与保存格式全部沿用既有实现，只替换标签文案）
+            Row({ space: 4 }) {
+              this.ModeChip('all', '全部代理')
+              this.ModeChip('exclude', '排除所选 (分流直连)')
+              this.ModeChip('include', '仅限所选')
+            }.width(this.wideLayout ? '100%' : '92%').padding(4).borderRadius(12).backgroundColor(TunBoxColors.controlTrackSoft(this.themeRevision))
+              .alignSelf(ItemAlign.Center)
+              .enabled(this.ready && !this.busy)
+            // 既有模式说明卡（文案与判定不变；视觉换成描边卡配方，去掉玻璃/模糊/backgroundEffect/阴影）
+            Column({ space: 7 }) {
+              Text(this.needsReview ? '旧名单存在冲突，请先明确选择一种模式'
+                : this.mode === 'all' ? '所有应用进入 VPN'
+                : `${this.mode === 'include' ? '仅接管' : '已排除'} ${this.current().length} 个应用`)
+                .fontSize(16).fontWeight(FontWeight.Bold).fontColor(TunBoxColors.textPrimaryFor(this.themeRevision)).width('100%')
+              Text(this.mode === 'all' ? '两份名单仍保留，但当前均不启用。'
+                : this.mode === 'include' ? '仅所选应用进入 VPN，其余应用直接联网。' : '所选应用直接联网，其余应用进入 VPN。')
+                .fontSize(12).fontColor(TunBoxColors.textSecondaryFor(this.themeRevision)).width('100%')
+              Text('进入 VPN 后仍按规则 / 全局模式处理，不代表强制走代理节点。')
+                .fontSize(11).fontColor(TunBoxColors.textMutedFor(this.themeRevision)).width('100%')
+            }.width('100%').padding(16).borderRadius(TunBoxGeometry.cardRadiusSmall)
+              .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+              .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+            Text('当前 SDK 不支持读取完整安装列表。以下是常用目录与手动名单，不代表本机已安装；字形为名称标识，并非应用图标。')
               .fontSize(11).fontColor(TunBoxColors.textMutedFor(this.themeRevision)).width('100%')
-          }.width('100%').padding(16).borderRadius(TunBoxGeometry.cardRadiusSmall)
-            .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
-            .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
-          Text('当前 SDK 不支持读取完整安装列表。以下是常用目录与手动名单，不代表本机已安装；字形为名称标识，并非应用图标。')
-            .fontSize(11).fontColor(TunBoxColors.textMutedFor(this.themeRevision)).width('100%')
-          // 搜索框（文档 §3.3：高 42 / surfaceCard 底 / 圆角 14 / 描边 cardBorder / 前置 ic_search 16 textMuted；
-          // 搜索过滤逻辑不变）
-          Row({ space: 8 }) {
-            Image($r('app.media.ic_search')).width(16).height(16).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
-            TextInput({ text: this.query, placeholder: '搜索应用名称或鸿蒙包名 (BundleName)...' })
-              .fontSize(14).fontColor(TunBoxColors.textPrimaryFor(this.themeRevision)).placeholderColor(TunBoxColors.textMutedFor(this.themeRevision))
-              .backgroundColor(Color.Transparent).padding(0).height('100%').layoutWeight(1)
-              .onChange((v: string) => { this.query = v; this.rebuild(); })
-          }.width('100%').height(42).padding({ left: 12, right: 12 })
-            .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision)).borderRadius(TunBoxGeometry.controlRadius)
-            .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
-          // 过滤行：左侧统计与「已选择」筛选；右侧排序 + 批量删除入口（批量删除在任何模式下都能用）
-          Row({ space: 12 }) {
-            Text(this.batchMode ? `已勾选 (${this.pendingDeletes.length})`
-              : (this.selectedOnly ? `已选择 (${this.current().length})` : `可用目录 (${this.rows.length})`))
-              .fontColor(this.batchMode && this.pendingDeletes.length > 0 ? TunBoxColors.danger : TunBoxColors.primaryFor(this.themeRevision)).fontSize(13)
-              .onClick(() => { if (this.batchMode) { return; } this.selectedOnly = !this.selectedOnly; this.rebuild(); })
-            Blank()
-            Text(this.nameSort ? '名称排序' : '已选置顶').fontSize(12).fontColor(TunBoxColors.textSecondaryFor(this.themeRevision))
-              .onClick(() => { if (this.batchMode) { return; } this.nameSort = !this.nameSort; this.rebuild(); })
-            Text(this.batchMode ? '完成' : '批量删除').fontSize(12)
-              .fontColor(this.batchMode ? TunBoxColors.primaryFor(this.themeRevision) : TunBoxColors.textSecondaryFor(this.themeRevision))
-              .padding({ left: 4, top: 4, bottom: 4 })
-              .onClick(() => this.toggleBatchMode())
-          }.width('100%')
-          // 应用行（文档 §3.3：44 方形首字图标 / 应用名 15 Bold + 类别来源 chip /
-          // bundleName 11 textMuted 单行省略 / 右侧 Checkbox select 色 primary；
-          // 勾选 guard、移除条目入口、ForEach 键均沿用既有实现）
-          List({ space: 10 }) {
-            ForEach(this.rows, (row: RoutingRow) => {
-              ListItem() {
-                Row({ space: 12 }) {
-                  Text(row.label.substring(0, 1)).fontSize(17).fontWeight(FontWeight.Bold)
-                    .fontColor(TunBoxColors.primaryFor(this.themeRevision))
-                    .width(44).height(44).textAlign(TextAlign.Center).borderRadius(12)
-                    .backgroundColor(this.iconBg(row.bundleName))
-                  Column({ space: 4 }) {
-                    Row({ space: 6 }) {
-                      Text(row.label).fontSize(15).fontWeight(FontWeight.Bold).fontColor(TunBoxColors.textPrimaryFor(this.themeRevision))
-                        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-                      Text(row.source).fontSize(10).fontColor(TunBoxColors.textSecondaryFor(this.themeRevision)).maxLines(1)
-                        .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-                        .backgroundColor(TunBoxColors.chipBg(this.themeRevision)).borderRadius(4)
-                    }.width('100%')
-                    Text(row.bundleName).fontSize(11).fontColor(TunBoxColors.textMutedFor(this.themeRevision)).maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-                    if (!this.batchMode) {
-                      Text('移除条目').fontSize(11).fontColor(TunBoxColors.primaryFor(this.themeRevision))
-                        .padding({ top: 5, bottom: 5 }).onClick(() => this.removeEntry(row.bundleName))
-                    }
-                  }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                  Checkbox({ name: row.bundleName })
-                    .select(this.batchMode ? this.pendingDeletes.includes(row.bundleName) : row.selected)
-                    .selectedColor(this.batchMode ? TunBoxColors.danger : TunBoxColors.primaryFor(this.themeRevision))
-                    .enabled(this.batchMode ? !this.busy : (this.mode !== 'all' && !this.busy))
-                    .onChange((checked: boolean) => {
-                      if (this.batchMode) {
-                        // 进入批量模式时 .select() 变化也会触发一次 onChange，必须先对齐模型状态再动手
-                        if (checked !== this.pendingDeletes.includes(row.bundleName)) { this.toggleDelete(row.bundleName); }
-                        return;
-                      }
-                      // guard 必须查实时名单状态（rebuild 每次 new 新 row 对象，
-                      // ForEach 复用组件时闭包捕获的可能是旧对象）
-                      if (checked !== this.current().includes(row.bundleName)) { this.toggle(row.bundleName); }
-                    })
-                }.width('100%').padding(14).borderRadius(18)
-                  .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
-                  .border({
-                    width: 1,
-                    color: this.batchMode && this.pendingDeletes.includes(row.bundleName)
-                      ? TunBoxColors.danger : TunBoxColors.cardBorder(this.themeRevision)
-                  })
-              }
-            }, (row: RoutingRow) => `${row.bundleName}:${row.selected}:`
-              + `${this.batchMode && this.pendingDeletes.includes(row.bundleName) ? 1 : 0}`)
-            if (this.rows.length === 0) {
-              ListItem() { Text('没有匹配项，可手动添加鸿蒙包名。').fontSize(13).fontColor(TunBoxColors.textSecondaryFor(this.themeRevision)).padding(22) }
-            }
-          }.width('100%').layoutWeight(1).scrollBar(BarState.Auto) .edgeEffect(EdgeEffect.Spring)
-        .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(TunBoxGeometry.scrollFadeEdge) })
-          if (this.resultText.length > 0) { Text(this.resultText).fontSize(12).fontColor(TunBoxColors.primaryFor(this.themeRevision)).width('100%') }
-        }.width('100%').layoutWeight(1).padding({
-          left: TunBoxGeometry.pagePadding, right: TunBoxGeometry.pagePadding, top: 8, bottom: 8
-        }).width('100%')
-        // 底部固定操作 Dock（文档 §3.3）：批量删除模式换成「删除所选」，其余入口保持原样
-        Column({ space: 8 }) {
-          Row({ space: 16 }) {
-            Text('全选当前结果').fontSize(12).fontColor(TunBoxColors.primaryFor(this.themeRevision))
-              .onClick(() => { if (this.batchMode) { this.selectVisibleForDelete(true); } else { this.selectVisible(true); } })
-            Text(this.batchMode ? '取消全选' : '取消当前结果').fontSize(12).fontColor(TunBoxColors.textSecondaryFor(this.themeRevision))
-              .onClick(() => { if (this.batchMode) { this.selectVisibleForDelete(false); } else { this.selectVisible(false); } })
-            Blank()
-            Text(this.batchMode ? `已勾选 ${this.pendingDeletes.length} 项` : (this.dirty ? '草稿未保存' : '无未保存更改'))
-              .fontSize(11)
-              .fontColor(this.batchMode && this.pendingDeletes.length > 0 ? TunBoxColors.danger : TunBoxColors.textMutedFor(this.themeRevision))
-          }.width('100%').enabled(this.ready && !this.busy && (this.batchMode || this.mode !== 'all'))
-          Row({ space: 12 }) {
-            if (this.batchMode) {
-              Button(`删除所选（${this.pendingDeletes.length}）`).layoutWeight(1).height(46)
-                .fontSize(14).fontWeight(FontWeight.Bold)
-                .fontColor(this.pendingDeletes.length > 0 ? TunBoxColors.textOnPrimary : TunBoxColors.textSecondaryFor(this.themeRevision))
-                .backgroundColor(this.pendingDeletes.length > 0 ? TunBoxColors.danger : TunBoxColors.controlTrackSoft(this.themeRevision))
-                .borderRadius(TunBoxGeometry.controlRadius)
-                .enabled(this.pendingDeletes.length > 0 && !this.busy)
-                .onClick(() => { this.deleteSelected(); })
-              Button('完成').height(46).padding({ left: 20, right: 20 })
-                .fontSize(14).fontWeight(FontWeight.Medium)
-                .fontColor(TunBoxColors.primaryFor(this.themeRevision)).backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
-                .borderRadius(TunBoxGeometry.controlRadius)
-                .onClick(() => this.toggleBatchMode())
-            } else {
-              Button() {
-                Row({ space: 6 }) {
-                  Image($r('app.media.ic_plus')).width(16).height(16).fillColor(TunBoxColors.textOnPrimary)
-                  Text('添加/导入应用').fontSize(14).fontWeight(FontWeight.Bold).fontColor(TunBoxColors.textOnPrimary)
+          }
+          .width(this.wideLayout ? '40%' : '100%')
+          .flexShrink(0)
+          .padding({ left: TunBoxGeometry.pagePadding,
+            right: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : TunBoxGeometry.pagePadding,
+            top: 8, bottom: this.wideLayout ? 8 : 12 })
+
+          Column() {
+            Column({ space: 12 }) {
+              // 搜索过滤逻辑不变）
+              Row({ space: 8 }) {
+                Image($r('app.media.ic_search')).width(16).height(16).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
+                TextInput({ text: this.query, placeholder: '搜索应用名称或鸿蒙包名 (BundleName)...' })
+                  .fontSize(14).fontColor(TunBoxColors.textPrimaryFor(this.themeRevision)).placeholderColor(TunBoxColors.textMutedFor(this.themeRevision))
+                  .backgroundColor(Color.Transparent).padding(0).height('100%').layoutWeight(1)
+                  .onChange((v: string) => { this.query = v; this.scheduleSearch(); })
+              }.width('100%').height(42).padding({ left: 12, right: 12 })
+                .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision)).borderRadius(TunBoxGeometry.controlRadius)
+                .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+              // 过滤行：左侧统计与「已选择」筛选；右侧排序 + 批量删除入口（批量删除在任何模式下都能用）
+              Row({ space: 12 }) {
+                Text(this.batchMode ? `已勾选 (${this.pendingDeletes.length})`
+                  : (this.selectedOnly ? `已选择 (${this.current().length})` : `可用目录 (${this.rows.length})`))
+                  .fontColor(this.batchMode && this.pendingDeletes.length > 0 ? TunBoxColors.danger : TunBoxColors.primaryFor(this.themeRevision)).fontSize(13)
+                  .onClick(() => { if (this.batchMode) { return; } this.selectedOnly = !this.selectedOnly; this.rebuild(); })
+                Blank()
+                Text(this.batchMode ? '完成' : '批量删除').fontSize(12)
+                  .fontColor(this.batchMode ? TunBoxColors.primaryFor(this.themeRevision) : TunBoxColors.textSecondaryFor(this.themeRevision))
+                  .padding({ left: 4, top: 4, bottom: 4 })
+                  .onClick(() => this.toggleBatchMode())
+              }.width('100%')
+              // 应用行（文档 §3.3：44 方形首字图标 / 应用名 15 Bold + 类别来源 chip /
+              // bundleName 11 textMuted 单行省略 / 右侧 Checkbox select 色 primary；
+              // 勾选 guard、移除条目入口、ForEach 键均沿用既有实现）
+              List({ space: 10 }) {
+                ForEach(this.rows, (row: RoutingRow) => {
+                  ListItem() {
+                    Row({ space: 12 }) {
+                      Text(row.label.substring(0, 1)).fontSize(17).fontWeight(FontWeight.Bold)
+                        .fontColor(TunBoxColors.primaryFor(this.themeRevision))
+                        .width(44).height(44).textAlign(TextAlign.Center).borderRadius(12)
+                        .backgroundColor(this.iconBg(row.bundleName))
+                      Column({ space: 4 }) {
+                        Row({ space: 6 }) {
+                          Text(row.label).fontSize(15).fontWeight(FontWeight.Bold).fontColor(TunBoxColors.textPrimaryFor(this.themeRevision))
+                            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+                          Text(row.source).fontSize(10).fontColor(TunBoxColors.textSecondaryFor(this.themeRevision)).maxLines(1)
+                            .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                            .backgroundColor(TunBoxColors.chipBg(this.themeRevision)).borderRadius(4)
+                        }.width('100%')
+                        Text(row.bundleName).fontSize(11).fontColor(TunBoxColors.textMutedFor(this.themeRevision)).maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+                        if (!this.batchMode) {
+                          Text('移除条目').fontSize(11).fontColor(TunBoxColors.primaryFor(this.themeRevision))
+                            // 扩大点击热区：原上下 5vp 过小，易点空
+                            .padding({ top: 8, bottom: 8, right: 16 })
+                            .onClick(() => this.removeEntry(row.bundleName))
+                        }
+                      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+                      Checkbox({ name: row.bundleName })
+                        .select(this.batchMode ? this.pendingDeletes.includes(row.bundleName) : row.selected)
+                        .selectedColor(this.batchMode ? TunBoxColors.danger : TunBoxColors.primaryFor(this.themeRevision))
+                        .enabled(this.batchMode ? !this.busy : (this.mode !== 'all' && !this.busy))
+                        .onChange((checked: boolean) => {
+                          if (this.batchMode) {
+                            // 进入批量模式时 .select() 变化也会触发一次 onChange，必须先对齐模型状态再动手
+                            if (checked !== this.pendingDeletes.includes(row.bundleName)) { this.toggleDelete(row.bundleName); }
+                            return;
+                          }
+                          // guard 必须查实时名单状态（rebuild 每次 new 新 row 对象，
+                          // ForEach 复用组件时闭包捕获的可能是旧对象）
+                          if (checked !== this.current().includes(row.bundleName)) { this.toggle(row.bundleName); }
+                        })
+                    }.width('100%').padding(14).borderRadius(18)
+                      .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+                      .border({
+                        width: 1,
+                        color: this.batchMode && this.pendingDeletes.includes(row.bundleName)
+                          ? TunBoxColors.danger : TunBoxColors.cardBorder(this.themeRevision)
+                      })
+                  }
+                }, (row: RoutingRow) => `${row.bundleName}:${row.selected}:`
+                  + `${this.batchMode && this.pendingDeletes.includes(row.bundleName) ? 1 : 0}`)
+                if (this.rows.length === 0) {
+                  ListItem() { Text('没有匹配项，可手动添加鸿蒙包名。').fontSize(13).fontColor(TunBoxColors.textSecondaryFor(this.themeRevision)).padding(22) }
                 }
-              }
-              .layoutWeight(1).height(46).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
-              .borderRadius(TunBoxGeometry.controlRadius)
-              .onClick(() => this.inputDialog.open())
-              Button('导出规则').height(46).padding({ left: 20, right: 20 })
-                .fontSize(14).fontWeight(FontWeight.Medium)
-                .fontColor(TunBoxColors.primaryFor(this.themeRevision)).backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
-                .borderRadius(TunBoxGeometry.controlRadius)
-                .onClick(() => this.exportList())
+              }.width('100%').layoutWeight(1).scrollBar(BarState.Auto) .edgeEffect(EdgeEffect.Spring)
+            .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(TunBoxGeometry.scrollFadeEdge) })
+              if (this.resultText.length > 0) { Text(this.resultText).fontSize(12).fontColor(TunBoxColors.primaryFor(this.themeRevision)).width('100%') }
             }
-          }.width('100%').enabled(this.ready && !this.busy && (this.batchMode || this.mode !== 'all'))
-        }.width('100%').padding({
-          left: TunBoxGeometry.pagePadding, right: TunBoxGeometry.pagePadding, top: 10, bottom: 24
-        }).backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
-          .border({ width: { top: 1 }, color: TunBoxColors.cardBorder(this.themeRevision) })
-          .width('100%')
+            .width('100%')
+            .layoutWeight(1)
+            .padding({ left: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : TunBoxGeometry.pagePadding,
+              right: TunBoxGeometry.pagePadding, top: this.wideLayout ? 8 : 0, bottom: 8 })
+
+            Column({ space: 8 }) {
+              Row({ space: 16 }) {
+                Text('全选当前结果').fontSize(12).fontColor(TunBoxColors.primaryFor(this.themeRevision))
+                  .onClick(() => { if (this.batchMode) { this.selectVisibleForDelete(true); } else { this.selectVisible(true); } })
+                Text(this.batchMode ? '取消全选' : '取消当前结果').fontSize(12).fontColor(TunBoxColors.textSecondaryFor(this.themeRevision))
+                  .onClick(() => { if (this.batchMode) { this.selectVisibleForDelete(false); } else { this.selectVisible(false); } })
+                Blank()
+                Text(this.batchMode ? `已勾选 ${this.pendingDeletes.length} 项` : (this.dirty ? '草稿未保存' : '无未保存更改'))
+                  .fontSize(11)
+                  .fontColor(this.batchMode && this.pendingDeletes.length > 0 ? TunBoxColors.danger : TunBoxColors.textMutedFor(this.themeRevision))
+              }.width('100%').enabled(this.ready && !this.busy && (this.batchMode || this.mode !== 'all'))
+              Row({ space: 12 }) {
+                if (this.batchMode) {
+                  Button(`删除所选（${this.pendingDeletes.length}）`).layoutWeight(1).height(46)
+                    .fontSize(14).fontWeight(FontWeight.Bold)
+                    .fontColor(this.pendingDeletes.length > 0 ? TunBoxColors.textOnPrimary : TunBoxColors.textSecondaryFor(this.themeRevision))
+                    .backgroundColor(this.pendingDeletes.length > 0 ? TunBoxColors.danger : TunBoxColors.controlTrackSoft(this.themeRevision))
+                    .borderRadius(TunBoxGeometry.controlRadius)
+                    .enabled(this.pendingDeletes.length > 0 && !this.busy)
+                    .onClick(() => { this.deleteSelected(); })
+                  Button('完成').height(46).padding({ left: 20, right: 20 })
+                    .fontSize(14).fontWeight(FontWeight.Medium)
+                    .fontColor(TunBoxColors.primaryFor(this.themeRevision)).backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
+                    .borderRadius(TunBoxGeometry.controlRadius)
+                    .onClick(() => this.toggleBatchMode())
+                } else {
+                  Button() {
+                    Row({ space: 6 }) {
+                      Image($r('app.media.ic_plus')).width(16).height(16).fillColor(TunBoxColors.textOnPrimary)
+                      Text('添加/导入应用').fontSize(14).fontWeight(FontWeight.Bold).fontColor(TunBoxColors.textOnPrimary)
+                    }
+                  }
+                  .layoutWeight(1).height(46).backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
+                  .borderRadius(TunBoxGeometry.controlRadius)
+                  .onClick(() => this.inputDialog.open())
+                  Button('导出规则').height(46).padding({ left: 20, right: 20 })
+                    .fontSize(14).fontWeight(FontWeight.Medium)
+                    .fontColor(TunBoxColors.primaryFor(this.themeRevision)).backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
+                    .borderRadius(TunBoxGeometry.controlRadius)
+                    .onClick(() => this.exportList())
+                }
+              }.width('100%').enabled(this.ready && !this.busy && (this.batchMode || this.mode !== 'all'))
+            }.width('100%').padding({
+              left: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : TunBoxGeometry.pagePadding,
+                  right: TunBoxGeometry.pagePadding, top: 10, bottom: 24
+            }).backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+              .border({ width: { top: 1 }, color: TunBoxColors.cardBorder(this.themeRevision) })
+              .width('100%')
+          }
+          .width(this.wideLayout ? '60%' : '100%')
+          .layoutWeight(1)
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .constraintSize({ maxWidth: TunBoxGeometry.tabContentMaxWidth(this.wideLayout) })
       }.width('100%').height('100%')
     }.width('100%').height('100%')
+    .onAreaChange((): void => {
+      const ui = this.getUIContext();
+      this.wideLayout = TunBoxGeometry.isWideWindow(ui.getWindowWidthBreakpoint(), ui.getWindowHeightBreakpoint());
+    })
   }
 }
