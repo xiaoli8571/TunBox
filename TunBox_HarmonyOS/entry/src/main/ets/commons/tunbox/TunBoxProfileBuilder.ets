@@ -1147,20 +1147,51 @@ export class TunBoxProfileBuilder {
 
     // ⑤ dump：JSON（JSON ⊂ YAML；内核同一解析器加载，mihomo -t 实测通过）
     try {
-      // Meow 的顶层 `lan-*-ips` 只接受 CIDR 列表；mihomo 配置常见
-      // `lan-allowed-ips: null` / `lan-disallowed-ips: null`，内核直接拒绝。
-      // null 即未设置，序列化时丢键（ArkTS 禁用 delete）。
-      const dump: Record<string, Object> = {};
-      for (const name of Object.keys(raw)) {
-        if ((name === 'lan-allowed-ips' || name === 'lan-disallowed-ips') && raw[name] === null) {
-          continue;
-        }
-        dump[name] = raw[name];
-      }
+      // Meow 的 serde 解析对显式 `null` 更严格（如 `lan-allowed-ips: null`、
+      // `skip-auth-prefixes: null`、嵌套 `dns.*: null` 等均会被拒载）。
+      // 在 Mihomo/Clash 语义中，map 键值为 null 等价于未设置；递归剔除 null 键
+      // （ArkTS 禁用 delete，复制非 null 键构造新对象）可兼容各类老订阅模板。
+      const dump = TunBoxProfileBuilder.stripNullMapEntries(raw);
       out.yaml = JSON.stringify(dump);
       out.ok = true;
     } catch (e) {
       out.error = `配置序列化失败：${String(e)}`;
+    }
+    return out;
+  }
+
+  /** 递归清理配置对象中值为 null/undefined 的 map 键，保留数组及非空值。 */
+  private static stripNullMapEntries(obj: Record<string, Object>): Record<string, Object> {
+    const cleaned: Record<string, Object> = {};
+    for (const name of Object.keys(obj)) {
+      const val: Object | undefined = obj[name];
+      if (val === null || val === undefined) {
+        continue;
+      }
+      if (Array.isArray(val)) {
+        cleaned[name] = TunBoxProfileBuilder.stripNullInArray(val as Object[]);
+      } else if (typeof val === 'object') {
+        cleaned[name] = TunBoxProfileBuilder.stripNullMapEntries(val as Record<string, Object>);
+      } else {
+        cleaned[name] = val;
+      }
+    }
+    return cleaned;
+  }
+
+  private static stripNullInArray(items: Object[]): Object[] {
+    const out: Object[] = [];
+    for (const item of items) {
+      if (item === null || item === undefined) {
+        continue;
+      }
+      if (Array.isArray(item)) {
+        out.push(TunBoxProfileBuilder.stripNullInArray(item as Object[]));
+      } else if (typeof item === 'object') {
+        out.push(TunBoxProfileBuilder.stripNullMapEntries(item as Record<string, Object>));
+      } else {
+        out.push(item);
+      }
     }
     return out;
   }
