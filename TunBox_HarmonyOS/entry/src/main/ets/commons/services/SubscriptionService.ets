@@ -21,6 +21,7 @@
 import { RawBodyCache } from './RawProxyYaml';
 // FlClash 同构：订阅原文 = profile 文件（App 侧不再把节点当作权威来源）
 import { ProfileRepository } from '../tunbox/ProfileRepository';
+import { SubscriptionAssetPrefetcher } from './SubscriptionAssetPrefetcher';
 import { coreBridge } from '../../core/CoreBridge';
 // convertProxies（mihomo convert.ConvertsV2Ray 的 ArkTS 移植）：base64 / URI 列表订阅
 import { SubConverter } from '../tunbox/SubConverter';
@@ -359,6 +360,7 @@ export class SubscriptionService {
    * 因此不会出现「两个刷新同时落盘互相覆盖」。串行阶段 takePrefetch 取走即删。
    */
   private prefetchCache: Map<string, PrefetchedSubscription> = new Map<string, PrefetchedSubscription>();
+  private appContext: Context | null = null;
 
   /**
    * 进程内只做一次真正的加载（initPromise 记忆化）。
@@ -385,6 +387,7 @@ export class SubscriptionService {
   }
 
   private async doInit(context: Context): Promise<void> {
+    this.appContext = context;
     // 双轨落盘仓先就位（cacheDir 与内核 HomeDir 一致，见 RawSubscriptionStore 顶部注释）
     RawSubscriptionStore.init(context.cacheDir);
     // FlClash 同构：订阅原文落盘目录（filesDir/profiles/<id>.yaml）+ 当前 profile
@@ -2358,6 +2361,8 @@ export class SubscriptionService {
           await ProfileRepository.setCurrent(sub.id);
           AppLogger.info(TAG, `current profile initialized: ${sub.id}`);
         }
+        // 前台等待按需预下载该订阅实际启用的 GEO 数据与订阅规则集/节点集，避免首次启动内核超时
+        await SubscriptionAssetPrefetcher.prefetchForProfile(this.appContext, sub.id);
       }
       if (!profileValidation.ok) {
         RawBodyCache.drop(sub.id);
@@ -2765,6 +2770,8 @@ export class SubscriptionService {
     if (!localProfile.ok) {
       throw new Error(localProfile.message);
     }
+    // 前台等待按需预下载本地导入订阅实际启用的 GEO 数据与订阅规则集/节点集
+    await SubscriptionAssetPrefetcher.prefetchForProfile(this.appContext, sub.id);
     let parsed: ProxyNode[];
     let parsedGroups: ProxyGroup[] = [];
     /** 双轨：原文是否为 Clash YAML（决定能否作为内核 file provider 落盘） */

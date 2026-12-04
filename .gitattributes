@@ -1,0 +1,26 @@
+# Normalize text line endings to LF across Windows/Linux/macOS to prevent
+# whole-file CRLF rebase conflicts.
+* text=auto eol=lf
+
+# Keep Windows scripts in CRLF.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.gz binary
+*.zip binary
+*.so binary
+*.a binary
+*.hap binary
+*.har binary
+*.hsp binary
+*.metadb binary
+*.mmdb binary
+*.dat binary
+*.mrs binary

@@ -39,17 +39,15 @@ file(MAKE_DIRECTORY "${RUST_TARGET_DIR}/tmp")
 set(RUST_STATICLIB "${RUST_TARGET_DIR}/${RUST_TARGET}/release/libtunbox_core_napi.a")
 
 # libclang resolves its builtin headers (stddef.h, ...) from a resource
-# directory derived from the invoking process, so select the SDK one.
+# directory derived from the invoking process, so select the SDK one on all hosts.
 set(OHOS_CLANG_RESOURCE_ARG "")
-if(CMAKE_HOST_WIN32)
-    file(GLOB OHOS_CLANG_RESOURCE_CANDIDATES "${OHOS_LLVM_BIN}/../lib/clang/*")
-    list(SORT OHOS_CLANG_RESOURCE_CANDIDATES)
-    list(LENGTH OHOS_CLANG_RESOURCE_CANDIDATES OHOS_CLANG_RESOURCE_COUNT)
-    if(OHOS_CLANG_RESOURCE_COUNT GREATER 0)
-        math(EXPR OHOS_CLANG_RESOURCE_INDEX "${OHOS_CLANG_RESOURCE_COUNT} - 1")
-        list(GET OHOS_CLANG_RESOURCE_CANDIDATES ${OHOS_CLANG_RESOURCE_INDEX} OHOS_CLANG_RESOURCE_DIR)
-        set(OHOS_CLANG_RESOURCE_ARG "-resource-dir='${OHOS_CLANG_RESOURCE_DIR}'")
-    endif()
+file(GLOB OHOS_CLANG_RESOURCE_CANDIDATES "${OHOS_LLVM_BIN}/../lib/clang/*")
+list(SORT OHOS_CLANG_RESOURCE_CANDIDATES)
+list(LENGTH OHOS_CLANG_RESOURCE_CANDIDATES OHOS_CLANG_RESOURCE_COUNT)
+if(OHOS_CLANG_RESOURCE_COUNT GREATER 0)
+    math(EXPR OHOS_CLANG_RESOURCE_INDEX "${OHOS_CLANG_RESOURCE_COUNT} - 1")
+    list(GET OHOS_CLANG_RESOURCE_CANDIDATES ${OHOS_CLANG_RESOURCE_INDEX} OHOS_CLANG_RESOURCE_DIR)
+    set(OHOS_CLANG_RESOURCE_ARG "-resource-dir='${OHOS_CLANG_RESOURCE_DIR}'")
 endif()
 
 add_custom_target(tunbox_rust_build ALL

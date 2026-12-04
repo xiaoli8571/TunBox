@@ -4,6 +4,7 @@ import { TunBoxTextColors } from '../theme/TextColors';
 import { TopNavBar } from '../components/TopNavBar';
 import { ProfileRepository } from '../commons/tunbox/ProfileRepository';
 import { ProfileOverrideStore } from '../commons/services/ProfileOverrideStore';
+import { SubscriptionAssetPrefetcher } from '../commons/services/SubscriptionAssetPrefetcher';
 import { ConnectionOrchestrator } from '../commons/services/ConnectionOrchestrator';
 import { SubscriptionService } from '../commons/services/SubscriptionService';
 import { Subscription } from '../commons/models/Subscription';
@@ -98,6 +99,7 @@ struct ProfileEditorPage {
         this.toast(this.status);
         return;
       }
+      await SubscriptionAssetPrefetcher.prefetchForProfile(getContext(this) as Context, this.profileId);
       const applied: boolean = await this.orchestrator.ensureProfileApplied('profile-editor');
       this.status = applied ? '已保存并应用' : '已保存；连接后生效';
       this.toast(this.status);
