@@ -141,7 +141,7 @@ struct NodeEditPage {
             .onClick(() => this.save())
         }
         .width('100%')
-        .padding({ left: 18, right: 18, top: 10, bottom: 6 })
+        .padding({ left: 18, right: 18, top: 14, bottom: 8 })
 
         Scroll() {
           Column({ space: 12 }) {

@@ -79,7 +79,7 @@ import { TunBoxProfileBuilder, TunBoxProfileInput, TunBoxProfileResult, TunBoxGr
 import { ProfileRepository } from '../tunbox/ProfileRepository';
 import { AppLogger } from '../utils/AppLogger';
 import { BASE_MTU } from '../services/VpnRecoveryPolicy';
-import { coreBridge } from '../../core/CoreBridge';
+import lazy { coreBridge } from '../../core/CoreBridge';
 
 const TAG = 'RuntimeConfigBuilder';
 
@@ -224,9 +224,9 @@ export class RuntimeConfigResult {
   /** hosts 条目数（诊断用）。 */
   hostsCount: number = 0;
   /**
-   * 最终配置里由**内核自己加载**的 provider 数（proxy-providers + rule-providers，
-   * 不含 inline）。内核启动时同步加载它们，本地没缓存就联网拉、每个最多等 20s ——
-   * 启动路径据此向界面说明「内核在加载订阅规则集」，而不是让用户以为卡死。
+   * 最终配置里本地尚未缓存、需要内核联网拉取的远端 provider 数（proxy-providers + rule-providers，
+   * 不含已命中磁盘缓存/file/inline）。启动路径据此决定是否向界面说明「内核在加载订阅规则集」，
+   * 避免全部已缓存时误报「首次较慢」。
    */
   providerCount: number = 0;
   /** 本次使用的决策（两种 mode 应完全一致）。 */
@@ -469,10 +469,11 @@ export class RuntimeConfigBuilder {
   }
 
   static async resolveSharedHosts(nodes: ProxyNode[],
-    priorityDomains: string[] = []): Promise<Record<string, string>> {
+    priorityDomains: string[] = [],
+    budgetMs: number = RuntimeConfigBuilder.DOH_BUDGET_MS): Promise<Record<string, string>> {
     const domains: string[] = RuntimeConfigBuilder.proxyServerDomains(nodes);
     try {
-      return await DoHResolver.resolveMany(domains, RuntimeConfigBuilder.DOH_BUDGET_MS, priorityDomains);
+      return await DoHResolver.resolveMany(domains, budgetMs, priorityDomains);
     } catch (e) {
       AppLogger.warn(TAG, `proxy-server DoH pre-resolution failed: ${AppLogger.errText(e)}`);
       return {};
@@ -520,8 +521,11 @@ export class RuntimeConfigBuilder {
     // hosts：唯一来源。profile 带了快照就直接用（隧道路径会提前解析好以便与
     // 端口探测并行）；没带就用同一个来源解析一次 —— 两条路径都只经过
     // resolveSharedHosts，不存在第二套来源、也不做互相补洞。
-    let hosts: Record<string, string> = profileBacked ? {} : profile.proxyHosts;
-    if (!profileBacked && Object.keys(hosts).length === 0) {
+    // DoHResolver pins only A records. An automatic IPv4 hosts entry would
+    // short-circuit the native A+AAAA lookup; always let Meow resolve dual-stack nodes.
+    const ipv6Enabled: boolean = profile.settings.ipv6Enabled === true;
+    let hosts: Record<string, string> = profileBacked || ipv6Enabled ? {} : profile.proxyHosts;
+    if (!profileBacked && !ipv6Enabled && Object.keys(hosts).length === 0) {
       const priority: string[] = node.server.length > 0 ? [node.server] : [];
       hosts = await RuntimeConfigBuilder.resolveSharedHosts(profile.nodes, priority);
     }
@@ -531,7 +535,6 @@ export class RuntimeConfigBuilder {
     // IPv6 双栈：**唯一**决策点就在这里。生产值来自 settings.ipv6Enabled（设置页开关，
     // 默认关）；缺失/脏值按「关」处理，与 AppSettings.fromJson 的口径一致。
     // 生成器只收这一个布尔，不再自己读设置 —— 隧道与测速核共用同一决策结果。
-    const ipv6Enabled: boolean = profile.settings.ipv6Enabled === true;
 
     const yaml = ClashConfigGenerator.generate(
       profileBacked ? overlayNode : node, profileBacked ? [overlayNode] : profile.nodes, profile.settings,
@@ -569,12 +572,14 @@ export class RuntimeConfigBuilder {
       input.profilePath = ProfileRepository.pathOf(profile.profileId);
       input.profileYaml = profile.profileYaml;
       input.profilesDir = ProfileRepository.dir();
+      input.dnsPort = profile.dnsPort;
       input.overlayYaml = yaml;
       input.overrideYaml = effectiveOverride;
       input.dnsOverrideEnabled = profile.settings.dnsOverrideEnabled === true;
       input.dnsLeakProtectionEnabled = tunEnabled && profile.settings.dnsLeakProtectionEnabled;
       input.tunEnabled = tunEnabled;
       input.ipv6Enabled = ipv6Enabled;
+      input.sniffingEnabled = profile.settings.sniffingEnabled !== false;
       input.mtu = BASE_MTU;
       input.useSmart = options.useSmart;
       input.smartPolicyPriority = profile.settings.smartPolicyPriority;
@@ -591,14 +596,15 @@ export class RuntimeConfigBuilder {
       finalYaml = built.yaml;
       AppLogger.info(TAG, `flclash profile built: mode=${mode} applied=${built.applied} `
         + `proxies=${built.profileProxies} groups=${built.profileGroups} rules=${built.profileRules} `
-        + `providers=${built.confinedProviders} offlineRuleProviders=${built.offlineRuleProviders} `
-        + `bytes=${finalYaml.length}`);
+        + `providers=${built.confinedProviders} uncachedProviders=${built.uncachedProviders} `
+        + `offlineRuleProviders=${built.offlineRuleProviders} bytes=${finalYaml.length}`);
     }
 
     if (!profile.profileYaml.trim().length) {
       finalYaml = ProfileConfigMerger.enforceTunnelContract(finalYaml, BASE_MTU, ipv6Enabled);
       if (options.useSmart) {
         const input = new TunBoxProfileInput();
+        input.dnsPort = profile.dnsPort;
         input.useSmart = true;
         input.smartPolicyPriority = profile.settings.smartPolicyPriority;
         builtProfile = await TunBoxProfileBuilder.enhanceStandalone(finalYaml, input);
@@ -615,7 +621,7 @@ export class RuntimeConfigBuilder {
     result.apiSecret = profile.apiSecret;
     result.tunEnabled = tunEnabled;
     result.hostsCount = Object.keys(hosts).length;
-    result.providerCount = builtProfile !== null ? builtProfile.confinedProviders : 0;
+    result.providerCount = builtProfile !== null ? builtProfile.uncachedProviders : 0;
     result.options = options;
     // ── 钉选目标解析（2026-10-27 二次修，真机复现后定案）───────────────────
     // 旧实现把主组写死成字符串 PROXY：订阅原文接管后，规则指向

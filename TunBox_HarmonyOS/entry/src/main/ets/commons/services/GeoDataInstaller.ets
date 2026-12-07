@@ -78,6 +78,8 @@ const GEO_ASSETS: GeoAsset[] = [
 export class GeoDataInstaller {
   /** 文件变化后重检；失败不记为成功，资源只在修复时读取。 */
   private static checked: Map<string, string> = new Map<string, string>();
+  /** 进程级单航班：延迟安装与连接期按需补齐共用同一 Promise，避免并发双解压。 */
+  private static inFlight: Promise<void> | null = null;
 
   /**
    * 确保 geo 文件就位；按结构检查缺失/损坏文件，失败允许下次重试。
@@ -89,6 +91,21 @@ export class GeoDataInstaller {
    * 返回值仅为「本进程是否已尽力」；判定 geo 是否真就位用 `isReady()`。
    */
   static async ensure(context: common.Context): Promise<void> {
+    if (GeoDataInstaller.inFlight !== null) {
+      return GeoDataInstaller.inFlight;
+    }
+    const task: Promise<void> = GeoDataInstaller.ensureImpl(context);
+    GeoDataInstaller.inFlight = task;
+    try {
+      await task;
+    } finally {
+      if (GeoDataInstaller.inFlight === task) {
+        GeoDataInstaller.inFlight = null;
+      }
+    }
+  }
+
+  private static async ensureImpl(context: common.Context): Promise<void> {
     const dir = context.cacheDir;
     for (const asset of GEO_ASSETS) {
       const path = `${dir}/${asset.target}`;
@@ -126,6 +143,7 @@ export class GeoDataInstaller {
   /** 供测试/排障：重置本进程标记 */
   static resetForTest(): void {
     GeoDataInstaller.checked.clear();
+    GeoDataInstaller.inFlight = null;
   }
 
   /**
@@ -158,12 +176,12 @@ export class GeoDataInstaller {
    *
    * 失败只记 warn：`ensure()` 幂等，下次冷启动或下次连接会再试。
    */
-  static ensureDeferred(context: common.Context): void {
+  static ensureDeferred(context: common.Context, delayMs: number = 1800): void {
     setTimeout((): void => {
       GeoDataInstaller.ensure(context).catch((e: Error) => {
         AppLogger.warn(TAG, `deferred geo install failed: ${AppLogger.errText(e)}`);
       });
-    }, 0);
+    }, delayMs);
   }
 
   /**

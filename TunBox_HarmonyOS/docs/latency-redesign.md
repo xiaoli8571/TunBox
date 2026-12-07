@@ -620,3 +620,8 @@ provider 声明段），与延迟判定口径无关：
 
 - 指纹 `82b2097b78ee43af` → `dccaefbc4bd9841c`。
 - 将 `ClashConfigGenerator.generate()` 第 9 个默认形参 `ipv6Enabled` 由 `true` 改为 `false`（并同步注释），与 `AppSettings` 将 IPv6 双栈和 DNS 覆写改为默认关闭保持一致。未改动节点发射、DNS 上游结构或测速并发/超时/结果判定策略。
+
+## 2026-12-05 指纹变更说明（N-API 接口精简与 IPv6 双栈对齐）
+
+- 指纹 `0dad9e16349badb2` → `9b9ead77250ff12d`。
+- 精简了 `ClashConfigGeneratorNativeBackend` 中未在 ArkTS 侧调用的细粒度导出声明，并保持单节点测速超时、并发与状态机契约不变。

@@ -14,6 +14,7 @@ import { LatencyTestUrl } from '../latency/LatencyTestUrl';
 import { vpnExtension, webSocket } from '@kit.NetworkKit';
 import { isNonRetryableStartupError, CORE_READY_WAIT_MS } from './VpnRecoveryPolicy';
 import { GeoAssetManager, GeoAssetStatus, AssetMirror, AssetDownloadFn } from './GeoAssetManager';
+import lazy { GeoDataInstaller } from './GeoDataInstaller';
 import { OrchestratorNetChecks, RuntimePorts } from './OrchestratorNetChecks';
 import { UnifiedScheduler } from './UnifiedScheduler';
 import type Want from '@ohos.app.ability.Want';
@@ -22,7 +23,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { util } from '@kit.ArkTS';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
-import { coreBridge } from '../../core/CoreBridge';
+import lazy { coreBridge } from '../../core/CoreBridge';
 import { ClashApiService, KernelGroupSelection, TrafficSnapshot } from './ClashApiService';
 import { KernelSelectionManager } from './KernelSelectionManager';
 import { ConnectionEvents, ConnEvent, ConnListener, ReconnectReason } from './ConnectionEvents';
@@ -90,6 +91,21 @@ export { ReconnectRuntimeState, ReconnectTelemetry };
  */
 export enum ProxyModeApply {
   /** 已重建代理会话，新模式已通过启动校验。 */
+  RESTARTED = 'restarted',
+  /** 当前未连接或本次切换已被停止/更新的选择取代。 */
+  DEFERRED = 'deferred'
+}
+
+/**
+ * 用户手动选节点/策略组的落点。
+ *
+ * 同订阅在线优先走热切换（PUT /proxies + 清理旧连接，不拆 TUN、不重载规则）；
+ * 仅在跨订阅或热切换无法确认时回退热重载/重连。
+ */
+export enum NodeSwitchOutcome {
+  /** 同订阅在线热切换已确认生效（未重启内核，未重新加载规则）。 */
+  HOT = 'hot',
+  /** 已重建代理会话，新选择已通过启动校验。 */
   RESTARTED = 'restarted',
   /** 当前未连接或本次切换已被停止/更新的选择取代。 */
   DEFERRED = 'deferred'
@@ -848,7 +864,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    * 仅接纳绑定在 127.0.0.1 回环地址上的合法端口（1..65535）；任何非回环地址一律返回 0。
    */
   private static parseLoopbackPort(raw: string): number {
-    const trimmed = raw.trim().replace(/^['"]|['"]$/g, '').trim();
+    const trimmed = raw.trim().replace(/^[\x22\x27]|[\x22\x27]$/g, '').trim();
     const m = /^127\.0\.0\.1:(\d{1,5})$/.exec(trimmed);
     if (m === null) {
       return 0;
@@ -908,14 +924,14 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       }
       return null;
     }
-    const match = /^external-controller:[ \t]*['"]?127\.0\.0\.1:(\d{1,5})['"]?[ \t]*\r?$/m.exec(text);
+    const match = /^external-controller:[ \t]*[\x22\x27]?127\.0\.0\.1:(\d{1,5})[\x22\x27]?[ \t]*\r?$/m.exec(text);
     const port = match === null ? 0 : Number(match[1]);
     if (port <= 0 || port > 65535) {
       return null;
     }
     const out = new RuntimeEndpoint();
     out.apiPort = port;
-    const mode = /^mode:[ \t]*['"]?(rule|global|direct)['"]?[ \t]*\r?$/m.exec(text);
+    const mode = /^mode:[ \t]*[\x22\x27]?(rule|global|direct)[\x22\x27]?[ \t]*\r?$/m.exec(text);
     if (mode !== null) {
       out.mode = mode[1];
     }
@@ -923,7 +939,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     if (mixed !== null && Number(mixed[1]) > 0 && Number(mixed[1]) <= 65535) {
       out.mixedPort = Number(mixed[1]);
     }
-    const dns = /^  listen:[ \t]*['"]?127\.0\.0\.1:(\d{1,5})['"]?[ \t]*\r?$/m.exec(text);
+    const dns = /^  listen:[ \t]*[\x22\x27]?127\.0\.0\.1:(\d{1,5})[\x22\x27]?[ \t]*\r?$/m.exec(text);
     if (dns !== null && Number(dns[1]) > 0 && Number(dns[1]) <= 65535) {
       out.dnsPort = Number(dns[1]);
     }
@@ -1020,6 +1036,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private restartRevision: number = 0;
   private runtimeProxyMode: string = '';
   private leakProtectionGroupName: string = '';
+  private lastSmartGroupName: string = '';
   private pendingProxyMode: string = '';
 
   isRestarting(): boolean { return this.restarting; }
@@ -1030,9 +1047,72 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       ? this.runtimeProxyMode : fallback;
   }
 
-  /** User node/group changes always rebuild the proxy session (2026-11-03 requirement). */
+  /** User node/group changes always rebuild the proxy session (explicit restart coordinator). */
   async reconnectWithNode(node: ProxyNode, subs: SubscriptionService, reason: string): Promise<boolean> {
     return this.restartWithSelection(node, subs, reason);
+  }
+
+  /**
+   * 手动切换节点/策略组的统一入口：
+   * 同订阅已连接时优先走 controller 热切换（PUT /proxies + 关闭旧连接），
+   * 毫秒级生效且不拆 TUN、不重新加载规则；若点击节点前刚触发了切订阅热重载，
+   * 先等待在途 ruleApplyQueue 落地或按需热重载目标订阅，再热切节点；
+   * 仅在热切换不适用或失败时回退重连。
+   */
+  async applyNodeSelection(node: ProxyNode, subs: SubscriptionService, reason: string,
+    groupName: string = '', allowGroup: boolean = false): Promise<NodeSwitchOutcome> {
+    if (this.disconnectRequested && !this.restarting) {
+      return NodeSwitchOutcome.DEFERRED;
+    }
+    this.lastSubs = subs;
+    const targetName: string = node.originalName.length > 0 ? node.originalName : node.name;
+    if (!this.restarting && this.state === ConnState.CONNECTED && targetName.length > 0) {
+      // 若订阅页刚切过订阅卡片（activateProfile 异步挂在 ruleApplyQueue 上），
+      // 先等它在途热重载落地，避免 switchNodeHot 看到旧 appliedProfileId 误拆 TUN 重连。
+      try {
+        await this.ruleApplyQueue;
+      } catch (_e) {
+        // ruleApplyQueue 已自行记录异常
+      }
+      if (this.disconnectRequested || this.state !== ConnState.CONNECTED || this.restarting) {
+        return NodeSwitchOutcome.DEFERRED;
+      }
+      const targetProfile: string = node.subscriptionId.length > 0
+        ? node.subscriptionId : ProfileRepository.currentId();
+      if (targetProfile.length > 0 && ProfileRepository.exists(targetProfile)) {
+        if (ProfileRepository.currentId() !== targetProfile
+          && typeof ProfileRepository.setCurrent === 'function') {
+          await ProfileRepository.setCurrent(targetProfile);
+        }
+        const needApply: boolean = targetProfile !== this.appliedProfileId
+          || ProfileRepository.revisionOf(targetProfile) !== this.appliedProfileRevision;
+        if (needApply) {
+          const seqBeforeApply: number = this.connectSeq;
+          const applied: boolean = await this.ensureProfileApplied(`node-pick:${reason}`);
+          if (this.disconnectRequested || this.state !== ConnState.CONNECTED) {
+            return NodeSwitchOutcome.DEFERRED;
+          }
+          const restartedInsideApply: boolean = this.connectSeq !== seqBeforeApply;
+          if (applied && this.appliedProfileId === targetProfile && groupName.length === 0 && !allowGroup
+            && (this.lastNodeName === targetName || this.kernelSelection.nodeName() === targetName)) {
+            return restartedInsideApply ? NodeSwitchOutcome.RESTARTED : NodeSwitchOutcome.HOT;
+          }
+        }
+      }
+      const activeProfile: string = ProfileRepository.currentId();
+      const sameProfile: boolean = node.subscriptionId.length === 0 || node.subscriptionId === activeProfile;
+      if (sameProfile) {
+        const switched: boolean = await this.switchNodeHot(targetName, node, groupName, allowGroup);
+        if (switched) {
+          return NodeSwitchOutcome.HOT;
+        }
+        if (this.disconnectRequested || this.state !== ConnState.CONNECTED) {
+          return NodeSwitchOutcome.DEFERRED;
+        }
+      }
+    }
+    const restarted: boolean = await this.reconnectWithNode(node, subs, reason);
+    return restarted ? NodeSwitchOutcome.RESTARTED : NodeSwitchOutcome.DEFERRED;
   }
 
   private smartAvailability: Map<string, boolean> = new Map<string, boolean>();
@@ -1074,6 +1154,29 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     });
     const revision = AppStorage.get<number>('node_switch_revision') ?? 0;
     AppStorage.setOrCreate('node_switch_revision', revision + 1);
+    if (!this.restarting && this.state === ConnState.CONNECTED && !this.disconnectRequested) {
+      this.lastSubs = subs;
+      const sameProfile = this.appliedProfileId === subId
+        && this.appliedProfileRevision === ProfileRepository.revisionOf(subId);
+      if (sameProfile && this.lastSmartGroupName.length > 0) {
+        const hotSmart = await this.switchSmartHot(subId, this.lastSmartGroupName);
+        if (hotSmart) {
+          const ipRevision = AppStorage.get<number>('public_ip_revision') ?? 0;
+          AppStorage.setOrCreate('public_ip_revision', ipRevision + 1);
+          return true;
+        }
+        if (this.disconnectRequested || this.state !== ConnState.CONNECTED) { return false; }
+      }
+      const reloadOutcome = await this.applyRulesChanged('smart-subscription');
+      if (reloadOutcome === 'hot' || reloadOutcome === 'ad-unavailable') {
+        const ipRevision = AppStorage.get<number>('public_ip_revision') ?? 0;
+        AppStorage.setOrCreate('public_ip_revision', ipRevision + 1);
+        return true;
+      }
+      if (reloadOutcome === 'pending' || this.disconnectRequested || this.state !== ConnState.CONNECTED) {
+        return false;
+      }
+    }
     const restarted = await this.reconnectWithNode(target, subs, 'smart-subscription');
     if (restarted) {
       const ipRevision = AppStorage.get<number>('public_ip_revision') ?? 0;
@@ -1198,12 +1301,137 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       throw new Error(`配置校验未通过（${head}）：${result.summary()}。`
         + '已保留上一份可用配置未覆盖；请更新订阅后重试，或反馈该订阅链接');
     }
-    const candidate = result.text.length > 0 ? result.text : yaml;
+    let candidate = result.text.length > 0 ? result.text : yaml;
     // 订阅原文通过校验，不代表与本地规则/覆盖合并后的引用仍然有效。
     // 原生校验器不应用配置、不建立监听，也不初始化/下载 provider。
     // 它只验证最终文档结构；Geo 文件等设备依赖仍由资源就绪检查负责。
     try {
-      await coreBridge.prepareProfile(candidate);
+      if (this.context !== null) {
+        const config = candidate.trimStart().startsWith('{')
+          ? JSON.parse(candidate) as Record<string, Object> : await coreBridge.decodeYaml(candidate);
+        const suppliedGeo = config['geodata'];
+        if (suppliedGeo !== null && suppliedGeo !== undefined
+          && (typeof suppliedGeo !== 'object' || Array.isArray(suppliedGeo))) {
+          throw new Error('geodata 必须是配置映射');
+        }
+        const geo: Record<string, Object> = suppliedGeo === null || suppliedGeo === undefined
+          ? {} : suppliedGeo as Record<string, Object>;
+        // App owns the cache destination; Meow owns rule detection, downloads
+        // and reuse. Serialize it for cold start, reload, and test cores alike.
+        geo['asn-path'] = `${this.context.filesDir}/GeoLite2-ASN.mmdb`;
+        if (geo['mmdb-path'] === undefined || geo['mmdb-path'] === null || geo['mmdb-path'] === '') {
+          geo['mmdb-path'] = `${this.context.cacheDir}/geoip.metadb`;
+        }
+        if (geo['geosite-path'] === undefined || geo['geosite-path'] === null || geo['geosite-path'] === '') {
+          geo['geosite-path'] = `${this.context.cacheDir}/geosite.dat`;
+        }
+        config['geodata'] = geo;
+        const candidateDns = config['dns'];
+        if (candidateDns !== null && candidateDns !== undefined && typeof candidateDns === 'object'
+          && !Array.isArray(candidateDns)) {
+          const dns = candidateDns as Record<string, Object>;
+          const proxies = new Set<string>(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE', 'GLOBAL']);
+          for (const key of ['proxies', 'proxy-groups']) {
+            const declarations = config[key];
+            if (!Array.isArray(declarations)) { continue; }
+            for (const item of declarations as Object[]) {
+              if (item === null || typeof item !== 'object' || Array.isArray(item)) { continue; }
+              const name = (item as Record<string, Object>)['name'];
+              if (typeof name === 'string') { proxies.add(name); }
+            }
+          }
+          let ignored = 0;
+          const migrate = (entry: Object): Object => {
+            if (entry === 'system' || entry === 'dhcp://system') { return 'system://'; }
+            if (typeof entry !== 'string') { return entry; }
+            if (!/^(?:https|tls|quic):[/][/]/.test(entry)) {
+              const hash = entry.indexOf('#');
+              if (hash < 0) { return entry; }
+              const tail = entry.substring(hash + 1);
+              if (tail.includes('?') || (!tail.includes('&') && !tail.includes('='))) { return entry; }
+              const parts = decodeURIComponent(tail).split('&');
+              let proxy = '';
+              for (const component of parts) {
+                if (!component.includes('=') && proxies.has(component) && proxy.length === 0) { proxy = component; continue; }
+                if (component === 'skip-cert-verify=true' || component === 'skip-cert-verify=false') {
+                  if (component.endsWith('true')) { ignored++; }
+                  continue;
+                }
+                if (component === 'h3=false') { continue; }
+                throw new Error('DNS 上游使用了无法安全迁移的代理标签或参数；请检查配置');
+              }
+              const base = entry.substring(0, hash);
+              return proxy.length > 0 && proxy !== 'DIRECT' ? `${base}#${proxy}` : base;
+            }
+            const hash = entry.indexOf('#');
+            if (hash < 0) { return entry; }
+            const tail = entry.substring(hash + 1);
+            // Mihomo: fragment components are a proxy name and key=value parameters.
+            // Meow: an encrypted fragment is SNI; proxy and h3 use the last query section.
+            // Do not touch already-canonical Meow SNI followed by its query section.
+            if (tail.includes('?')) { return entry; }
+            const fragment = decodeURIComponent(tail);
+            const parts = fragment.split('&');
+            const params: string[] = [];
+            let proxy = '';
+            let h3 = '';
+            let skipVerify = false;
+            // A standalone dotted SNI is native Meow syntax. Once there are legacy
+            // '&' parameters, Mihomo interprets every bare component as a proxy tag.
+            if (parts.length === 1 && !fragment.includes('=')) {
+              if (fragment.length === 0) { return entry; }
+              const sni = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.?$/.test(fragment);
+              if (sni && !proxies.has(fragment)) { return entry; }
+              if (sni && fragment.includes('.') && proxies.has(fragment)) {
+                throw new Error('加密 DNS 片段同时是主机名和代理名，请明确使用 ?proxy=');
+              }
+            }
+            for (const component of parts) {
+              const eq = component.indexOf('=');
+              if (eq < 0 && proxies.has(component) && proxy.length === 0) { proxy = component; continue; }
+              if (component === 'skip-cert-verify=true' || component === 'skip-cert-verify=false') {
+                skipVerify = component.endsWith('true');
+                continue;
+              }
+              if (entry.startsWith('https://') && (component === 'h3=true' || component === 'h3=false')) {
+                h3 = component;
+                continue;
+              }
+              throw new Error('加密 DNS 使用了无法安全迁移的代理标签或参数；请使用 Meow 的 ?proxy= 或明确的 SNI');
+            }
+            const base = entry.substring(0, hash);
+            if (/[?&](?:proxy|h3)=/i.test(base)) {
+              throw new Error('加密 DNS 同时使用了原生参数和旧版片段；配置未改写');
+            }
+            // The untagged Meow DNS transport bootstraps locally and opens a protected socket.
+            // A named DIRECT adapter in a node policy instead fails the independent-bootstrap gate.
+            if (proxy.length > 0 && proxy !== 'DIRECT') { params.push('proxy=' + encodeURIComponent(proxy)); }
+            if (h3.length > 0) { params.push(h3); }
+            if (skipVerify) { ignored++; }
+            return base + (params.length > 0 ? '?' + params.join('&') : '');
+          };
+          for (const key of ['nameserver', 'fallback', 'default-nameserver', 'proxy-server-nameserver',
+            'direct-nameserver']) {
+            const entries = dns[key];
+            if (Array.isArray(entries)) { dns[key] = (entries as Object[]).map(migrate); }
+          }
+          for (const key of ['nameserver-policy', 'proxy-server-nameserver-policy']) {
+            const value = dns[key];
+            if (value === null || value === undefined || typeof value !== 'object' || Array.isArray(value)) { continue; }
+            const policy = value as Record<string, Object>;
+            for (const matcher of Object.keys(policy)) {
+              const entries = policy[matcher];
+              policy[matcher] = Array.isArray(entries) ? (entries as Object[]).map(migrate) : migrate(entries);
+            }
+          }
+          if (ignored > 0) {
+            AppLogger.warn(TAG, 'Meow runtime DNS: removed unsupported skip-cert-verify from '
+              + ignored + ' encrypted upstream(s); TLS certificate verification remains enabled');
+          }
+        }
+        candidate = JSON.stringify(config);
+      }
+      await coreBridge.prepareProfile(candidate, true);
     } catch (e) {
       throw new Error(`配置校验未通过：最终配置未通过内核检查（${AppLogger.errText(e)}）。已保留原配置`);
     }
@@ -1355,24 +1583,40 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       }
       let target = node;
       const requestedProfile = ProfileRepository.currentId();
-      if (requestedProfile.length > 0 && requestedProfile !== this.appliedProfileId) {
-        // preferredNode* 只是**用户偏好缓存**（2026-10-27 契约，见 AppSettings 类注释）：
-        // 切订阅时要先认内核**已经生效**的出口（ConnectionTarget，来源 /proxies），
-        // 它才是「当前是什么节点」；偏好只作同订阅内的兜底提示。
-        const liveName: string = this.kernelSelection.nodeName();
-        let liveNode: ProxyNode | null = null;
-        if (liveName.length > 0) {
-          for (const n of subs.nodesOf(requestedProfile)) {
-            if (n.name === liveName) { liveNode = n; break; }
-          }
+      const profileChanged = requestedProfile.length > 0 && requestedProfile !== this.appliedProfileId;
+      if (profileChanged) {
+        // 切机场热重载：优先恢复该订阅记住的首选节点，其次本订阅兜底节点；
+        // 若订阅是 provider-only（本地节点表为空），退回 profile 占位符交由内核默认组处理。
+        let preferred: ProxyNode | null = null;
+        try {
+          preferred = await subs.resolvePreferenceHint();
+        } catch (_e) {
+          preferred = null;
         }
-        const preferred = subs.findNode(settings.preferredNodeId);
+        if (preferred === null || preferred.subscriptionId !== requestedProfile) {
+          const byId = subs.findNode(settings.preferredNodeId);
+          preferred = byId !== null && byId.subscriptionId === requestedProfile ? byId : null;
+        }
         const fallback = subs.fallbackConnectionNode();
-        if (liveNode !== null) {
-          target = liveNode;
+        if (preferred !== null) {
+          target = preferred;
+        } else if (fallback !== null && fallback.subscriptionId === requestedProfile) {
+          target = fallback;
         } else {
-          target = preferred !== null && preferred.subscriptionId === requestedProfile
-            ? preferred : (fallback !== null ? fallback : node);
+          const scopedNodes = subs.nodesOf(requestedProfile);
+          const firstReal = scopedNodes.find((n: ProxyNode): boolean =>
+            n.name.length > 0 && n.name !== 'DIRECT' && n.name !== 'REJECT');
+          if (firstReal !== undefined) {
+            target = firstReal;
+          } else if (fallback !== null) {
+            target = fallback;
+          } else {
+            const placeholder = new ProxyNode();
+            placeholder.id = `profile:${requestedProfile}`;
+            placeholder.name = '';
+            placeholder.subscriptionId = requestedProfile;
+            target = placeholder;
+          }
         }
       }
       const ruleProviderFileReady = this.isRuleProviderReady();
@@ -1382,6 +1626,17 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       hotPorts.apiPort = this.apiPort;
       hotPorts.mixedPort = this.mixedPort;
       hotPorts.dnsPort = this.dnsPort;
+      if (profileChanged) {
+        const scopedNodes = subs.nodesOf(requestedProfile);
+        if (scopedNodes.length > 0) {
+          try {
+            // budgetMs = 0：仅复用已缓存/落盘的 DoH pin，零网络等待；未命中域名交内核 DNS 解析。
+            this.lastProxyHosts = await RuntimeConfigBuilder.resolveSharedHosts(scopedNodes, [], 0);
+          } catch (_e) {
+            // 保持既有 lastProxyHosts 兜底
+          }
+        }
+      }
       const hotProfile = await this.hydrateAndBuildProfile(subs, settings, target.name, hotPorts, this.apiSecret,
         this.lastProxyHosts, this.lastGeoipReady, ruleProviderFileReady);
       const submittedId = this.pendingProfileId;
@@ -1400,13 +1655,14 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       const previousAuto = previousTarget !== null && previousTarget.source === ConnectionTargetSource.AUTO;
       const entryGroup = settings.proxyMode === 'global' ? 'GLOBAL' : (hotBuilt.ruleGroupName ?? '');
       const smartChange = previousAuto || smartName.length > 0;
-      const sameRevision = (): boolean => submittedId.length === 0
+      const profileScoped = smartChange || profileChanged;
+      const sameRevision = (): boolean => submittedId.length === 0 || submittedRevision.length === 0
         || ProfileRepository.revisionOf(submittedId) === submittedRevision;
       // 逐跳检查用现有的订阅变更通知；只有发生持久化时才重读当前订阅，避免每次探测都读大文件。
-      let checkedRevision = smartChange ? (AppStorage.get<number>('subscription_revision') ?? 0) : 0;
+      let checkedRevision = profileScoped ? (AppStorage.get<number>('subscription_revision') ?? 0) : 0;
       const current = (): boolean => {
         if (!this.isRuleSessionCurrent(seq, generation)) { return false; }
-        if (!smartChange) { return true; }
+        if (!profileScoped) { return true; }
         if (ProfileRepository.currentId() !== requestedProfile || this.pendingProfileId !== submittedId
           || this.pendingProfileRevision !== submittedRevision) { return false; }
         const published = AppStorage.get<number>('subscription_revision') ?? 0;
@@ -1417,7 +1673,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         return true;
       };
       // 写入/提交边界再核对实际内容，也覆盖原文已换但 persist 尚未发通知的窗口。
-      const profileCurrent = (): boolean => current() && (!smartChange || sameRevision());
+      const profileCurrent = (): boolean => current() && (!profileScoped || sameRevision());
       const hotEffectiveName: string = (hotBuilt.effectiveNodeName ?? '').length > 0
         ? hotBuilt.effectiveNodeName : target.name;
       const hotEffectiveNode: ProxyNode | null =
@@ -1457,10 +1713,25 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       }
       // 热重载会重置 select 组；选点确认前不能提交新的 Profile 身份或磁盘基准。
       const useProfileDefault = hotEffectiveName === target.name && target.id.startsWith('profile:');
-      const manualGroup = entryGroup.length > 0 ? entryGroup : previousGroup;
-      const pinned = smartName.length > 0
-        ? await this.api.selectSmartInGroup(entryGroup, smartName, current)
-        : (useProfileDefault || await this.api.selectNode(hotEffectiveName, manualGroup, current));
+      const ruleTarget = settings.proxyMode === 'rule' && hotBuilt.ruleGroupName === '' && smartName.length === 0;
+      const manualGroup = ruleTarget ? '' : (entryGroup.length > 0 ? entryGroup : previousGroup);
+      if (profileChanged && !ruleTarget && smartName.length === 0 && submittedId.length > 0) {
+        await CoreCatalogService.restoreGroupSelections(this.api, submittedId,
+          settings.proxyGroupSelections, profileCurrent);
+        if (!profileCurrent()) { return false; }
+      }
+      let confirmedExitName: string = hotEffectiveName;
+      let pinned = ruleTarget ? (hotEffectiveName === target.name
+        && await this.api.confirmRuleTarget(hotEffectiveName, profileCurrent))
+        : smartName.length > 0 ? await this.api.selectSmartInGroup(entryGroup, smartName, current)
+          : (useProfileDefault || await this.api.selectNode(hotEffectiveName, manualGroup, current));
+      if (!pinned && profileChanged && !ruleTarget && smartName.length === 0 && manualGroup.length > 0) {
+        const picked: string | null = await this.api.selectLeafFromKernelGroup(manualGroup);
+        if (picked !== null && picked.length > 0) {
+          confirmedExitName = picked;
+          pinned = true;
+        }
+      }
       if (!profileCurrent()) { return false; }
       let promoted = false;
       if (pinned) {
@@ -1484,6 +1755,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
           this.kernelConfigSeqValue++;
           if (previousTarget !== null && previousAuto) {
             selectionRestored = await this.api.selectSmartInGroup(previousTarget.groupName, previousTarget.nodeName, current);
+          } else if (previousTarget !== null && previousGroup.length === 0) {
+            selectionRestored = await this.api.confirmRuleTarget(previousTarget.nodeName, profileCurrent);
           } else if (!smartChange || previousTarget !== null) {
             selectionRestored = await this.api.selectNode(previousTarget !== null ? previousTarget.nodeName : previousName,
               previousGroup, current);
@@ -1509,27 +1782,49 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 隧道配置已按当前节点集重写 → 登记新指纹（测速前的过期判定用）
       this.tunnelConfigFingerprint = SubscriptionService.nodeSetFingerprint(subs.nodes);
       this.lastRuleProviderFileReady = ruleProviderFileReady;
+      this.lastSmartGroupName = smartName;
       this.lastNode = hotPinNode;
-      this.lastNodeName = smartName.length > 0 ? smartName : hotEffectiveName;
-      if (smartChange) {
-        if (smartName.length > 0 || !useProfileDefault) {
-          this.kernelSelection.set(new ConnectionTarget(smartName.length > 0 ? entryGroup : manualGroup,
-            this.lastNodeName, smartName.length > 0 ? ConnectionTargetSource.AUTO : ConnectionTargetSource.YAML,
-            submittedId, Date.now(), submittedRevision, generation));
+      this.lastNodeName = smartName.length > 0 ? smartName : confirmedExitName;
+      if (smartChange || ruleTarget || profileChanged) {
+        if (smartName.length > 0 || ruleTarget || !useProfileDefault) {
+          const selGroup = smartName.length > 0 ? entryGroup : manualGroup;
+          const selSource = smartName.length > 0 ? ConnectionTargetSource.AUTO
+            : (ruleTarget ? ConnectionTargetSource.YAML : ConnectionTargetSource.USER);
+          this.kernelSelection.set(new ConnectionTarget(selGroup, this.lastNodeName,
+            selSource, submittedId, Date.now(), submittedRevision, generation));
         } else {
-          this.kernelSelection.clear(); // provider 默认入口被接受，但尚未确认具体出口。
+          const liveSel = manualGroup.length > 0 ? await this.api.readKernelSelection(manualGroup) : null;
+          if (!profileCurrent()) { return false; }
+          if (liveSel !== null && liveSel.now.length > 0) {
+            this.lastNodeName = liveSel.now;
+            this.kernelSelection.set(new ConnectionTarget(liveSel.group.length > 0 ? liveSel.group : manualGroup,
+              liveSel.now, ConnectionTargetSource.KERNEL, submittedId, Date.now(), submittedRevision, generation));
+          } else {
+            this.kernelSelection.clear(); // provider 默认入口被接受，但尚未确认具体出口。
+          }
         }
       }
       this.leakProtectionGroupName = hotBuilt.leakProtectionGroupName;
       if (this.leakProtectionGroupName.length > 0) {
-        const selected = smartName.length === 0 ? await this.api.readKernelSelection(manualGroup) : null;
-        const protectedExit = smartName.length > 0 ? smartName : (selected === null ? '' : selected.now);
+        const selected = !ruleTarget && smartName.length === 0 ? await this.api.readKernelSelection(manualGroup) : null;
+        const protectedExit = ruleTarget ? confirmedExitName : (smartName.length > 0 ? smartName : (selected === null ? '' : selected.now));
         await this.syncLeakProtectionExit(this.leakProtectionGroupName, protectedExit, profileCurrent);
+        if (!profileCurrent()) { return false; }
+      }
+      if (profileChanged || smartChange) {
+        await this.api.closeAllConnections();
         if (!profileCurrent()) { return false; }
       }
       this.snapshotLastGoodConfig(safeYaml);
       await this.updateSessionSnapshot(generation, true, 'connected', this.lastNodeName, this.startedAt);
       if (!current()) { return false; }
+      if (profileChanged) {
+        ConnectionEvents.emit(ConnEvent.exit(this.kernelSelection.groupName(), this.lastNodeName));
+        const nodeRev: number = AppStorage.get<number>('node_switch_revision') ?? 0;
+        AppStorage.setOrCreate('node_switch_revision', nodeRev + 1);
+        const ipRev: number = AppStorage.get<number>('public_ip_revision') ?? 0;
+        AppStorage.setOrCreate('public_ip_revision', ipRev + 1);
+      }
       // mode 已在本次最终 YAML 中，不额外发送一个可能迟到的异步模式更新。
       AppLogger.info(TAG, `[hot-reload] rules applied without TUN rebuild (${reason})`);
       this.notify();
@@ -1547,10 +1842,12 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   }
 
   /**
-   * 运行中直接切换节点：通过 controller PUT /proxies 热切换，保持 VPN/TUN/Core。
-   * 仅在当前已连接且节点存在于上次订阅快照时生效；否则返回 false 由调用方回退重连。
+   * 运行中直接切换节点/策略组：通过 controller PUT /proxies + DELETE /connections 热切换，
+   * 保持 VPN/TUN/Core 与已加载规则不变。仅在当前已连接且属于当前生效订阅时生效；
+   * 否则返回 false 由调用方回退重连。
    */
-  async switchNodeHot(nodeName: string, candidate: ProxyNode | null = null): Promise<boolean> {
+  async switchNodeHot(nodeName: string, candidate: ProxyNode | null = null,
+    groupName: string = '', allowGroup: boolean = false): Promise<boolean> {
     const seq = this.connectSeq;
     const generation = this.sessionGeneration;
     const profileId = ProfileRepository.currentId();
@@ -1559,32 +1856,102 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       && profileId === ProfileRepository.currentId() && profileId === this.appliedProfileId
       && revision === this.appliedProfileRevision && revision === ProfileRepository.revisionOf(profileId);
     const task = this.lifecycleWrites.then(async (): Promise<boolean> => {
-      if (!current() || this.lastSubs === null) { return false; }
-      const node = candidate ?? this.findNodeByName(this.lastSubs, nodeName);
-      if (node === null || node.subscriptionId !== profileId) { return false; }
+      if (!current() || nodeName.length === 0) { return false; }
+      const node = candidate ?? (this.lastSubs !== null ? this.findNodeByName(this.lastSubs, nodeName) : null);
+      if (node === null || (node.subscriptionId.length > 0 && node.subscriptionId !== profileId)) { return false; }
+      const primaryGroup = this.runtimeProxyMode === 'global' ? 'GLOBAL' : this.kernelSelection.groupName();
+      const targetGroup = this.runtimeProxyMode === 'global'
+        ? 'GLOBAL'
+        : (groupName.length > 0 ? groupName : primaryGroup);
+      if (targetGroup.length === 0) { return false; }
+      const isPrimaryGroup = primaryGroup.length === 0 || targetGroup === primaryGroup;
       const snapshot = await SettingsService.loadSnapshot();
-      if (!current() || !await this.api.selectNodeInGroup(this.kernelSelection.groupName(), nodeName, current)
+      if (!current() || !await this.api.selectNodeInGroup(targetGroup, nodeName, current)
         || !current()) { return false; }
       // PUT acceptance alone is insufficient (an automatic group may still use
-      // another exit). Only a confirmed current leaf may become the Home name.
-      const selection = await this.api.readKernelSelection(this.kernelSelection.groupName());
-      if (!current() || selection === null || (!selection.nowIsLeaf || selection.now !== nodeName)) { return false; }
-      if (this.leakProtectionGroupName.length > 0) {
-        await this.syncLeakProtectionExit(this.leakProtectionGroupName, nodeName, current);
+      // another exit). Only a confirmed live exit may become the Home name.
+      const selection = await this.api.readKernelSelection(targetGroup);
+      if (!current() || selection === null) { return false; }
+      if (allowGroup) {
+        const directNow = await this.api.groupSelection(targetGroup);
+        if (!current() || directNow !== nodeName || (!selection.nowIsLeaf && !selection.dynamic)) {
+          return false;
+        }
+      } else {
+        if (!selection.nowIsLeaf || selection.now !== nodeName) { return false; }
+      }
+      const confirmedExit = selection.now.length > 0 ? selection.now : nodeName;
+      if (isPrimaryGroup && this.leakProtectionGroupName.length > 0) {
+        await this.syncLeakProtectionExit(this.leakProtectionGroupName, confirmedExit, current);
         if (!current()) { return false; }
       }
-      this.lastNode = node;
-      this.lastNodeName = nodeName;
-      await this.refreshExitFromKernel(selection.group);
+      // 关闭旧活动连接，确保浏览器/App 长连接立即迁移到新节点（无需重启 TUN 或重载规则）。
+      await this.api.closeAllConnections();
       if (!current()) { return false; }
-      try {
-        await SettingsService.patchActiveSnapshot(snapshot.sessionGeneration, nodeName, this.startedAt);
-      } catch (e) {
-        AppLogger.warn(TAG, `switchNodeHot snapshot save failed: ${AppLogger.errText(e)}`);
+      CoreCatalogService.noteGroupSelection(profileId, targetGroup, nodeName);
+      if (isPrimaryGroup) {
+        this.lastNode = node;
+        this.lastNodeName = confirmedExit;
+        const confirmedGroup = selection.group.length > 0 ? selection.group : targetGroup;
+        const targetSource = allowGroup && selection.dynamic
+          ? ConnectionTargetSource.AUTO : ConnectionTargetSource.USER;
+        this.kernelSelection.set(new ConnectionTarget(confirmedGroup, confirmedExit,
+          targetSource, profileId, Date.now(), revision, generation));
+        ConnectionEvents.emit(ConnEvent.exit(confirmedGroup, confirmedExit));
+        try {
+          await SettingsService.patchActiveSnapshot(snapshot.sessionGeneration, confirmedExit, this.startedAt);
+        } catch (e) {
+          AppLogger.warn(TAG, `switchNodeHot snapshot save failed: ${AppLogger.errText(e)}`);
+        }
+      } else {
+        await this.refreshExitFromKernel();
       }
       if (!current()) { return false; }
       this.notify();
-      AppLogger.info(TAG, `node hot-switched to ${nodeName} (no TUN rebuild)`);
+      AppLogger.info(TAG, `node hot-switched to ${nodeName} (exit=${confirmedExit}, group=${targetGroup}, no TUN rebuild)`);
+      return true;
+    });
+    this.lifecycleWrites = task.then((): void => {}, (): void => {});
+    return task;
+  }
+
+  /**
+   * 运行中切回本订阅已注入的 Smart 自动选择组（不拆 TUN、不重载规则）。
+   * 仅在当前配置已包含 smartGroupName 且回读验证 Smart 自动态成功时返回 true。
+   */
+  private async switchSmartHot(profileId: string, smartGroupName: string): Promise<boolean> {
+    const seq = this.connectSeq;
+    const generation = this.sessionGeneration;
+    const revision = ProfileRepository.revisionOf(profileId);
+    const current = (): boolean => this.isRuleSessionCurrent(seq, generation)
+      && profileId === ProfileRepository.currentId() && profileId === this.appliedProfileId
+      && revision === this.appliedProfileRevision && revision === ProfileRepository.revisionOf(profileId);
+    const task = this.lifecycleWrites.then(async (): Promise<boolean> => {
+      if (!current() || smartGroupName.length === 0) { return false; }
+      const entryGroup = this.runtimeProxyMode === 'global' ? 'GLOBAL' : this.kernelSelection.groupName();
+      if (entryGroup.length === 0) { return false; }
+      const snapshot = await SettingsService.loadSnapshot();
+      if (!current() || !await this.api.selectSmartInGroup(entryGroup, smartGroupName, current)
+        || !current()) { return false; }
+      if (this.leakProtectionGroupName.length > 0) {
+        await this.syncLeakProtectionExit(this.leakProtectionGroupName, smartGroupName, current);
+        if (!current()) { return false; }
+      }
+      await this.api.closeAllConnections();
+      if (!current()) { return false; }
+      this.lastNodeName = smartGroupName;
+      this.kernelSelection.set(new ConnectionTarget(entryGroup, smartGroupName,
+        ConnectionTargetSource.AUTO, profileId, Date.now(), revision, generation));
+      CoreCatalogService.noteGroupSelection(profileId, entryGroup, smartGroupName);
+      ConnectionEvents.emit(ConnEvent.exit(entryGroup, smartGroupName));
+      try {
+        await SettingsService.patchActiveSnapshot(snapshot.sessionGeneration, smartGroupName, this.startedAt);
+      } catch (e) {
+        AppLogger.warn(TAG, `switchSmartHot snapshot save failed: ${AppLogger.errText(e)}`);
+      }
+      if (!current()) { return false; }
+      this.notify();
+      AppLogger.info(TAG, `smart hot-switched to ${smartGroupName} (group=${entryGroup}, no TUN rebuild)`);
       return true;
     });
     this.lifecycleWrites = task.then((): void => {}, (): void => {});
@@ -1729,61 +2096,35 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 不在这里改 applied：等测速核/隧道真的按新 profile 起来后由 confirmProfileApplied 落定。
       return true;
     }
-    // ── 自动选择模式：切换订阅必须完整重连（2026-10-25 用户口径）────────────
-    // 热重载（PUT /configs）刻意不拆隧道：它保留旧会话与旧出口，对「只是规则变了」
-    // 是对的，用户也不会掉线。但自动选择模式下用户的意图是「让内核重新优选」——
-    // 新订阅的节点集、smart 组的候选池、LightGBM 的评分都需要重新评估，
-    // 而热重载会沿用旧的内核选择状态（store-selected 也按旧节点名记住了旧出口），
-    // 表现为**切了订阅却还用旧订阅的出口**，用户必须手动断开再连才生效。
-    //
-    // 与手动选节点保持一致：那条路径走 reconnectWithNode（disconnect + connect），
-    // 所以「手动指定节点会自动重连，自动选择却不动」成了可感知的不对称。
-    // 这里对齐：自动选择模式下走同一条完整重连路径。
-    // 手动模式保持热重载不变（不打断用户正在用的固定节点）。
-    if (await this.shouldFullReconnectOnProfileSwitch(current)) {
-      const switched = await this.reconnectForProfileSwitch(current, reason);
-      if (switched) {
-        return true;
-      }
-      // 拿不到可拨号的目标节点时退回热重载：至少让内核配置跟上新 profile，
-      // 不要把「重连不了」变成「连原本能用的配置也不更新」。
-      AppLogger.warn(TAG, `auto-select profile switch: no dial target; falling back to hot reload (${reason})`);
+    // ── 切订阅优先热重载（PUT /configs），不再默认拆建 TUN ──────────────────
+    // reloadRulesHotExclusive 现已完整收敛目标节点、分组恢复、kernelSelection、防泄露同步
+    // 与旧连接清理（DELETE /connections），且 rule-providers 跨订阅共享本地缓存 + 有界抓取时限。
+    // 只有跨订阅热重载明确失败（apply-failed）时才回退完整重连，同订阅编辑失败仍保持旧会话。
+    const profileSwitched: boolean = this.appliedProfileId.length > 0 && current !== this.appliedProfileId;
+    if (this.restarting) {
+      return false;
     }
     AppLogger.info(TAG, `profile changed (${this.appliedProfileId} -> ${current}); hot reload for ${reason}`);
     const result = await this.applyRulesChanged(reason);
     const ok = result === 'hot' || result === 'reconnect' || result === 'ad-unavailable';
-    // applied 由 reloadFromPath 成功时的 confirmProfileApplied('hot-reload') 落定
-    return ok;
+    if (ok) {
+      return true;
+    }
+    if (profileSwitched && result === 'apply-failed' && !this.restarting
+      && this.state === ConnState.CONNECTED && !this.disconnectRequested) {
+      AppLogger.warn(TAG, `profile switch hot reload failed (${this.appliedProfileId} -> ${current}); `
+        + `falling back to full reconnect (${reason})`);
+      return this.reconnectForProfileSwitch(current, reason);
+    }
+    return false;
   }
 
   /**
-   * 切换订阅时是否应该完整重连而不是热重载。
-   *
-   * 两种情况必须重连：
-   * ① 自动选择模式：用户意图是「让内核按新订阅重新优选」，热重载会沿用旧选择；
-   * ② 手动模式但**钉住的出口不属于新 profile**（2026-10-28 用户报障）：旧节点名在
-   *    新配置里不存在，内核只能自己挑一个，而 App 侧 ConnectionTarget 仍写着旧订阅的
-   *    节点 → 主页 /「当前连接节点」显示旧订阅、订阅页复选框显示新订阅（偏好被
-   *    restoreRememberedNode 改成新订阅节点），三处互相矛盾。跨 profile 的钉节点在
-   *    物理上不可能成立，必须重新拨号把出口与真源一起落到新订阅。
-   *
-   * 手动模式且出口仍属于新 profile 时保持热重载（不打断用户正在用的固定节点）。
+   * 保留供诊断与兼容调用：切订阅现已统一优先走 PUT /configs 热重载，
+   * 仅在热重载失败时由 ensureProfileApplied 回退到 reconnectForProfileSwitch。
    */
-  private async shouldFullReconnectOnProfileSwitch(profileId: string): Promise<boolean> {
-    if (this.state !== ConnState.CONNECTED) {
-      return false;
-    }
-    if (this.restarting) {
-      // 已有重启在途：让编排器按原路径收敛，避免叠加第二条连接流水线。
-      return false;
-    }
-    // 2026-10-28：订阅切换语义统一为“切订阅 = 切出口”。
-    // 之前仅在 AUTO 模式或出口不属于目标 profile 时才完整重连，
-    // 导致已连接状态下切换订阅经常只做热重载：UI 提示正在切换，
-    // 实际 ConnectionTarget 仍保持旧节点，主页继续显示旧出口。
-    // 这里统一要求 profile 发生切换时执行完整 reconnect，
-    // 让当前出口、内核选择、主页显示、订阅页状态始终收敛到同一事实来源。
-    return true;
+  private async shouldFullReconnectOnProfileSwitch(_profileId: string): Promise<boolean> {
+    return false;
   }
 
   /**
@@ -2644,6 +2985,15 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return this.kernelSelection.current();
   }
 
+  /** Only an applied concrete target can provide a named proxy for IP probing. */
+  confirmedExitIpv6Node(): string {
+    if (this.state !== ConnState.CONNECTED || this.runtimeProxyMode === 'direct'
+      || this.hotProfileApply !== null || this.tunnelProfileSeq !== this.connectSeq) { return ''; }
+    const target = this.kernelSelection.current();
+    return target === null || target.profileId !== ProfileRepository.currentId() || target.profileId !== this.appliedProfileId
+      || target.source === ConnectionTargetSource.AUTO ? '' : target.nodeName;
+  }
+
   /** @deprecated 用 getCurrentNodeName()；保留只为兼容既有调用点。 */
   displayNodeName(preferredNodeId: string, autoSelectMode: string): string {
     // ① 已连接：**只认内核真源**（连接期间由 refreshExitFromKernel 与 /proxies 对齐）。
@@ -2709,6 +3059,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     const current = (): boolean => this.isRuleSessionCurrent(seq, generation)
       && profileId === ProfileRepository.currentId() && profileId === this.appliedProfile();
     try {
+      const target = this.kernelSelection.current();
+      if (this.runtimeProxyMode === 'rule' && target !== null && target.groupName.length === 0) { return; }
       const changed = await this.kernelSelection.syncFromKernel(this.api,
         groupName.length > 0 ? groupName : this.kernelSelection.groupName(), profileId, current);
       if (changed === null || !current()) { return; }
@@ -2759,6 +3111,11 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     if (this.api === null) {
       AppLogger.info(TAG, 'resolveLiveNodeName: no api channel');
       return '';
+    }
+    const target = this.kernelSelection.current();
+    if (this.runtimeProxyMode === 'rule' && target !== null && target.groupName.length === 0) {
+      const current = (): boolean => this.state === ConnState.CONNECTED && this.kernelSelection.current() === target;
+      return await this.api.confirmRuleTarget(target.nodeName, current) ? target.nodeName : '';
     }
     const json = await this.api.proxiesJson();
     if (json === null) {
@@ -3368,9 +3725,12 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       const staleConfig: boolean = this.testCoreNodeFingerprint.length > 0
         && (this.testCoreNodeFingerprint !== SubscriptionService.nodeSetFingerprint(subs.nodes)
           || this.appliedProfileId !== ProfileRepository.currentId()
-          || this.appliedProfileRevision !== ProfileRepository.revisionOf(ProfileRepository.currentId()));
+          || this.appliedProfileRevision !== ProfileRepository.revisionOf(ProfileRepository.currentId())
+          || this.testCoreSettings?.ipv6Enabled !== settings.ipv6Enabled
+          || this.testCoreSettings?.dnsOverrideEnabled !== settings.dnsOverrideEnabled
+          || this.testCoreSettings?.yamlOverride !== settings.yamlOverride);
       if (staleConfig) {
-        AppLogger.info(TAG, 'test core config is stale (node set changed); rebuilding test core');
+        AppLogger.info(TAG, 'test core config is stale; rebuilding test core');
         await this.stopTestCore();
       } else {
         // 就绪判据 = controller 实际可用（端口 + secret + 真实 /version 探测），
@@ -3683,7 +4043,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 凭据回填收敛在 hydrateAndBuildProfile（生成配置的唯一入口）。
       // 唯一配置生成入口：测速核与隧道共用同一份事实与同一处决策，
       // 选中的节点也一致（审计 F6：旧实现测速核写死 subs.nodes[0]）。
-      const testProfile = await this.hydrateAndBuildProfile(subs, settings, this.lastNodeName, testPorts,
+      const currentProfileId = ProfileRepository.currentId();
+      const testSelectedNode = currentProfileId.length > 0 && ProfileRepository.exists(currentProfileId)
+        ? (this.appliedProfileId === currentProfileId
+          && subs.nodesOf(currentProfileId).some((n: ProxyNode): boolean => n.name === this.lastNodeName)
+          ? this.lastNodeName : '')
+        : this.lastNodeName;
+      const testProfile = await this.hydrateAndBuildProfile(subs, settings, testSelectedNode, testPorts,
         this.testCoreSecret, hosts, this.isGeoipReady(), this.isRuleProviderReady());
       const testBuilt = await RuntimeConfigBuilder.buildRuntimeConfig(testProfile, RuntimeConfigMode.TEST);
       if (!this.isCurrentTestCoreLaunch(generation, seq)) { return false; }
@@ -4464,9 +4830,15 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       removeTunnelSessionConfigs(this.context.cacheDir, intentGeneration - 1);
       tPrep = Date.now() - connectT0;
 
-      // geoip.metadb 缺失/损坏时降级生成（不含 GEOIP 规则、不含 dns.fallback）,
-      // 避免内核在 config.Parse 阶段联网下载 MMDB 失败导致启动卡死;
-      // 连接成功后后台补齐, 下次连接生效。
+      // geoip.metadb 缺失/损坏时优先按需从随包压缩资产补齐（启动期延后解压不阻塞冷启），
+      // 仍不可用时再降级生成（不含 GEOIP 规则、不含 dns.fallback），避免内核联网卡死。
+      if (this.context !== null && !this.isGeoipReady()) {
+        try {
+          await GeoDataInstaller.ensure(this.context);
+        } catch (_e) {
+          // 降级分支在下方统一处理
+        }
+      }
       const geoipReady = this.isGeoipReady();
       if (!geoipReady) {
         AppLogger.info(TAG, 'geoip.metadb missing/invalid; generate config without GEOIP rule or dns.fallback');
@@ -4924,6 +5296,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       let finalNodeName: string = effectiveName;
       let fallbackNode: ProxyNode | null = null;
       let pinned: boolean = false;
+      const ruleTarget = startupGroupName.length === 0 && settings.proxyMode === 'rule' && built.smartGroupName.length === 0;
+      if (ruleTarget) {
+        finalNodeName = target.id.startsWith('profile:') ? effectiveName : target.name;
+        pinned = await this.api.confirmRuleTarget(finalNodeName, selectionCurrent);
+        if (!selectionCurrent()) { return false; }
+        if (!pinned) { throw new Error(`节点选择未生效：${finalNodeName}，未能确认内核规则出口`); }
+      }
       if (built.smartGroupName.length > 0) {
         pinned = await this.api.selectSmartInGroup(startupGroupName, built.smartGroupName, selectionCurrent,
           Math.max(0, PIN_PHASE_BUDGET_MS - (Date.now() - pinT0)));
@@ -5099,7 +5478,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
       // A panel member may itself be a strategy group. Restore its scoped selector
       // choice after legacy leaf pinning, so reconnect cannot silently replace it.
-      if (!explicitPick && settings.autoSelectMode !== AutoSelectModes.AUTO) {
+      if (!ruleTarget && !explicitPick && settings.autoSelectMode !== AutoSelectModes.AUTO) {
         const restored = await CoreCatalogService.restoreGroupSelections(this.api, attempt.profileId,
           settings.proxyGroupSelections, (): boolean =>
             attempt.checkpoint(this.attempts.currentGeneration()) && seq === this.connectSeq
@@ -5148,6 +5527,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       this.runtimeProxyMode = settings.proxyMode;
       this.startedAt = Date.now();
       this.leakProtectionGroupName = built.leakProtectionGroupName;
+      this.lastSmartGroupName = built.smartGroupName ?? '';
       this.recoveryAttempts = 0;
       this.automaticRecoveryActive = false;
       this.clearStartError(false); // 连接成功，清掉启动标记文件（保留扩展刚发布的权威状态 vpn_status.json）

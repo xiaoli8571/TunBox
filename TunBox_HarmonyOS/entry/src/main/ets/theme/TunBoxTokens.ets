@@ -26,8 +26,8 @@ import { LatencyStore, LatencyViewLevel } from '../commons/latency/LatencyStore'
  * 新增项一律用**方法/访问器**惰性取值：门禁脚本会在没有 ArkUI 全局量的沙箱里加载本文件。
  */
 export class TunBoxMotion {
-  /** 设计基线时长（ms）—— 手机档（<8.5 英寸）实测观感定版值 */
-  static readonly BASE_MS: number = 260;
+  /** 设计基线时长（ms）—— 统一高于华为 AGC 全尺寸全屏转场下限（<8.5" 200ms / 8.5~12" 250ms / >12" 300ms），并留足视觉收敛余量 */
+  static readonly BASE_MS: number = 350;
   /** 原地状态变化的时长（ms）：比空间位移短一档，颜色跟手、不拖泥带水 */
   static readonly FAST_MS: number = 180;
 
@@ -62,11 +62,11 @@ export class TunBoxMotion {
     return inches >= 8.5 ? 250 : 200;
   }
 
-  /** 转场位移：百分比字符串用于路由页（相对页宽），vp 数值用于页签（本机 800vp 宽 → 48vp ≈ 6%） */
-  static readonly slidePercent: string = '6%';
-  static readonly slideVp: number = 48;
-  /** 转场曲线 */
-  static readonly curve: Curve = Curve.Friction;
+  /** 转场位移：百分比字符串用于路由页（相对页宽），vp 数值用于页签 */
+  static readonly slidePercent: string = '12%';
+  static readonly slideVp: number = 72;
+  /** 转场曲线：对称缓入缓出，避免 Friction 过早收敛导致视觉有效动效时长短于名义时长 */
+  static readonly curve: Curve = Curve.EaseInOut;
 
   /** 原地状态变化（选中胶囊换色、按下高亮）的动画参数 */
   static stateChange(): AnimateParam {
@@ -102,7 +102,8 @@ export class TunBoxMotion {
    */
   static panelZoom(): TransitionEffect {
     return TransitionEffect.OPACITY
-      .combine(TransitionEffect.scale({ x: 0.92, y: 0.92 }))
+      .combine(TransitionEffect.scale({ x: 0.94, y: 0.94 }))
+      .combine(TransitionEffect.translate({ y: 24 }))
       .animation(TunBoxMotion.spatial());
   }
 
@@ -370,6 +371,40 @@ export class TunBoxColors {
     return TunBoxColors.mixToWhite(ThemeService.semanticPalette(rev).brandPrimary, 0.94);
   }
 
+  /** 节点页选中态配色：深色用高辨识蓝光高亮，浅色跟随当前背景主题的品牌色系 */
+  static activeNodeBgFor(rev: number): ResourceColor {
+    if (ThemeService.isDark()) {
+      return 'rgba(59, 130, 246, 0.24)';
+    }
+    return TunBoxColors.modeChipFillFor(rev);
+  }
+
+  static activeNodeBorderFor(rev: number): ResourceColor {
+    if (ThemeService.isDark()) {
+      return '#60A5FA';
+    }
+    return ThemeService.semanticPalette(rev).brandPrimary;
+  }
+
+  static activeNodeAccentFor(rev: number): ResourceColor {
+    if (ThemeService.isDark()) {
+      return '#60A5FA';
+    }
+    return ThemeService.semanticPalette(rev).brandPrimary;
+  }
+
+  static activeNodeTextFor(rev: number): ResourceColor {
+    if (ThemeService.isDark()) {
+      return '#FFFFFF';
+    }
+    return ThemeService.semanticPalette(rev).brandText;
+  }
+
+  /** 节点页悬浮玻璃返回胶囊的极淡描边：深浅主题都柔和融入背景，不出现硬边框 */
+  static panelPillBorder(_rev: number): ResourceColor {
+    return ThemeService.isDark() ? 'rgba(255, 255, 255, 0.12)' : 'rgba(255, 255, 255, 0.65)';
+  }
+
   // ── 底栏底部渐隐底（2026-10-26 二次修正）──
 
   /** 卡片表面：浅色=纯白高光卡片（2026-10-17 用户浅色规范「核心卡片容器 #FFFFFF」+ 1px #E5EDF8 内描边）。
@@ -398,6 +433,83 @@ export class TunBoxColors {
     return TunBoxColors.lightSurface(0.22, '#E5EDF8', rev);
   }
 
+  /** 统一卡片极淡描边：深色 1vp rgba(255,255,255,0.08)，浅色 1vp rgba(15,23,42,0.04) */
+  static cardSubtleBorder(_rev: number): ResourceColor {
+    return ThemeService.isDark() ? 'rgba(255, 255, 255, 0.08)' : 'rgba(15, 23, 42, 0.04)';
+  }
+
+  /** 卡片内部分隔线：浅色 #E2E8F0，深色 rgba(255,255,255,0.08) */
+  static dividerLine(rev: number): ResourceColor {
+    if (ThemeService.isDark()) {
+      return 'rgba(255, 255, 255, 0.08)';
+    }
+    return TunBoxColors.lightSurface(0.28, '#E2E8F0', rev);
+  }
+
+  /** 浅蓝胶囊底（数量徽标 / 「全部测试」按钮）：默认浅色 #E0EAFF */
+  static accentPillBgFor(rev: number): ResourceColor {
+    if (ThemeService.isDark()) {
+      return 'rgba(59, 130, 246, 0.22)';
+    }
+    const palette = ThemeService.semanticPalette(rev);
+    return palette.backgroundVariant ? palette.brandLight : '#E0EAFF';
+  }
+
+  /** 设置页分组一图标容器浅蓝底：默认浅色 #EFF6FF */
+  static iconBoxBgFor(rev: number): ResourceColor {
+    if (ThemeService.isDark()) {
+      return 'rgba(59, 130, 246, 0.18)';
+    }
+    const palette = ThemeService.semanticPalette(rev);
+    return palette.backgroundVariant ? palette.brandLight : '#EFF6FF';
+  }
+
+  /** 中性浅灰胶囊底（出口 IP 徽标 / 「+ 添加」按钮）：默认浅色 #F1F5F9 */
+  static neutralChipBg(rev: number): ResourceColor {
+    if (ThemeService.isDark()) {
+      return 'rgba(255, 255, 255, 0.08)';
+    }
+    return TunBoxColors.lightSurface(0.45, '#F1F5F9', rev);
+  }
+
+  /** 卡片内嵌子容器底（折线图 / 连通性域名条目）：默认浅色 #F8FAFC */
+  static insetSurface(rev: number): ResourceColor {
+    if (ThemeService.isDark()) {
+      return 'rgba(15, 23, 42, 0.45)';
+    }
+    return TunBoxColors.lightSurface(0.70, '#F8FAFC', rev);
+  }
+
+  /** 进度条底槽：默认浅色 #E2E8F0 */
+  static progressTrack(rev: number): ResourceColor {
+    if (ThemeService.isDark()) {
+      return 'rgba(255, 255, 255, 0.12)';
+    }
+    return TunBoxColors.lightSurface(0.28, '#E2E8F0', rev);
+  }
+
+  /** 订阅卡片状态圆点：使用中翡翠绿 #059669，未选中 #CBD5E1 */
+  static dotActive(_rev: number): ResourceColor {
+    return ThemeService.isDark() ? '#10B981' : '#059669';
+  }
+
+  static dotInactive(_rev: number): ResourceColor {
+    return ThemeService.isDark() ? '#475569' : '#CBD5E1';
+  }
+
+  /** 次级图标色（统计列表图标 / 列表右箭头）：浅色 #64748B */
+  static iconMuted(_rev: number): ResourceColor {
+    return ThemeService.isDark() ? '#94A3B8' : '#64748B';
+  }
+
+  /** 首页模式分段控制器外容器底：浅半透白/纯白 */
+  static modeCapsuleBg(rev: number): ResourceColor {
+    if (ThemeService.isDark()) {
+      return 'rgba(20, 28, 46, 0.78)';
+    }
+    return TunBoxColors.lightSurface(0.75, 'rgba(255, 255, 255, 0.88)', rev);
+  }
+
   // ── 排版 ──
   static get textPrimary(): ResourceColor {
     return ThemeService.isDark() ? '#F8FAFC' : '#111827';
@@ -408,7 +520,7 @@ export class TunBoxColors {
   }
 
   static get textMuted(): ResourceColor {
-    return ThemeService.isDark() ? '#64748B' : '#9CA3AF';
+    return '#64748B';
   }
 
   static get textOnPrimary(): ResourceColor {
@@ -671,11 +783,11 @@ export class TunBoxGeometry {
   }
   /** 悬浮底栏最大宽度（宽屏避免三页签拉得过散） */
   static readonly dockMaxWidth: number = 380;
-  /** 卡片曲率 20~24vp（标准卡 22 / 次级卡 20 / 大卡 26） */
-  static readonly cardRadius: number = 22;
+  /** 卡片曲率统一 20vp（鸿蒙连续曲率大圆角） */
+  static readonly cardRadius: number = 20;
   static readonly cardRadiusSmall: number = 20;
-  /** 胶囊/小组件圆角 100vp（Full Pill） */
-  static readonly pillRadius: number = 100;
+  /** 胶囊/小组件圆角 999vp（Full Pill） */
+  static readonly pillRadius: number = 999;
   /** 控件圆角 14vp（按钮/输入框） */
   static readonly controlRadius: number = 14;
   /**

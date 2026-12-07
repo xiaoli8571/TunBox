@@ -1,6 +1,6 @@
 import { NetworkSnapshot, NetworkStateWatcher, physicalNetworkHandle } from './NetworkStateWatcher';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { coreBridge } from '../../core/CoreBridge';
+import lazy { coreBridge } from '../../core/CoreBridge';
 import { ClashApiService } from './ClashApiService';
 import { AppLogger } from '../utils/AppLogger';
 import { ensurePrivateDir, privateFs } from './PrivateFileStore';
@@ -74,8 +74,11 @@ export class IsolatedLatencyCore {
       const secret = `isolated-${Date.now().toString(36)}-${Math.random().toString(36).substring(2)}`;
       const yaml = await build(ports, secret);
       // Read-only resource copies; provider caches and logs stay in this directory.
-      const resources: string[] = ['GeoIP.dat', 'GeoSite.dat', 'geoip.dat', 'geosite.dat',
-        'Country.mmdb', 'geoip.metadb', 'geoip.db'];
+      const resources: string[] = ['GeoSite.dat', 'geosite.dat', 'Country.mmdb', 'geoip.metadb'];
+      for (const legacy of ['GeoIP.dat', 'geoip.dat', 'geoip.db', 'Model.bin', 'core.log',
+        'core_resources.json', 'core_resources.jsonl']) {
+        try { fs.unlinkSync(`${dir}/${legacy}`); } catch (_e) {}
+      }
       const ruleDir = `${context.cacheDir}/ruleset`;
       let hasRules = false;
       try { hasRules = fs.accessSync(ruleDir); } catch (_e) {}

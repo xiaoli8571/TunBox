@@ -470,13 +470,23 @@ pub fn looks_compressed(bytes: &[u8]) -> bool {
 }
 
 pub fn decompress(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    decompress_with_limit(bytes, MAX_OUTPUT_BYTES)
+}
+
+pub fn decompress_with_limit(bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     if !looks_compressed(bytes) {
+        if bytes.len() > limit {
+            return Err(format!(
+                "响应体大小 {} 字节超过限制 {limit} 字节",
+                bytes.len()
+            ));
+        }
         return Ok(bytes.to_vec());
     }
     if bytes[0] == 0x1f && bytes[1] == 0x8b {
-        return inflate_gzip(bytes, MAX_OUTPUT_BYTES);
+        return inflate_gzip(bytes, limit);
     }
-    inflate_zlib(bytes, MAX_OUTPUT_BYTES)
+    inflate_zlib(bytes, limit)
 }
 
 fn skip_zero_terminated(bytes: &[u8], from: usize, label: &str) -> Result<usize, String> {

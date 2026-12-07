@@ -1,7 +1,7 @@
 import { appManager } from '@kit.AbilityKit';
 import process from '@ohos.process';
-import { ConnectionOrchestrator } from './ConnectionOrchestrator';
-import { PersistentLogStore } from './PersistentLogStore';
+import lazy { ConnectionOrchestrator } from './ConnectionOrchestrator';
+import lazy { PersistentLogStore } from './PersistentLogStore';
 import { AppLogger } from '../utils/AppLogger';
 
 /** 系统重建主进程但未创建 UIAbility 时，也消费尚未结束的连接意图。 */

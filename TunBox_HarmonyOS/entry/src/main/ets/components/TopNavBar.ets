@@ -21,6 +21,8 @@ export struct TopNavBar {
   @StorageProp('tb_inset_top') insetTop: number = 0;
   @StorageProp('tb_avoid_active') avoidActive: boolean = false;
   title: string = '';
+  @Prop titleSize: number = 20;
+  @Prop barHeight: number = TunBoxGeometry.navHeight;
   hasBack: boolean = false;
   onBack?: () => void;
   rightIcon?: Resource;
@@ -76,6 +78,7 @@ export struct TopNavBar {
         .width('100%')
         .height('100%')
         .linearGradient({ angle: 180, colors: this.tintStops() })
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP])
         .hitTestBehavior(HitTestMode.None)
         .accessibilityLevel('no')
 
@@ -95,7 +98,7 @@ export struct TopNavBar {
         .onClick(() => this.handleBack())
       }
       Text(this.title)
-        .fontSize(20)
+        .fontSize(this.titleSize)
         .fontWeight(FontWeight.Bold)
         .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
         .margin({ left: this.hasBack ? 8 : 0 })
@@ -134,15 +137,15 @@ export struct TopNavBar {
     //  · 高度 = 行高 + 让白，padding 让出同样的量，标题仍竖居中在 56vp 行里；
     //  · 顶栏只有淡染色、没有实底：内容滚过去时靠滚动容器的 fadingEdge 渐隐，
     //    而不是「被一块板完全遮挡」（用户 2026-10-30 两条反馈）。
-    .height(TunBoxGeometry.navHeight + (this.avoidActive ? 0 : Math.max(0, this.insetTop - 12)))
+    .height(this.barHeight + (this.avoidActive ? 0 : Math.max(0, this.insetTop)))
     .padding({
       left: TunBoxGeometry.pagePadding,
       right: TunBoxGeometry.pagePadding,
-      top: this.avoidActive ? 0 : Math.max(0, this.insetTop - 12)
+      top: this.avoidActive ? 0 : Math.max(0, this.insetTop)
     })
     .background(Color.Transparent)
     }
     .width('100%')
-    .height(TunBoxGeometry.navHeight + (this.avoidActive ? 0 : Math.max(0, this.insetTop - 12)))
+    .height(this.barHeight + (this.avoidActive ? 0 : Math.max(0, this.insetTop)))
   }
 }

@@ -14,6 +14,7 @@ path = "src/bin/tunbox_rust_cli.rs"
 
 [dependencies]
 aes-gcm = "0.10"
+age = { version = "0.13", default-features = false, features = ["armor", "legacy"] }
 base64 = "0.21"
 getrandom = "0.2"
 hmac = "0.12"
@@ -22,6 +23,7 @@ libc = "0.2"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
 serde = { version = "1", features = ["derive"] }
+serde-saphyr = { version = "=2.0.0", default-features = false, features = ["serialize", "deserialize"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 
@@ -31,6 +33,7 @@ sha2 = "0.10"
 anyhow = "1"
 async-trait = "0.1"
 dashmap = "6"
+httparse = "1"
 parking_lot = "0.12"
 paws_engine = { path = "vendor/paws/crates/paws_engine" }
 paws_model = { path = "vendor/paws/crates/paws_model" }
@@ -38,15 +41,17 @@ paws_vpn = { path = "vendor/paws/crates/paws_vpn" }
 paws_engine_meow = { path = "vendor/paws/crates/paws_engine_meow" }
 meow-api = { path = "vendor/meow/crates/meow-api", default-features = false }
 meow-common = { path = "vendor/meow/crates/meow-common" }
-meow-config = { path = "vendor/meow/crates/meow-config", features = ["anytls"] }
-meow-dns = { path = "vendor/meow/crates/meow-dns" }
+meow-config = { path = "vendor/meow/crates/meow-config", features = ["anytls", "wireguard", "dns-quic", "trusttunnel", "trusttunnel-h3"] }
+meow-dns = { path = "vendor/meow/crates/meow-dns", features = ["quic-dns"] }
 meow-listener = { path = "vendor/meow/crates/meow-listener" }
-meow-proxy = { path = "vendor/meow/crates/meow-proxy", features = ["anytls"] }
+meow-proxy = { path = "vendor/meow/crates/meow-proxy", features = ["anytls", "wireguard", "trusttunnel", "trusttunnel-h3"] }
+meow-transport = { path = "vendor/meow/crates/meow-transport", features = ["tls"] }
 meow-tunnel = { path = "vendor/meow/crates/meow-tunnel" }
-serde-saphyr = { version = "=2.0.0", default-features = false, features = ["serialize", "deserialize"] }
+log = "0.4"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
+url = "2"
 
 [profile.release]
 opt-level = "z"

@@ -160,11 +160,6 @@ const STATUS_FILE = 'vpn_status.json';
  * 2026-11-11 真机定案：旧值 20s 与内核单次下载上限相等、且小于两阶段之和 —— 订阅
  * 自带规则集又有一个地址慢时，内核还在合法等待就被判了超时。现在取内核原生上界。
  */
-/** 启动耗时超过它就把 core.log 尾部转进进程日志（正常启动真机实测 < 150ms） */
-const CORE_START_SLOW_MS = 3000;
-/** 转存 core.log 尾部的字节上限 / 行数上限 */
-const CORE_LOG_TAIL_BYTES = 6144;
-const CORE_LOG_TAIL_LINES = 24;
 /** 内存压力观测记录（供诊断导出，不自杀正在运行的 VPN 隧道） */
 class MemoryPressureRecord {
   sampledAt: number = 0;
@@ -302,14 +297,38 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
   /** 每次 onCreate 从显式 Want 更新；缺参不可沿用上次策略或推测为 all。 */
   private appRouting: AppRoutingRuntime = new AppRoutingRuntime();
 
+  private buildVpnConfig(base: vpnExtension.VpnConfig, mtu: number): vpnExtension.VpnConfig {
+    // 每次建/重建 TUN 都构造全新 VpnConfig：ArkTS 禁用 delete 运算符，若复写
+    // trustedApplications/blockedApplications/dnsAddresses 为 undefined，对象上仍保留
+    // 该自有键；HarmonyOS NAPI 的 ParseOptionArrayString 先查 HasNamedProperty 再判 IsArray，
+    // 真机实测触发 `NETMANAGER_EXT: param [trustedApplications/blockedApplications] is not array`。
+    // 全新对象只写入真正启用的可选字段，严格满足 API 24 两字段互斥契约。
+    const config: vpnExtension.VpnConfig = {
+      addresses: base.addresses,
+      routes: base.routes,
+      mtu: mtu,
+      isIPv4Accepted: base.isIPv4Accepted,
+      isIPv6Accepted: base.isIPv6Accepted
+    };
+    if (Array.isArray(base.dnsAddresses) && base.dnsAddresses.length > 0) {
+      config.dnsAddresses = base.dnsAddresses.slice();
+    }
+    this.applyAppRouting(config);
+    return config;
+  }
+
+  private appRoutingSummary(): string {
+    const count: number = Array.isArray(this.appRouting.packages) ? this.appRouting.packages.length : 0;
+    return `${this.appRouting.mode || 'unknown'}(${count})`;
+  }
+
   private applyAppRouting(config: vpnExtension.VpnConfig): void {
     const error = AppRoutingPolicy.runtimeError(this.appRouting);
     if (error.length > 0) {
       throw new Error(error);
     }
-    // API 24 两字段互斥；清除旧值后只写所选名单，无差集、无截断、无兜底模式。
-    config.trustedApplications = undefined;
-    config.blockedApplications = undefined;
+    // API 24 两字段互斥；调用方经 buildVpnConfig 传入未设两字段的干净对象，只写所选名单，
+    // 不把未启用字段置为 undefined（避免 HasNamedProperty 命中非数组键），无差集、无截断、无兜底模式。
     if (this.appRouting.mode === AppRoutingModes.INCLUDE) {
       config.trustedApplications = this.appRouting.packages.slice();
     } else if (this.appRouting.mode === AppRoutingModes.EXCLUDE && this.appRouting.packages.length > 0) {
@@ -466,7 +485,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       const file = fs.openSync(`${this.context.cacheDir}/${START_PARAMS_FILE}`, fs.OpenMode.READ_ONLY);
       let text = '';
       try {
-        const buf = new ArrayBuffer(16384);
+        const buf = new ArrayBuffer(65536);
         const len = fs.readSync(file.fd, buf);
         text = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf, 0, len));
       } finally {
@@ -607,52 +626,12 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
 
   /** 带硬超时的内核启动：把 native 侧的静默挂起转成可回传的明确错误 */
   private async startCoreWithTimeout(configPath: string): Promise<boolean> {
-    const startedAt = Date.now();
     const outcome = await this.runStage('startCore', coreBridge.startCore(configPath), CORE_START_TIMEOUT_MS);
-    this.logCoreTailIfNeeded('startCore', outcome, Date.now() - startedAt);
     if (outcome.timedOut) {
       // 超时后不在此处 stopCore：native 可能仍在启动路径里，交给 cleanupResources 统一回收
       throw new Error(`内核启动超时（${Math.round(CORE_START_TIMEOUT_MS / 1000)}s 无响应），请导出诊断日志查看启动阶段`);
     }
     return outcome.ok;
-  }
-
-  /**
-   * 启动失败 / 超时 / 明显偏慢时，把内核 core.log 的尾部转进本进程日志（vpn.log）。
-   *
-   * 为什么需要它（2026-11-11 真机取证的诊断盲区）：core.log 是 0600、属主为应用 UID，
-   * hdc 读不到；而「内核卡在哪个 provider、因为什么失败」只写在那里 —— 之前只能靠
-   * 时间戳猜。扩展进程与内核同 UID，可以读；AppLogger 会照常脱敏（URL / IP / 凭据）。
-   * 只在异常路径触发，正常启动零开销。
-   */
-  private logCoreTailIfNeeded(label: string, outcome: StageOutcome, elapsedMs: number): void {
-    if (!outcome.timedOut && outcome.ok && elapsedMs < CORE_START_SLOW_MS) {
-      return;
-    }
-    AppLogger.warn(TAG, `stage ${label} took ${elapsedMs}ms (ok=${outcome.ok} timedOut=${outcome.timedOut}); `
-      + 'dumping core.log tail');
-    try {
-      const path = `${this.context.cacheDir}/core.log`;
-      const size = Number(fs.statSync(path).size);
-      if (size <= 0) {
-        AppLogger.warn(TAG, 'core.log is empty');
-        return;
-      }
-      const offset = Math.max(0, size - CORE_LOG_TAIL_BYTES);
-      let content = fs.readTextSync(path, { offset: offset, length: Math.min(size, CORE_LOG_TAIL_BYTES) });
-      if (offset > 0) {
-        // 丢掉被截断的首行（可能是半条记录）
-        const newline = content.indexOf('\n');
-        content = newline >= 0 ? content.substring(newline + 1) : '';
-      }
-      const lines = content.split('\n').filter((line: string): boolean => line.trim().length > 0);
-      const from = Math.max(0, lines.length - CORE_LOG_TAIL_LINES);
-      for (let i = from; i < lines.length; i++) {
-        AppLogger.warn('CoreLogTail', lines[i]);
-      }
-    } catch (e) {
-      AppLogger.warn(TAG, `core.log tail unavailable: ${AppLogger.errText(e)}`);
-    }
   }
 
   /** 把扩展进程内的启动失败原因写回 UI 可读的目录（跨进程无法直接共享内存） */
@@ -1249,8 +1228,8 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       this.writeStatus('failed', false, 'app-routing-invalid');
       return;
     }
-    this.applyAppRouting(config);
-    config.mtu = this.activeMtu;
+    const activeConfig = this.buildVpnConfig(config, this.activeMtu);
+    AppLogger.info(TAG, `TUN rebuild (${reason}): mtu=${this.activeMtu}, appRouting=${this.appRoutingSummary()}`);
     let candidate: vpnExtension.VpnConnection | null = null;
     let retired = this.connection;
     let committed = false;
@@ -1268,7 +1247,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
         if (!current()) { return; }
       }
       candidate = vpnExtension.createVpnConnection(this.context);
-      const tunFd = await candidate.create(config);
+      const tunFd = await candidate.create(activeConfig);
       if (!current()) { return; }
       await candidate.protectProcessNet();
       if (!current()) { return; }
@@ -1787,8 +1766,30 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     // 连续任务归属 QuickToggleAbility（UIAbility 上下文），扩展侧无任务可注销。
   }
 
+  private sweepLegacyGoCache(): void {
+    const cacheDir = (this.context !== undefined && this.context !== null
+      && typeof this.context.cacheDir === 'string') ? this.context.cacheDir : '';
+    if (cacheDir.length === 0) {
+      return;
+    }
+    const legacyFiles: string[] = [
+      'core.log', 'core.log.1', 'core.log.2', 'core.log.3',
+      'cache.db', 'Country.mmdb', 'ASN.mmdb', 'isolated-latency/core.log'
+    ];
+    for (const rel of legacyFiles) {
+      try {
+        fs.unlinkSync(`${cacheDir}/${rel}`);
+      } catch (_e) {
+        // ignore missing or unmounted path
+      }
+    }
+  }
+
   async onCreate(want: Want): Promise<void> {
     PersistentLogStore.init(this.context, 'vpn');
+    Promise.resolve().then((): void => {
+      this.sweepLegacyGoCache();
+    });
     const mySeq: number = ++TunBoxVpnExtension.processInstanceSeq;
     this.instanceSeq = mySeq;
     // 进程级串行：同 `:vpn` 进程快速停启时必须等前一个实例的异步 cleanup 完成，
@@ -1959,12 +1960,11 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     const tunFlags = this.readTunFlagsFromConfig(configPath);
     // DNS 接管：与 YAML 的 `dns.enable` 同源（readTunFlagsFromConfig 读回）。
     // 开 ⇒ 设备 DNS 指向 TUN sentinel，53 被 tun.dns-hijack 送进内核解析；
-    // 关 ⇒ **不下发** dnsAddresses（undefined = 字段省略），系统沿用物理网络 DNS ——
+    // 关 ⇒ 完全省略 dnsAddresses 键（不写 undefined），系统沿用物理网络 DNS ——
     // 与生成器不写 dns-hijack 严格配套，否则就是「劫持到没人应答的内核」黑洞。
-    const dnsAddresses: string[] | undefined = tunFlags.dnsOverride ? DNS_SERVERS : undefined;
     // 路由表：v4 默认 + （双栈时）v6 默认，见 buildTunRoutes。
     const tunRoutes: vpnExtension.RouteInfo[] = this.buildTunRoutes(tunFlags);
-    const config: vpnExtension.VpnConfig = tunFlags.ipv6 ? {
+    const baseConfig: vpnExtension.VpnConfig = tunFlags.ipv6 ? {
       addresses: [{
         address: { address: TUN_ADDRESS, family: 1 },
         prefixLength: TUN_PREFIX
@@ -1973,7 +1973,6 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
         prefixLength: TUN_PREFIX_V6
       }],
       routes: tunRoutes,
-      dnsAddresses: dnsAddresses,
       mtu: this.activeMtu,
       isIPv4Accepted: true,
       isIPv6Accepted: true
@@ -1983,18 +1982,20 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
         prefixLength: TUN_PREFIX
       }],
       routes: tunRoutes,
-      dnsAddresses: dnsAddresses,
       mtu: this.activeMtu,
       isIPv4Accepted: true,
       isIPv6Accepted: false
     };
-    this.tunConfig = config;
+    if (tunFlags.dnsOverride) {
+      baseConfig.dnsAddresses = DNS_SERVERS.slice();
+    }
+    this.tunConfig = baseConfig;
     AppLogger.info(TAG, `vpn config: ${tunFlags.ipv6 ? 'dual-stack' : 'ipv4-only'}, `
       + `dns=${tunFlags.dnsOverride ? DNS_SERVERS.join(',') : 'off'}, routes=${tunRoutes.length}, `
-      + `mtu=${this.activeMtu}, net=${this.lastNetworkType}`);
+      + `mtu=${this.activeMtu}, net=${this.lastNetworkType}, appRouting=${this.appRoutingSummary()}`);
 
     try {
-      this.applyAppRouting(config);
+      const config = this.buildVpnConfig(baseConfig, this.activeMtu);
       this.connection = vpnExtension.createVpnConnection(this.context);
       const tunFd = await this.connection.create(config);
       if (this.isSupersededOrStopped()) {
@@ -2069,14 +2070,12 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       this.requirePhysicalNetwork();
       // 测速核同样会在启动期同步加载订阅自带的 provider：硬超时取内核原生上界
       // （CORE_START_TIMEOUT_MS），早于它的都是内核在合法等待，不能打断。
-      const startedAt = Date.now();
       const outcome = await this.runStage('headless startCore', coreBridge.startCore(configPath),
         CORE_START_TIMEOUT_MS);
       if (this.isSupersededOrStopped()) {
         await this.cleanupResources();
         return;
       }
-      this.logCoreTailIfNeeded('headless startCore', outcome, Date.now() - startedAt);
       if (outcome.timedOut) {
         throw new Error(`测速内核启动超时（${Math.round(CORE_START_TIMEOUT_MS / 1000)}s 无响应），请导出诊断日志查看启动阶段`);
       }

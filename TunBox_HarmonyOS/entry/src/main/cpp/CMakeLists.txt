@@ -21,6 +21,24 @@ endif()
 find_program(CARGO_BIN cargo
     HINTS "$ENV{USERPROFILE}/.cargo/bin" "$ENV{HOME}/.cargo/bin"
     REQUIRED)
+find_program(RUSTUP_BIN rustup
+    HINTS "$ENV{USERPROFILE}/.cargo/bin" "$ENV{HOME}/.cargo/bin")
+set(RESOLVED_RUSTC "")
+if(RUSTUP_BIN)
+    execute_process(
+        COMMAND "${RUSTUP_BIN}" which rustc
+        OUTPUT_VARIABLE RESOLVED_RUSTC
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+endif()
+if(RESOLVED_RUSTC STREQUAL "")
+    find_program(RUSTC_BIN rustc
+        HINTS "$ENV{USERPROFILE}/.cargo/bin" "$ENV{HOME}/.cargo/bin")
+    if(RUSTC_BIN)
+        set(RESOLVED_RUSTC "${RUSTC_BIN}")
+    endif()
+endif()
 
 # Rust and BoringSSL/lwIP use the same SDK compilers and sysroot as the HAP.
 string(REPLACE "-" "_" RUST_ENV_TARGET "${RUST_TARGET}")
@@ -34,7 +52,11 @@ if(CMAKE_HOST_WIN32)
 else()
     set(RUST_PATH_SEPARATOR ":")
 endif()
-set(RUST_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/cargo-target")
+if(DEFINED ENV{CARGO_TARGET_DIR} AND NOT "$ENV{CARGO_TARGET_DIR}" STREQUAL "")
+    file(TO_CMAKE_PATH "$ENV{CARGO_TARGET_DIR}" RUST_TARGET_DIR)
+else()
+    set(RUST_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/cargo-target")
+endif()
 file(MAKE_DIRECTORY "${RUST_TARGET_DIR}/tmp")
 set(RUST_STATICLIB "${RUST_TARGET_DIR}/${RUST_TARGET}/release/libtunbox_core_napi.a")
 
@@ -54,6 +76,7 @@ endif()
 
 add_custom_target(tunbox_rust_build ALL
     COMMAND "${CMAKE_COMMAND}" -E env
+        "RUSTC=${RESOLVED_RUSTC}"
         "CARGO_TARGET_DIR=${RUST_TARGET_DIR}"
         "CARGO_TARGET_${RUST_ENV_TARGET_UPPER}_LINKER=${CMAKE_C_COMPILER}"
         # rustc does not forward --target to the gcc-flavor linker driver, so
@@ -100,9 +123,7 @@ add_dependencies(tunbox_core_rust tunbox_rust_build)
 add_library(tunbox_core_napi SHARED napi_module_register.c)
 add_dependencies(tunbox_core_napi tunbox_rust_build)
 
-# The module uses the Go library only through dlopen for the legacy profile
-# parser/age importer/subscription transport. The HAP still includes it in
-# entry/libs for this transitional surface; Meow alone handles VPN/TUN.
+# Pure Rust N-API module: Meow/Paws + native profile/age/subscription helpers (no libgojni.so).
 set_property(TARGET tunbox_core_napi PROPERTY LINKER_LANGUAGE CXX)
 
 find_library(hilog-lib hilog_ndk.z)

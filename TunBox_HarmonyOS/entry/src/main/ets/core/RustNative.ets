@@ -56,18 +56,7 @@ export interface RustNativeModule extends
   yamlExtractDnsPolicyPairs(dnsText: string): string;
   yamlRemoveSection(yaml: string, sectionName: string): string;
   yamlProxyItemGroups(yaml: string): string;
-  yamlUnescapeDoubleQuoted(inner: string): string;
-  yamlHasStructuredSlots(proxyType: string): boolean;
-  yamlIsRelayType(proxyType: string): boolean;
-  yamlSupportsAlpn(proxyType: string): boolean;
-  yamlUsesSniKey(proxyType: string): boolean;
-  yamlIsSafeExtraKey(key: string): boolean;
-  yamlParseExtraOpts(extraOpts: string): string;
-  yamlDialerProxyTarget(proxyJson: string): string;
   yamlParseProxyItem(itemLinesJson: string): string;
-  yamlNormalizeBandwidth(value: string): string;
-  yamlNormalizeAlpnList(value: string): string;
-  yamlIdentityFingerprint(proxyJson: string): string;
   yamlToYaml(proxiesJson: string): string;
   yamlMerge(yamlsJson: string, sourceName: string, previousYaml: string): string;
 
@@ -78,34 +67,15 @@ export interface RustNativeModule extends
   clashGenerate(requestJson: string): string;
   clashValidateYamlOverride(text: string): boolean;
   clashNormalizeRuleLine(rule: string): string;
-  clashParseProviderBlocks(linesJson: string): string;
-  clashProviderBlockKeyNames(linesJson: string): string;
-  clashNormalizeProviderBlock(rawLinesJson: string): string;
-  clashSplitKeyValue(text: string): string;
-  clashSplitTopLevelBlocks(linesJson: string): string;
-  clashStripTopLevelBlocks(linesJson: string, keysJson: string): string;
-  clashNormalizeOverrideBooleans(linesJson: string): string;
-  clashProxyGroupKey(groupJson: string): string;
   clashSafeGroupUrl(raw: string): string;
   clashClampGroupInterval(intervalSec: number): number;
-  clashParseProxyGroupSelections(raw: string): string;
-  clashUsesName(nodesJson: string, groupsJson: string, name: string): boolean;
-  clashPlanProxyGroups(groupsJson: string, validNodesJson: string): string;
   clashNormalizeCustomRules(valuesJson: string): string;
   clashValidateCustomRuleDetailed(rule: string): string;
   clashDebugDomainMatch(domain: string, rulesJson: string): string;
-  clashDropReasonFor(nodeJson: string): string;
-  clashCountDroppedNodes(nodesJson: string): string;
-  clashEnsureUniqueProxyNames(nodesJson: string): string;
   clashProxyYamlLine(nodeJson: string): string;
-  clashNormalizeNameservers(valuesJson: string): string;
-  clashNormalizeNameserver(raw: string): string;
-  clashNormalizeDnsUpstreams(upstreamsJson: string, nodesJson: string): string;
-  clashNormalizeDnsPolicies(pairsJson: string, nodesJson: string): string;
   clashEscapeYaml(value: string): string;
   clashSanitizeFileKey(name: string): string;
   clashSanitizeControlChars(value: string): string;
-  clashRequiredPorts(): string;
 }
 
 export const rustNative: RustNativeModule = native as RustNativeModule;

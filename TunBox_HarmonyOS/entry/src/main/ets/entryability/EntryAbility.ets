@@ -5,23 +5,24 @@
 import { UIAbility, AbilityConstant, Want, Configuration } from '@kit.AbilityKit';
 import { StageSessionRecovery } from '../commons/services/StageSessionRecovery';
 import { window, display } from '@kit.ArkUI';
+import lazy { fileIo as fs } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { SettingsService } from '../commons/services/SettingsService';
-import { TrafficStatsStore } from '../commons/services/TrafficStatsStore';
+import lazy { TrafficStatsStore } from '../commons/services/TrafficStatsStore';
 import { SubscriptionService } from '../commons/services/SubscriptionService';
-import { ConnectionOrchestrator } from '../commons/services/ConnectionOrchestrator';
-import { UiGuardian } from '../commons/services/UiGuardian';
-import { TaskProgressUpdater } from '../commons/services/TaskProgressUpdater';
-import { BackgroundTaskWatch } from '../commons/services/BackgroundTaskWatch';
-import { SubscriptionUpdateScheduler } from '../commons/services/SubscriptionUpdateScheduler';
-import { GeoDataInstaller } from '../commons/services/GeoDataInstaller';
+import lazy { ConnectionOrchestrator } from '../commons/services/ConnectionOrchestrator';
+import lazy { UiGuardian } from '../commons/services/UiGuardian';
+import lazy { TaskProgressUpdater } from '../commons/services/TaskProgressUpdater';
+import lazy { BackgroundTaskWatch } from '../commons/services/BackgroundTaskWatch';
+import lazy { SubscriptionUpdateScheduler } from '../commons/services/SubscriptionUpdateScheduler';
+import lazy { GeoDataInstaller } from '../commons/services/GeoDataInstaller';
 import { AppLogger } from '../commons/utils/AppLogger';
-import { PersistentLogStore } from '../commons/services/PersistentLogStore';
+import lazy { PersistentLogStore } from '../commons/services/PersistentLogStore';
 import { ThemeService } from '../theme/ThemeService';
 import { SafeArea } from '../theme/SafeArea';
 import { TunBoxMotion } from '../theme/TunBoxTokens';
-import { initRustNativeBackends } from '../core/RustNative';
+import lazy { initRustNativeBackends } from '../core/RustNative';
 
 
 const TAG = 'EntryAbility';
@@ -31,6 +32,12 @@ export default class EntryAbility extends UIAbility {
   private windowReady: boolean = false;
   /** 自愈编排单航班：冷启动与回前台都走它，避免重复拉起隧道 */
   private healTask: Promise<string> | null = null;
+  private displayChangeListener: ((displayId: number) => void) | null = null;
+  private windowSizeListener: ((size: window.Size) => void) | null = null;
+  private watchedWindow: window.Window | null = null;
+  private deferredInitTimers: number[] = [];
+  private destroyed: boolean = false;
+  private hasBeenBackground: boolean = false;
   /** AGC 物理屏幕分档；逻辑 densityDPI/显示缩放不能用于计算英寸。 */
   private applyMotionFloorByScreenSize(): void {
     let floor: number = 300;
@@ -44,31 +51,50 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<number>('tb_motion_required_ms', floor);
   }
 
+  private sweepLegacyGoCache(): void {
+    const cacheDir = (this.context !== undefined && this.context !== null
+      && typeof this.context.cacheDir === 'string') ? this.context.cacheDir : '';
+    if (cacheDir.length === 0) {
+      return;
+    }
+    const legacyFiles: string[] = [
+      'core.log', 'core.log.1', 'core.log.2', 'core.log.3',
+      'cache.db', 'Country.mmdb', 'ASN.mmdb', 'isolated-latency/core.log'
+    ];
+    for (const rel of legacyFiles) {
+      try {
+        fs.unlinkSync(`${cacheDir}/${rel}`);
+      } catch (_e) {
+        // ignore missing or unmounted path
+      }
+    }
+  }
+
+  private scheduleAfterLaunch(delayMs: number, fn: () => void): void {
+    const id = setTimeout((): void => {
+      const idx = this.deferredInitTimers.indexOf(id);
+      if (idx >= 0) {
+        this.deferredInitTimers.splice(idx, 1);
+      }
+      if (this.destroyed) {
+        return;
+      }
+      fn();
+    }, delayMs);
+    this.deferredInitTimers.push(id);
+  }
+
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
-    initRustNativeBackends();
     StageSessionRecovery.noteUiLaunch();
-    PersistentLogStore.init(this.context, 'app');
     AppLogger.info(TAG, 'onCreate');
     this.applyMotionFloorByScreenSize();
-    // geo 数据随包携带：内核启动前必须就位，否则会卡在联网下载 MMDB（20s 超时）。
-    // 走 ensureDeferred：解压已改 native zlib（`@ohos.zlib` GZip 流式，百毫秒级），
-    // 但首帧渲染不需要 geo，仍把这段 I/O 排到 loadContent 之后，避免抢同一帧。
-    // 历史：2026-10-31 首版用纯 TS inflate 同步解压 13.4MB 明文，解释执行约 15s，
-    // 用户看到「卡在启动页 + TunBox没有响应」ANR —— 不要退回那条路径。
-    GeoDataInstaller.ensureDeferred(this.context);
-    // 长时任务取消监听（进程级幂等，API 15+）：用户删除任务通知 = 用户主动停止，
-    // 需刷新记账并抑制自动重挂（《Background Tasks Kit 接入规范》红线）
-    BackgroundTaskWatch.ensure();
     ThemeService.init(this.context).catch((e: BusinessError) => {
       AppLogger.error(TAG, `theme init failed: ${e.message}`);
     });
     SettingsService.init(this.context).catch((e: BusinessError) => {
       AppLogger.error(TAG, `settings init failed: ${e.message}`);
     });
-    // 启动速度（2026-10-17）：订阅 hydrate（凭据迁移 + 节点回填，真机 ~1.1-1.5s）
-    // 原本要等首页首帧后由 bootstrap 触发，现在提前到 onCreate —— 与页面 inflated
-    // 并行推进，用户冷启后立刻点连接时，connect 的就绪等待窗口显著缩短。
-    // init 进程内记忆化：bootstrap 稍后的调用直接复用同一 Promise，不会重跑。
+    // 启动速度（2026-10-17）：订阅 hydrate 与页面创建并行推进；init 进程内记忆化。
     SubscriptionService.instance().init(this.context).catch((e: Object): void => {
       AppLogger.warn(TAG, `early subs init failed: ${AppLogger.errText(e)}`);
     });
@@ -77,11 +103,22 @@ export default class EntryAbility extends UIAbility {
     }
     this.captureDeepLink(want);
     this.captureImportScheme(want);
-    // 订阅自动刷新（双轨触发之一）：注册 WorkScheduler 周期任务 + 冷启动兜底检查。
-    // autoUpdateSubscription 开关此前无任何调度器消费，节点池会随机场更新逐渐失效。
-    SubscriptionUpdateScheduler.instance().onAppStart(this.context);
-    // 冷启动先接管活会话；进程已退出时按未结束的持久意图进入有限恢复。
-    this.scheduleSelfHeal('cold-start');
+    // 非首帧必需的原生桥/磁盘/系统服务注册一律延后到首屏稳定后，缩短冷启动加载完成时延。
+    this.scheduleAfterLaunch(180, (): void => {
+      initRustNativeBackends();
+      this.scheduleSelfHeal('cold-start');
+    });
+    this.scheduleAfterLaunch(1200, (): void => {
+      PersistentLogStore.init(this.context, 'app');
+      BackgroundTaskWatch.ensure();
+    });
+    // geo 数据首帧不需要，延后到首屏完成后再解压，避免全新安装主线程 I/O 拖慢加载完成时延；
+    // 若用户提前连接，ConnectionOrchestrator.connect 会按需同步等待 ensure()。
+    GeoDataInstaller.ensureDeferred(this.context, 1800);
+    this.scheduleAfterLaunch(2400, (): void => {
+      this.sweepLegacyGoCache();
+      SubscriptionUpdateScheduler.instance().onAppStart(this.context);
+    });
     // Entry 冷启动不再预热测速核；保留既有按需入口和订阅变更处理，避免与首屏争抢资源。
   }
 
@@ -106,10 +143,24 @@ export default class EntryAbility extends UIAbility {
    * 只有磁盘上的用户意图 + 跨进程心跳租约还在 —— 自愈判定正是基于这两者。
    */
   onForeground(): void {
+    this.applyMotionFloorByScreenSize();
+    const win = AppStorage.get<window.Window>('main_window');
+    if (win !== undefined) {
+      SafeArea.measure(win);
+      SafeArea.publish();
+      ThemeService.syncSystemBars(win).catch((e: Object): void => {
+        AppLogger.warn(TAG, `foreground system bar sync failed: ${AppLogger.errText(e)}`);
+      });
+    }
+    this.publishPendingWant();
+    if (!this.hasBeenBackground) {
+      // 冷启动首次 onForeground 由 onCreate 错峰编排自愈与订阅检查，避免首帧前抢载重模块。
+      return;
+    }
+    this.hasBeenBackground = false;
     ConnectionOrchestrator.instance().setAppBackground(false);
     TaskProgressUpdater.setBackground(false);
     TrafficStatsStore.setAppBackground(false);
-    this.publishPendingWant();
     // 订阅自动刷新的前台兜底（双轨触发之二，5 分钟节流）：
     // WorkScheduler 实际触发时机受系统调度影响，回前台立刻补一次过期检查。
     SubscriptionUpdateScheduler.instance().onForeground(this.context);
@@ -132,6 +183,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
+    this.hasBeenBackground = true;
     ConnectionOrchestrator.instance().setAppBackground(true);
     TaskProgressUpdater.setBackground(true);
     PersistentLogStore.flush();
@@ -308,21 +360,86 @@ export default class EntryAbility extends UIAbility {
    * 顶栏留白与 Dock 位置全部改由 `SafeArea` 的实测值驱动，见 `SafeArea.calibrate()`。
    * 失败不影响启动：拿不到就退回原来的非沉浸式行为（顶栏不补白、Dock 靠 sink 下沉）。
    */
+  private watchDisplayAndWindow(win: window.Window): void {
+    if (this.displayChangeListener === null) {
+      const onDisplayChange = (_displayId: number): void => {
+        this.applyMotionFloorByScreenSize();
+        const currentWin = AppStorage.get<window.Window>('main_window');
+        if (currentWin !== undefined) {
+          SafeArea.measure(currentWin);
+          SafeArea.publish();
+          ThemeService.syncSystemBars(currentWin).catch(() => {});
+        }
+      };
+      try {
+        display.on('change', onDisplayChange);
+        this.displayChangeListener = onDisplayChange;
+      } catch (e) {
+        AppLogger.warn(TAG, `display change listener unavailable: ${AppLogger.errText(e)}`);
+      }
+    }
+    if (this.watchedWindow !== win) {
+      if (this.watchedWindow !== null && this.windowSizeListener !== null) {
+        try {
+          this.watchedWindow.off('windowSizeChange', this.windowSizeListener);
+        } catch (_e) {
+          // ignore
+        }
+      }
+      const onWindowSize = (_size: window.Size): void => {
+        this.applyMotionFloorByScreenSize();
+        SafeArea.measure(win);
+        SafeArea.publish();
+        ThemeService.syncSystemBars(win).catch(() => {});
+      };
+      try {
+        win.on('windowSizeChange', onWindowSize);
+        this.watchedWindow = win;
+        this.windowSizeListener = onWindowSize;
+      } catch (e) {
+        AppLogger.warn(TAG, `windowSizeChange listener unavailable: ${AppLogger.errText(e)}`);
+      }
+    }
+  }
+
   private enableImmersiveLayout(win: window.Window): void {
-    // 必须等 setWindowLayoutFullScreen 完成后再 measure：切换前量到的是旧模式下的避让区
+    this.watchDisplayAndWindow(win);
+    // 先按当前窗口测一次初始安全区，避免首帧 insetTop=0 造成顶栏二次下跳。
+    SafeArea.measure(win);
+    SafeArea.publish();
+    // 必须等 setWindowLayoutFullScreen 完成后再重测：切换前量到的是旧模式下的避让区
     win.setWindowLayoutFullScreen(true).then(() => {
       AppLogger.info(TAG, 'immersive layout enabled');
       // 沉浸式生效后避让区立刻重算（TYPE_SYSTEM 的 bottomRect 在两种模式下取值不同）。
       // 必须 await 或链式调用确保顺序，否则仍会拿到旧值。
       SafeArea.init(win);
       SafeArea.publish();
+      ThemeService.syncSystemBars(win).catch(() => {});
     }).catch((e: BusinessError) => {
       AppLogger.warn(TAG, `setWindowLayoutFullScreen failed: ${e.message}`);
+      ThemeService.syncSystemBars(win).catch(() => {});
     });
   }
 
+  private preconfigureWindow(windowStage: window.WindowStage): void {
+    try {
+      const preWin = windowStage.getMainWindowSync();
+      AppStorage.setOrCreate('main_window', preWin);
+      this.enableImmersiveLayout(preWin);
+      ThemeService.syncSystemBars(preWin).catch(() => {});
+    } catch (_e) {
+      // Fallback to getMainWindow after loadContent.
+    }
+  }
+
   onWindowStageCreate(windowStage: window.WindowStage): void {
+    // 尽早开启沉浸式并测量安全区，避免 loadContent 首帧出现状态栏切割与顶栏跳变。
+    this.preconfigureWindow(windowStage);
     ThemeService.init(this.context).then(() => {
+      const preWin = AppStorage.get<window.Window>('main_window');
+      if (preWin !== undefined) {
+        ThemeService.syncSystemBars(preWin).catch(() => {});
+      }
       windowStage.loadContent('pages/MainPage', (err) => {
         if (err.code) {
           hilog.error(0x0, TAG, 'loadContent failed: %{public}s', JSON.stringify(err));
@@ -349,7 +466,8 @@ export default class EntryAbility extends UIAbility {
           windowStage.getMainWindow((err2, win) => {
             if (!err2.code) {
               this.enableImmersiveLayout(win);
-              // enableImmersiveLayout 内会 await 沉浸式后再 measure
+              // enableImmersiveLayout 内会 await 沉浸式后再 measure 与同步系统栏
+              ThemeService.syncSystemBars(win).catch(() => {});
               AppStorage.setOrCreate('main_window', win);
             }
           });
@@ -359,6 +477,28 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    this.destroyed = true;
+    for (const id of this.deferredInitTimers) {
+      clearTimeout(id);
+    }
+    this.deferredInitTimers = [];
+    if (this.displayChangeListener !== null) {
+      try {
+        display.off('change', this.displayChangeListener);
+      } catch (_e) {
+        // ignore
+      }
+      this.displayChangeListener = null;
+    }
+    if (this.watchedWindow !== null && this.windowSizeListener !== null) {
+      try {
+        this.watchedWindow.off('windowSizeChange', this.windowSizeListener);
+      } catch (_e) {
+        // ignore
+      }
+      this.watchedWindow = null;
+      this.windowSizeListener = null;
+    }
     PersistentLogStore.flush();
     AppLogger.info(TAG, 'onDestroy: UI ability released; preserve active VPN runtime artifacts');
     SettingsService.flushNow().catch((e: Error): void => {

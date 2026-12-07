@@ -419,250 +419,287 @@ export struct SettingsView {
 
       Stack({ alignContent: Alignment.Top }) {
         Column() {
-          Blank().height(Math.max(36, TunBoxGeometry.headerReserve() - 36))
+          Blank().height(Math.max(20, TunBoxGeometry.headerReserve() - 36))
           Scroll() {
           Column() {
-            Column({ space: 14 }) {
+            Column({ space: 12 }) {
               Flex({ direction: this.wideLayout ? FlexDirection.Row : FlexDirection.Column, alignItems: ItemAlign.Start }) {
-                Column({ space: 14 }) {
-                  // ── 分流与工具（原 5 张碎卡收拢成一张分组卡 + 细分割线，图标与双行文案对齐）──
-                  Column({ space: 4 }) {
+                Column({ space: 12 }) {
+                  // ── 分组一：核心分流与配置入口 ──
+                  Column({ space: 0 }) {
                     Row({ space: 12 }) {
-                      Row() {
-                        Image($r('app.media.ic_apps'))
-                          .width(16).height(16).fillColor(TunBoxColors.primaryFor(this.themeRevision))
-                      }
-                      .width(32).height(32).borderRadius(9)
-                      .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
-                      .justifyContent(FlexAlign.Center)
+                      this.NavIcon($r('app.media.ic_apps'))
                       Column({ space: 2 }) {
-                        Text('应用分流').fontSize(15).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                        Text('应用分流')
+                          .fontSize(15).fontWeight(FontWeight.Medium)
+                          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
                         Text(this.appRoutingSummary)
-                          .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .fontSize(12).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+                          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                      Image($r('app.media.ic_arrow_right'))
-                        .width(16).height(16).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
+                      this.ArrowIcon()
                     }
-                    .width('100%').padding({ top: 8, bottom: 8 }).alignItems(VerticalAlign.Center)
+                    .width('100%').padding({ top: 10, bottom: 10 }).alignItems(VerticalAlign.Center)
                     .onClick(() => router.pushUrl({ url: 'pages/AppRoutingPage' }))
 
-                    Divider().color(TunBoxColors.cardBorder(this.themeRevision))
+                    Divider()
+                      .strokeWidth(0.5)
+                      .color(TunBoxColors.dividerLine(this.themeRevision))
+                      .margin({ left: 48 })
 
                     Row({ space: 12 }) {
-                      Row() {
-                        Image($r('app.media.ic_route'))
-                          .width(16).height(16).fillColor(TunBoxColors.primaryFor(this.themeRevision))
-                      }
-                      .width(32).height(32).borderRadius(9)
-                      .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
-                      .justifyContent(FlexAlign.Center)
+                      this.NavIcon($r('app.media.ic_route'))
                       Column({ space: 2 }) {
-                        Text('网站分流').fontSize(15).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                        Text('网站分流')
+                          .fontSize(15).fontWeight(FontWeight.Medium)
+                          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
                         Text(`代理 ${this.settings.forceProxySites.length} · 直连 ${this.settings.forceDirectSites.length}`)
-                          .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .fontSize(12).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+                          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                      Image($r('app.media.ic_arrow_right'))
-                        .width(16).height(16).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
+                      this.ArrowIcon()
                     }
-                    .width('100%').padding({ top: 8, bottom: 8 }).alignItems(VerticalAlign.Center)
+                    .width('100%').padding({ top: 10, bottom: 10 }).alignItems(VerticalAlign.Center)
                     .onClick(() => router.pushUrl({ url: 'pages/SiteRoutingPage' }))
 
-                    Divider().color(TunBoxColors.cardBorder(this.themeRevision))
+                    Divider()
+                      .strokeWidth(0.5)
+                      .color(TunBoxColors.dividerLine(this.themeRevision))
+                      .margin({ left: 48 })
 
                     Row({ space: 12 }) {
-                      Row() {
-                        Image($r('app.media.ic_doc'))
-                          .width(16).height(16).fillColor(TunBoxColors.primaryFor(this.themeRevision))
-                      }
-                      .width(32).height(32).borderRadius(9)
-                      .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
-                      .justifyContent(FlexAlign.Center)
+                      this.NavIcon($r('app.media.ic_doc'))
                       Column({ space: 2 }) {
-                        Text('配置编辑与覆写').fontSize(15).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                        Text('配置编辑与覆写')
+                          .fontSize(15).fontWeight(FontWeight.Medium)
+                          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                        Text('编辑当前订阅 YAML 与覆写规则')
+                          .fontSize(12).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+                          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                      Image($r('app.media.ic_arrow_right'))
-                        .width(16).height(16).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
+                      this.ArrowIcon()
                     }
-                    .width('100%').padding({ top: 8, bottom: 8 }).alignItems(VerticalAlign.Center)
+                    .width('100%').padding({ top: 10, bottom: 10 }).alignItems(VerticalAlign.Center)
                     .onClick(() => router.pushUrl({ url: 'pages/ProfileEditorPage' }))
 
-                    Divider().color(TunBoxColors.cardBorder(this.themeRevision))
+                    Divider()
+                      .strokeWidth(0.5)
+                      .color(TunBoxColors.dividerLine(this.themeRevision))
+                      .margin({ left: 48 })
 
                     Row({ space: 12 }) {
-                      Row() {
-                        Image($r('app.media.ic_chart'))
-                          .width(16).height(16).fillColor(TunBoxColors.primaryFor(this.themeRevision))
-                      }
-                      .width(32).height(32).borderRadius(9)
-                      .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
-                      .justifyContent(FlexAlign.Center)
+                      this.NavIcon($r('app.media.ic_chart'))
                       Column({ space: 2 }) {
-                        Text('DNS 查询').fontSize(15).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                        Text('DNS 查询')
+                          .fontSize(15).fontWeight(FontWeight.Medium)
+                          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
                         Text('查询域名并查看 DNS 日志。')
-                          .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .fontSize(12).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+                          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                      Image($r('app.media.ic_arrow_right'))
-                        .width(16).height(16).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
+                      this.ArrowIcon()
                     }
-                    .width('100%').padding({ top: 8, bottom: 8 }).alignItems(VerticalAlign.Center)
+                    .width('100%').padding({ top: 10, bottom: 10 }).alignItems(VerticalAlign.Center)
                     .onClick(() => router.pushUrl({ url: 'pages/DnsQueryPage' }))
 
-                    Divider().color(TunBoxColors.cardBorder(this.themeRevision))
+                    Divider()
+                      .strokeWidth(0.5)
+                      .color(TunBoxColors.dividerLine(this.themeRevision))
+                      .margin({ left: 48 })
 
                     Row({ space: 12 }) {
-                      Row() {
-                        Image($r('app.media.ic_shield'))
-                          .width(16).height(16).fillColor(TunBoxColors.primaryFor(this.themeRevision))
-                      }
-                      .width(32).height(32).borderRadius(9)
-                      .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
-                      .justifyContent(FlexAlign.Center)
+                      this.NavIcon($r('app.media.ic_shield'))
                       Column({ space: 2 }) {
-                        Text('路由与规则').fontSize(15).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                        Text('路由与规则')
+                          .fontSize(15).fontWeight(FontWeight.Medium)
+                          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
                         Text(this.adRulesSummary)
-                          .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision)).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .fontSize(12).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+                          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                      Image($r('app.media.ic_arrow_right'))
-                        .width(16).height(16).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
+                      this.ArrowIcon()
                     }
-                    .width('100%').padding({ top: 8, bottom: 8 }).alignItems(VerticalAlign.Center)
+                    .width('100%').padding({ top: 10, bottom: 10 }).alignItems(VerticalAlign.Center)
                     .onClick(() => { this.openRulesPage(); })
                   }
-                  .width('100%').padding({ left: TunBoxGeometry.cardPadding, right: TunBoxGeometry.cardPadding, top: 8, bottom: 8 })
+                  .width('100%').padding({ left: TunBoxGeometry.cardPadding, right: TunBoxGeometry.cardPadding, top: 6, bottom: 6 })
                   .borderRadius(TunBoxGeometry.cardRadius)
                   .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
-                  .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+                  .border({ width: 1, color: TunBoxColors.cardSubtleBorder(this.themeRevision) })
 
-                  // ── 网络与数据（IPv6 / DNS 覆写 / Smart 选点模型）──
-                  Column({ space: 10 }) {
-                    this.SectionHeader($r('app.media.ic_settings'), '网络与数据')
+                  // ── 分组二：网络与数据 ──
+                  Column({ space: 0 }) {
+                    Column() {
+                      this.SectionHeader($r('app.media.ic_settings'), '网络与数据')
+                    }
+                    .width('100%')
+                    .padding({ bottom: 8 })
 
-                    Row() {
-                      Text('IPv6 双栈')
-                        .fontSize(14).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
+                    Row({ space: 12 }) {
+                      Column({ space: 3 }) {
+                        Text('IPv6 双栈')
+                          .fontSize(15).fontWeight(FontWeight.Medium)
+                          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                        Text('开启后接管 IPv6 流量。')
+                          .fontSize(12).fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).lineHeight(17)
+                      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                       Toggle({ type: ToggleType.Switch, isOn: this.ipv6Enabled })
                         .selectedColor(TunBoxColors.primaryFor(this.themeRevision))
                         .onChange((v: boolean): void => this.setIpv6Enabled(v))
-                    }.width('100%').alignItems(VerticalAlign.Center)
-                    Text('开启后接管 IPv6 流量。')
-                      .fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).width('100%')
+                    }.width('100%').padding({ top: 10, bottom: 10 }).alignItems(VerticalAlign.Center)
 
-                    Divider().color(TunBoxColors.cardBorder(this.themeRevision))
+                    Divider().strokeWidth(0.5).color(TunBoxColors.dividerLine(this.themeRevision))
 
-                    Row() {
-                      Text('DNS 覆写')
-                        .fontSize(14).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
+                    Row({ space: 12 }) {
+                      Column({ space: 3 }) {
+                        Text('DNS 覆写')
+                          .fontSize(15).fontWeight(FontWeight.Medium)
+                          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                        Text('用 TunBox 的加密 DNS 替代订阅 DNS。')
+                          .fontSize(12).fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).lineHeight(17)
+                      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                       Toggle({ type: ToggleType.Switch, isOn: this.dnsOverrideEnabled })
                         .selectedColor(TunBoxColors.primaryFor(this.themeRevision))
                         .onChange((v: boolean): void => this.setDnsOverrideEnabled(v))
-                    }.width('100%').alignItems(VerticalAlign.Center)
-                    Text('用 TunBox 的加密 DNS 替代订阅 DNS。')
-                      .fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).width('100%')
+                    }.width('100%').padding({ top: 10, bottom: 10 }).alignItems(VerticalAlign.Center)
 
-                    Divider().color(TunBoxColors.cardBorder(this.themeRevision))
+                    Divider().strokeWidth(0.5).color(TunBoxColors.dividerLine(this.themeRevision))
 
-                    Row() {
-                      Text('DNS 防泄露')
-                        .fontSize(14).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
+                    Row({ space: 12 }) {
+                      Column({ space: 3 }) {
+                        Text('DNS 防泄露')
+                          .fontSize(15).fontWeight(FontWeight.Medium)
+                          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                        Text('接管的 DNS 经代理加密查询，节点解析除外。')
+                          .fontSize(12).fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).lineHeight(17)
+                      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                       Toggle({ type: ToggleType.Switch, isOn: this.dnsLeakProtectionEnabled })
                         .selectedColor(TunBoxColors.primaryFor(this.themeRevision))
                         .onChange((v: boolean): void => this.setDnsLeakProtectionEnabled(v))
-                    }.width('100%').alignItems(VerticalAlign.Center)
-                    Text('接管的 DNS 经代理加密查询，节点解析除外。')
-                      .fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).width('100%')
+                    }.width('100%').padding({ top: 10, bottom: 10 }).alignItems(VerticalAlign.Center)
 
-                    Divider().color(TunBoxColors.cardBorder(this.themeRevision))
+                    Divider().strokeWidth(0.5).color(TunBoxColors.dividerLine(this.themeRevision))
 
-                    Row() {
-                      Text('WebRTC 防泄露')
-                        .fontSize(14).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
+                    Row({ space: 12 }) {
+                      Column({ space: 3 }) {
+                        Text('WebRTC 防泄露')
+                          .fontSize(15).fontWeight(FontWeight.Medium)
+                          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+                        Text('常见 STUN UDP 走代理，节点不支持 UDP 时拦截。')
+                          .fontSize(12).fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).lineHeight(17)
+                      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                       Toggle({ type: ToggleType.Switch, isOn: this.webRtcLeakProtectionEnabled })
                         .selectedColor(TunBoxColors.primaryFor(this.themeRevision))
                         .onChange((v: boolean): void => this.setWebRtcLeakProtectionEnabled(v))
-                    }.width('100%').alignItems(VerticalAlign.Center)
-                    Text('常见 STUN UDP 走代理，节点不支持 UDP 时拦截。')
-                      .fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).width('100%')
-
+                    }.width('100%').padding({ top: 10, bottom: 2 }).alignItems(VerticalAlign.Center)
                   }
                   .width('100%').padding(TunBoxGeometry.cardPadding)
                   .borderRadius(TunBoxGeometry.cardRadius)
                   .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
-                  .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+                  .border({ width: 1, color: TunBoxColors.cardSubtleBorder(this.themeRevision) })
                 }
                 .width(this.wideLayout ? '50%' : '100%')
-                .padding({ right: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : 0, bottom: this.wideLayout ? 0 : 14 })
-                Column({ space: 14 }) {
-                  // ── 外观与交互（从原先混杂的「关于」拆出，层次更清晰）──
-                  Column({ space: 12 }) {
-                    this.SectionHeader($r('app.media.ic_tune'), '外观与交互')
-                    Row() {
+                .padding({ right: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : 0, bottom: this.wideLayout ? 0 : 12 })
+
+                Column({ space: 12 }) {
+                  // ── 分组三：外观与交互 ──
+                  Column({ space: 0 }) {
+                    Column() {
+                      this.SectionHeader($r('app.media.ic_tune'), '外观与交互')
+                    }
+                    .width('100%')
+                    .padding({ bottom: 8 })
+
+                    Row({ space: 12 }) {
                       Text('主题跟随系统')
-                        .fontSize(14).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
+                        .fontSize(15).fontWeight(FontWeight.Medium)
+                        .fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
                       Toggle({ type: ToggleType.Switch, isOn: this.themeMode === AppThemeMode.SYSTEM })
                         .selectedColor(TunBoxColors.primaryFor(this.themeRevision))
                         .onChange((v: boolean): void => this.setFollowSystemTheme(v))
-                    }.width('100%').alignItems(VerticalAlign.Center)
-                    Divider().color(TunBoxColors.cardBorder(this.themeRevision))
-                    Row() {
+                    }.width('100%').padding({ top: 8, bottom: 8 }).alignItems(VerticalAlign.Center)
+
+                    Divider().strokeWidth(0.5).color(TunBoxColors.dividerLine(this.themeRevision))
+
+                    Row({ space: 12 }) {
                       Text('悬浮启动按钮')
-                        .fontSize(14).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
+                        .fontSize(15).fontWeight(FontWeight.Medium)
+                        .fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
                       Toggle({ type: ToggleType.Switch, isOn: this.floatingQuickLaunchEnabled })
                         .selectedColor(TunBoxColors.primaryFor(this.themeRevision))
                         .onChange((v: boolean): void => this.setFloatingQuickLaunchEnabled(v))
-                    }.width('100%').alignItems(VerticalAlign.Center)
+                    }.width('100%').padding({ top: 8, bottom: this.isDarkNow() ? 2 : 8 }).alignItems(VerticalAlign.Center)
+
                     if (!this.isDarkNow()) {
-                      Divider().color(TunBoxColors.cardBorder(this.themeRevision))
-                      this.BgThemePicker()
+                      Divider().strokeWidth(0.5).color(TunBoxColors.dividerLine(this.themeRevision))
+                      Column() {
+                        this.BgThemePicker()
+                      }
+                      .width('100%')
+                      .padding({ top: 10 })
                     }
                   }
                   .width('100%').padding(TunBoxGeometry.cardPadding)
                   .borderRadius(TunBoxGeometry.cardRadius)
                   .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
-                  .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+                  .border({ width: 1, color: TunBoxColors.cardSubtleBorder(this.themeRevision) })
 
-                  // ── 数据备份与关于 ──
-                  Column({ space: 8 }) {
-                    this.SectionHeader($r('app.media.ic_globe'), $r('app.string.settings_about_title'))
-                    Column({ space: 4 }) {
-                      Row() {
-                        Text('备份与恢复')
-                          .fontSize(14).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
-                        Image($r('app.media.ic_arrow_right'))
-                          .width(16).height(16).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
-                      }.width('100%').alignItems(VerticalAlign.Center)
+                  // ── 分组四：关于 ──
+                  Column({ space: 0 }) {
+                    Column() {
+                      this.SectionHeader($r('app.media.ic_globe'), $r('app.string.settings_about_title'))
                     }
                     .width('100%')
-                    .padding({ top: 6, bottom: 6 })
+                    .padding({ bottom: 8 })
+
+                    Row() {
+                      Text('备份与恢复')
+                        .fontSize(15).fontWeight(FontWeight.Medium)
+                        .fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
+                      this.ArrowIcon()
+                    }
+                    .width('100%')
+                    .padding({ top: 10, bottom: 10 })
+                    .alignItems(VerticalAlign.Center)
                     .onClick(() => {
                       router.pushUrl({ url: 'pages/BackupPage' }).catch((): void => {
                         promptAction.showToast({ message: '打开备份页面失败，请重试' });
                       });
                     })
-                    Divider().color(TunBoxColors.cardBorder(this.themeRevision))
-                    Column({ space: 4 }) {
-                      Row() {
-                        Text(this.collectingLogs ? '正在导出…' : '导出日志')
-                          .fontSize(14).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
-                        Image($r('app.media.ic_arrow_right'))
-                          .width(16).height(16).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
-                      }.width('100%').alignItems(VerticalAlign.Center)
+
+                    Divider().strokeWidth(0.5).color(TunBoxColors.dividerLine(this.themeRevision))
+
+                    Row() {
+                      Text(this.collectingLogs ? '正在导出…' : '导出日志')
+                        .fontSize(15).fontWeight(FontWeight.Medium)
+                        .fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
+                      this.ArrowIcon()
                     }
                     .width('100%')
-                    .padding({ top: 6, bottom: 6 })
+                    .padding({ top: 10, bottom: 10 })
+                    .alignItems(VerticalAlign.Center)
                     .enabled(!this.collectingLogs)
                     .onClick(() => this.exportDiagnosticLogs())
-                    Divider().color(TunBoxColors.cardBorder(this.themeRevision))
+
+                    Divider().strokeWidth(0.5).color(TunBoxColors.dividerLine(this.themeRevision))
+
                     Row() {
                       Text($r('app.string.settings_version_label'))
-                        .fontSize(14).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
+                        .fontSize(15).fontWeight(FontWeight.Medium)
+                        .fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
                       Text(AppInfo.version())
-                        .fontSize(13).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
-                    }.width('100%').padding({ top: 6, bottom: 2 })
+                        .fontSize(13)
+                        .fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+                        .fontFeature('"tnum" on')
+                    }
+                    .width('100%')
+                    .padding({ top: 10, bottom: 2 })
+                    .alignItems(VerticalAlign.Center)
                   }
                   .width('100%').padding(TunBoxGeometry.cardPadding)
                   .borderRadius(TunBoxGeometry.cardRadius)
                   .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
-                  .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+                  .border({ width: 1, color: TunBoxColors.cardSubtleBorder(this.themeRevision) })
                 }
                 .width(this.wideLayout ? '50%' : '100%')
                 .padding({ left: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : 0 })
@@ -679,7 +716,7 @@ export struct SettingsView {
           .alignItems(HorizontalAlign.Center)
           .padding({
             left: TunBoxGeometry.pagePadding, right: TunBoxGeometry.pagePadding,
-            top: TunBoxGeometry.scrollFadeEdge, bottom: 24
+            top: 28, bottom: 24
           })
         }.edgeEffect(EdgeEffect.Spring)
         .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(TunBoxGeometry.scrollFadeEdge) })
@@ -690,7 +727,7 @@ export struct SettingsView {
         .width('100%').height('100%')
 
         // ── 顶栏浮层（底部页签页：无返回）：玻璃 + 下缘渐隐，内容从它下面滚过去 ──
-        TopNavBar({ title: this.settingsTitle, wideLayout: this.wideLayout })
+        TopNavBar({ title: this.settingsTitle, wideLayout: this.wideLayout, titleSize: 24, barHeight: 48 })
       }
       .width('100%').height('100%')
     }
@@ -698,10 +735,29 @@ export struct SettingsView {
   }
 
   @Builder
+  NavIcon(icon: Resource) {
+    Row() {
+      Image(icon)
+        .width(18).height(18).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+    }
+    .width(36).height(36).borderRadius(10)
+    .backgroundColor(TunBoxColors.iconBoxBgFor(this.themeRevision))
+    .justifyContent(FlexAlign.Center)
+    .flexShrink(0)
+  }
+
+  @Builder
+  ArrowIcon() {
+    Image($r('app.media.ic_arrow_right'))
+      .width(16).height(16).fillColor(TunBoxColors.iconMuted(this.themeRevision))
+      .flexShrink(0)
+  }
+
+  @Builder
   SectionHeader(icon: Resource, title: ResourceStr) {
     Row({ space: 8 }) {
-      Image(icon).width(18).height(18).fillColor(TunBoxColors.primaryFor(this.themeRevision))
-      Text(title).fontSize(15).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+      Image(icon).width(16).height(16).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+      Text(title).fontSize(14).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
       Blank()
     }
     .width('100%')
@@ -739,9 +795,10 @@ export struct SettingsView {
     Column({ space: 10 }) {
       Row() {
         Text('浅色背景')
-          .fontSize(14).fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
+          .fontSize(15).fontWeight(FontWeight.Medium)
+          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision)).layoutWeight(1)
         Text(this.bgThemeLabel(this.bgTheme))
-          .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+          .fontSize(12).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
       }.width('100%').alignItems(VerticalAlign.Center)
       Row({ space: 10 }) {
         ForEach(BG_THEME_OPTIONS, (item: AppBgTheme) => {
@@ -759,8 +816,10 @@ export struct SettingsView {
               })
             Text(this.bgThemeLabel(item))
               .fontSize(11)
-              .fontColor(this.bgTheme === item ? TunBoxTextColors.accentBlueFor(this.themeRevision) : TunBoxTextColors.secondaryFor(this.themeRevision))
+              .fontColor(this.bgTheme === item ? TunBoxTextColors.accentBlueFor(this.themeRevision) : TunBoxTextColors.mutedFor(this.themeRevision))
               .fontWeight(this.bgTheme === item ? FontWeight.Medium : FontWeight.Regular)
+              .textAlign(TextAlign.Center)
+              .width('100%')
           }
           .layoutWeight(1)
           .onClick((): void => {

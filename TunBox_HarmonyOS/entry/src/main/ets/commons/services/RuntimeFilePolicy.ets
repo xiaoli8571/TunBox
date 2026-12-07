@@ -160,3 +160,28 @@ export function heartbeatAgeFromText(text: string, now: number): number {
   }
   return now - ts;
 }
+
+/** Legacy Go/mihomo cache artifacts safe to unlink after migration to Meow/Paws. */
+export const LEGACY_GO_CACHE_FILES: string[] = [
+  'core.log',
+  'core.log.1',
+  'core.log.2',
+  'core.log.3',
+  'cache.db',
+  'Country.mmdb',
+  'ASN.mmdb',
+  'isolated-latency/core.log',
+];
+
+export function sweepLegacyGoCache(cacheDir: string, unlinkFn: (path: string) => void): void {
+  if (cacheDir.length === 0) {
+    return;
+  }
+  for (const rel of LEGACY_GO_CACHE_FILES) {
+    try {
+      unlinkFn(`${cacheDir}/${rel}`);
+    } catch (_e) {
+      // ignore missing/busy files per-entry
+    }
+  }
+}

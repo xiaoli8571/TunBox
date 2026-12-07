@@ -14,8 +14,9 @@ import { picker, fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
 import scanBarcode from '@hms.core.scan.scanBarcode';
-import { TunBoxColors, TunBoxGeometry, TunBoxMotion, TunBoxPing } from '../theme/TunBoxTokens';
+import { TunBoxColors, TunBoxGeometry, TunBoxGlass, TunBoxMotion, TunBoxPing } from '../theme/TunBoxTokens';
 import { TunBoxTextColors } from '../theme/TextColors';
+import { ThemeService } from '../theme/ThemeService';
 import { SubscriptionSummary } from '../commons/utils/SubscriptionSummary';
 import { PreferredNodeRefreshStatus, SubscriptionService } from '../commons/services/SubscriptionService';
 import { Subscription, SubscriptionRefreshStatus } from '../commons/models/Subscription';
@@ -23,7 +24,7 @@ import { ProxyNode } from '../commons/models/ProxyNode';
 import { ProxyGroup } from '../commons/models/ProxyGroup';
 import { SettingsService } from '../commons/services/SettingsService';
 import { AppSettings, AutoSelectModes } from '../commons/models/AppSettings';
-import { ConnectionOrchestrator, ConnState } from '../commons/services/ConnectionOrchestrator';
+import { ConnectionOrchestrator, ConnState, NodeSwitchOutcome } from '../commons/services/ConnectionOrchestrator';
 import { LatencyStoreBridge } from '../commons/services/LatencyStoreBridge';
 import { BackgroundLatencyService } from '../commons/services/BackgroundLatencyService';
 import { NodeProtocolPolicy } from '../commons/services/NodeSortPersistence';
@@ -40,7 +41,7 @@ import { CoreNodeBridge } from '../commons/tunbox/CoreNodeBridge';
 import { CoreCatalogService } from '../commons/tunbox/CoreCatalogService';
 import { CoreCatalog, CoreGroup, CoreCatalogModel } from '../commons/tunbox/CoreCatalog';
 import { LatencyContext, LatencyRecord, LatencyState } from '../commons/services/LatencyState';
-import { coreBridge } from '../core/CoreBridge';
+import lazy { coreBridge } from '../core/CoreBridge';
 import { SubscriptionCompatibility, SubscriptionCompatibilityInput, SubscriptionCompatibilityReport } from '../commons/tunbox/SubscriptionCompatibility';
 import { SubscriptionCompatibilityDialog } from './SubscriptionCompatibilityDialog';
 import { ProxyPanelMembers } from '../commons/tunbox/ProxyPanelMembers';
@@ -568,8 +569,10 @@ export struct SubscriptionSection {
    * 入场动画（收起时没有任何动画，面板直接消失）。现在交给 `bindContentCover` 的
    * `transition`（TunBoxMotion.panelZoom()），展开与收起是同一条曲线，也不再有定时器。
    */
-  /** 状态栏高度（vp）：全屏覆盖层内容要从状态栏之下起排 */
+  /** 状态栏高度（vp）：全屏覆盖层内容要从状态栏之下起排；优先使用 SafeArea 动态值，statusBarH 仅作冷启兜底 */
   @State private statusBarH: number = 24;
+  @StorageProp('tb_inset_top') private insetTop: number = 0;
+  @StorageProp('tb_avoid_active') private avoidActive: boolean = false;
 
   // ── 长按拖动排序（2026-10-30 用户要求：长按订阅可以拖动排序）──
   /** 正在拖动的订阅 id（'' = 未拖动）；同时用作「是否处于拖动中」的总闸门 */
@@ -615,6 +618,8 @@ export struct SubscriptionSection {
     autoCancel: false,
     alignment: DialogAlignment.Center,
     customStyle: true,
+    openAnimation: TunBoxMotion.spatial(),
+    closeAnimation: TunBoxMotion.spatial(),
     cancel: (): void => { this.finishAgeKey(''); }
   });
 
@@ -637,7 +642,9 @@ export struct SubscriptionSection {
     builder: SubscriptionCompatibilityDialog({ getReport: (): SubscriptionCompatibilityReport => this.compatibilityReport }),
     autoCancel: true,
     alignment: DialogAlignment.Center,
-    customStyle: true
+    customStyle: true,
+    openAnimation: TunBoxMotion.spatial(),
+    closeAnimation: TunBoxMotion.spatial()
   });
 
   private readonly addDialog: CustomDialogController = new CustomDialogController({
@@ -651,7 +658,9 @@ export struct SubscriptionSection {
     }),
     autoCancel: true,
     alignment: DialogAlignment.Center,
-    customStyle: true
+    customStyle: true,
+    openAnimation: TunBoxMotion.spatial(),
+    closeAnimation: TunBoxMotion.spatial()
   });
   private readonly editDialog: CustomDialogController = new CustomDialogController({
     builder: EditSubDialog({
@@ -676,6 +685,8 @@ export struct SubscriptionSection {
     autoCancel: true,
     alignment: DialogAlignment.Center,
     customStyle: true,
+    openAnimation: TunBoxMotion.spatial(),
+    closeAnimation: TunBoxMotion.spatial(),
     // 2026-10-28 用户要求：编辑弹窗居中，**键盘弹出不能改变它的宽/高**。
     //
     // 这里只能用全局 `KeyboardAvoidMode`（只有 DEFAULT/NONE 两项），**不是**
@@ -740,8 +751,8 @@ export struct SubscriptionSection {
 
   aboutToDisappear(): void {
     this.finishAgeKey('');
-    this.ageKeyDialog.close();
-    this.compatibilityDialog.close();
+    this.ageKeyDialog?.close();
+    this.compatibilityDialog?.close();
     if (this.latencyBound) {
       this.latencyBound = false;
       LatencyStoreBridge.removeListener(this.latencyListener);
@@ -827,12 +838,12 @@ export struct SubscriptionSection {
     const scope = this.panelSubId;
     this.selectingMember = 'smart';
     try {
-      const restarted = await ConnectionOrchestrator.instance().selectSmartSubscription(scope, this.service);
+      const applied = await ConnectionOrchestrator.instance().selectSmartSubscription(scope, this.service);
       if (this.panelSubId === scope) {
         this.settings = await SettingsService.load();
         this.refreshSmartEntry();
       }
-      this.toast(restarted ? '已启用本订阅智能选择，代理已重启' : '已选择智能选点，下次连接生效');
+      this.toast(applied ? '已启用本订阅智能选择' : '已选择智能选点，下次连接生效');
     } catch (e) {
       this.toast(AppLogger.errText(e));
     } finally {
@@ -1904,7 +1915,7 @@ export struct SubscriptionSection {
     }
   }
 
-  /** 保存成员意图后完整重启；启动阶段统一校验实际流量入口与出口。 */
+  /** 保存成员意图后优先同订阅热切换（不拆 TUN、不重载规则）；无法热切时回退重连。 */
   private async selectPanelMember(parent: ProxyGroup, node: ProxyNode): Promise<void> {
     if (this.selectingMember.length > 0 || !parent.members.includes(node.originalName || node.name)) { return; }
     const scope = this.panelSubId;
@@ -1932,15 +1943,18 @@ export struct SubscriptionSection {
         this.currentNodeName = node.name;
         this.smartSelected = false;
       }
-      // 先通知主页更新选择，再等待代理重启。
+      // 先通知主页更新选择，再应用节点切换。
       const revision: number = AppStorage.get<number>('node_switch_revision') ?? 0;
       AppStorage.setOrCreate('node_switch_revision', revision + 1);
-      const restarted = await orch.reconnectWithNode(node, this.service, 'panel-member=' + node.name);
-      if (restarted) {
+      const outcome = await orch.applyNodeSelection(node, this.service, 'panel-member=' + node.name,
+        parent.name, ProxyPanelMembers.isGroup(node));
+      if (outcome === NodeSwitchOutcome.HOT || outcome === NodeSwitchOutcome.RESTARTED) {
         const ipRevision: number = AppStorage.get<number>('public_ip_revision') ?? 0;
         AppStorage.setOrCreate('public_ip_revision', ipRevision + 1);
       }
-      this.toast(restarted ? `已选择 ${node.name}，代理已重启` : `已保存 ${node.name}`);
+      this.toast(outcome === NodeSwitchOutcome.HOT
+        ? `已切换到 ${node.name}`
+        : (outcome === NodeSwitchOutcome.RESTARTED ? `已选择 ${node.name}，代理已重启` : `已保存 ${node.name}`));
     } catch (e) {
       AppLogger.warn(TAG, `select panel member failed: ${AppLogger.errText(e)}`);
       this.toast(savedIntent ? '已保存选择，但代理重启失败，请重试' : '保存策略选择失败，请重试');
@@ -1982,20 +1996,21 @@ export struct SubscriptionSection {
     });
     const nodeRev: number = AppStorage.get<number>('node_switch_revision') ?? 0;
     AppStorage.setOrCreate('node_switch_revision', nodeRev + 1);
-    let restarted: boolean = false;
+    let outcome: NodeSwitchOutcome = NodeSwitchOutcome.DEFERRED;
     try {
-      restarted = await ConnectionOrchestrator.instance()
-        .reconnectWithNode(node, this.service, 'home-section=' + node.id);
+      outcome = await ConnectionOrchestrator.instance()
+        .applyNodeSelection(node, this.service, 'home-section=' + node.id);
     } catch (e) {
       AppLogger.warn(TAG, `reconnect after pick failed: ${AppLogger.errText(e)}`);
       this.toast('已保存选择，但代理重启失败，请重试');
       this.reload();
       return;
     }
-    if (restarted) {
+    if (outcome === NodeSwitchOutcome.HOT || outcome === NodeSwitchOutcome.RESTARTED) {
       const rev: number = AppStorage.get<number>('public_ip_revision') ?? 0;
       AppStorage.setOrCreate('public_ip_revision', rev + 1);
-      this.toast(`已选择 ${node.name}，代理已重启`);
+      this.toast(outcome === NodeSwitchOutcome.HOT
+        ? `已切换到 ${node.name}` : `已选择 ${node.name}，代理已重启`);
     } else {
       this.toast(`已选择 ${node.name}`);
     }
@@ -2021,8 +2036,8 @@ export struct SubscriptionSection {
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       Stack({ alignContent: Alignment.Center }) {
         Circle({ width: 20, height: 20 })
-          .fill(this.smartSelected ? TunBoxColors.success : Color.Transparent)
-          .stroke(this.smartSelected ? TunBoxColors.success : TunBoxColors.textMutedFor(this.themeRevision))
+          .fill(this.smartSelected ? TunBoxColors.activeNodeAccentFor(this.themeRevision) : Color.Transparent)
+          .stroke(this.smartSelected ? TunBoxColors.activeNodeAccentFor(this.themeRevision) : TunBoxColors.textMutedFor(this.themeRevision))
           .strokeWidth(1.6)
         if (this.smartSelected) {
           Circle({ width: 7, height: 7 }).fill(Color.White)
@@ -2031,9 +2046,16 @@ export struct SubscriptionSection {
       .width(20).height(20).flexShrink(0)
       .accessibilityText(this.smartSelected ? '自动选择：已选中' : '自动选择：未选中')
     }
-    .width('100%').padding({ top: 14, bottom: 14, left: 10, right: 10 })
+    .width('100%').padding({ top: 14, bottom: 14, left: 14, right: 14 })
+    .margin({ bottom: 8 })
     .borderRadius(TunBoxGeometry.controlRadius)
-    .backgroundColor(this.smartSelected ? TunBoxColors.successTint : Color.Transparent)
+    .backgroundColor(this.smartSelected ? TunBoxColors.activeNodeBgFor(this.themeRevision) : TunBoxColors.surfaceCard(this.themeRevision))
+    .border({
+      width: this.smartSelected ? 1.5 : 1,
+      color: this.smartSelected ? TunBoxColors.activeNodeBorderFor(this.themeRevision) : TunBoxColors.cardSubtleBorder(this.themeRevision)
+    })
+    .animation(TunBoxMotion.stateChange())
+    .clickEffect(TunBoxMotion.pressCard())
     .enabled(this.selectingMember.length === 0)
     .onClick(() => this.selectSmart())
   }
@@ -2042,23 +2064,36 @@ export struct SubscriptionSection {
   SectionHeader() {
     Row({ space: 8 }) {
       Text('订阅')
-        .fontSize(15)
+        .fontSize(16)
         .fontWeight(FontWeight.Bold)
         .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
       Text(`${this.subs.length}`)
-        .fontSize(11)
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
         .fontColor(TunBoxTextColors.accentBlueFor(this.themeRevision))
-        .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-        .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
+        .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+        .backgroundColor(TunBoxColors.accentPillBgFor(this.themeRevision))
         .borderRadius(TunBoxGeometry.pillRadius)
       Blank()
-      // 添加订阅：2026-10-28 用户要求「直接用 + 号，点击就弹添加订阅」
+      // 添加订阅：圆形「+」添加按钮（32vp × 32vp，白底微阴影）
       Stack({ alignContent: Alignment.Center }) {
-        Image($r('app.media.ic_plus')).width(18).height(18).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+        Image($r('app.media.ic_plus'))
+          .width(16)
+          .height(16)
+          .fillColor(TunBoxTextColors.secondaryFor(this.themeRevision))
       }
-      .width(32).height(32)
+      .width(32)
+      .height(32)
       .borderRadius(TunBoxGeometry.pillRadius)
-      .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
+      .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+      .border({ width: 1, color: TunBoxColors.cardSubtleBorder(this.themeRevision) })
+      .shadow({
+        radius: 8,
+        color: ThemeService.isDark() ? 'rgba(0, 0, 0, 0.28)' : 'rgba(15, 23, 42, 0.08)',
+        offsetX: 0,
+        offsetY: 2
+      })
+      .clickEffect(TunBoxMotion.pressControl())
       .accessibilityText('添加订阅')
       .onClick((): void => { this.addDialog.open(); })
     }
@@ -2082,11 +2117,14 @@ export struct SubscriptionSection {
       if (busyRef()) {
         LoadingProgress().width(iconSize).height(iconSize).color(TunBoxColors.primaryFor(this.themeRevision))
       } else {
-        Image(icon).width(iconSize).height(iconSize).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
-          .opacity(0.78)
+        Image(icon)
+          .width(iconSize)
+          .height(iconSize)
+          .fillColor(TunBoxTextColors.secondaryFor(this.themeRevision))
       }
     }
-    .width(34).height(34)
+    .width(32)
+    .height(32)
     .borderRadius(TunBoxGeometry.pillRadius)
     .flexShrink(0)
     .accessibilityText(label)
@@ -2098,113 +2136,121 @@ export struct SubscriptionSection {
 
   @Builder
   SubCard(sub: Subscription, tapToClose: boolean) {
-    Column({ space: 10 }) {
-      Row({ space: 6 }) {
-        Column({ space: 3 }) {
-          Row({ space: 6 }) {
-            if (sub.id === this.currentProfileId) {
-              Circle({ width: 6, height: 6 })
-                .fill(TunBoxColors.success)
-                .flexShrink(0)
-            }
-            Text(sub.name.length > 0 ? sub.name : '未命名订阅')
-              .fontSize(15).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-            if (sub.id === this.currentProfileId) {
-              Text('使用中')
-                .fontSize(10).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.tagTextGreen)
-                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-                .borderRadius(TunBoxGeometry.pillRadius)
-                .backgroundColor(TunBoxTextColors.tagBgGreen)
-                .flexShrink(0)
-            }
-          }.width('100%').alignItems(VerticalAlign.Center)
-          Text(this.nodeCountText(sub).length > 0
-            ? `${this.updateText(sub)} · ${this.nodeCountText(sub)}`
-            : this.updateText(sub))
-            .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            .width('100%')
+    Column({ space: 0 }) {
+      // 第一行（标题与操作区）
+      Row({ space: 8 }) {
+        Row({ space: 6 }) {
+          Circle({ width: 8, height: 8 })
+            .fill(sub.id === this.currentProfileId
+              ? TunBoxColors.dotActive(this.themeRevision)
+              : TunBoxColors.dotInactive(this.themeRevision))
+            .flexShrink(0)
+          Text(sub.name.length > 0 ? sub.name : '未命名订阅')
+            .fontSize(16)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .flexShrink(1)
+          if (sub.id === this.currentProfileId) {
+            Text('使用中')
+              .fontSize(11)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(TunBoxTextColors.tagTextGreen)
+              .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+              .borderRadius(TunBoxGeometry.pillRadius)
+              .backgroundColor(TunBoxTextColors.tagBgGreen)
+              .flexShrink(0)
+          }
         }
         .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
+        .alignItems(VerticalAlign.Center)
 
-        // 顺序（2026-10-28 用户定稿）：测速 → 刷新 → 设置（轻量收紧）
+        // 3 个操作图标：尺寸 18vp、热区 32vp × 32vp、图标间净距 14vp（(32-18)=14vp）
         Row({ space: 0 }) {
-          this.CardAction($r('app.media.ic_bolt'), '订阅测速', 16, (): boolean => this.isTestingSub(sub.id),
+          this.CardAction($r('app.media.ic_bolt'), '订阅测速', 18, (): boolean => this.isTestingSub(sub.id),
             (): void => {
               this.testSub(sub.id, sub.name);
             })
-          this.CardAction($r('app.media.ic_refresh'), '刷新订阅', 16, (): boolean => this.isRefreshingSub(sub.id),
+          this.CardAction($r('app.media.ic_refresh'), '刷新订阅', 18, (): boolean => this.isRefreshingSub(sub.id),
             (): void => {
               this.refreshOne(sub);
             })
-          this.CardAction($r('app.media.ic_tune'), '编辑订阅', 16, (): boolean => false, (): void => {
+          this.CardAction($r('app.media.ic_tune'), '编辑订阅', 18, (): boolean => false, (): void => {
             this.openEdit(sub);
           })
         }
         .alignItems(VerticalAlign.Center)
+        .flexShrink(0)
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      Row() {
-        Text(this.usedTrafficText(sub))
-          .fontSize(11).fontWeight(FontWeight.Medium)
-          .fontColor(this.usedTrafficText(sub) === '--'
+      // 第二行（副信息）：与第一行间距 4vp
+      Text(this.nodeCountText(sub).length > 0
+        ? `${this.updateText(sub)} · ${this.nodeCountText(sub)}`
+        : this.updateText(sub))
+        .fontSize(12)
+        .fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .width('100%')
+        .margin({ top: 4 })
+
+      // 第三行（流量与有效期）：与第二行间距 10vp
+      Row({ space: 8 }) {
+        Text(`${this.usedTrafficText(sub)}/${this.totalTrafficText(sub)}`)
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.usedTrafficText(sub) === '--' && this.totalTrafficText(sub) === '--'
             ? TunBoxTextColors.mutedFor(this.themeRevision)
             : TunBoxTextColors.secondaryFor(this.themeRevision))
+          .fontFeature('"tnum" on')
           .maxLines(1)
-        Text(`/${this.totalTrafficText(sub)}`)
-          .fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
         Text(this.expiryText(sub))
-          .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+          .fontSize(12)
+          .fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
           .maxLines(1)
           .flexShrink(0)
       }
       .width('100%')
+      .margin({ top: 10 })
       .alignItems(VerticalAlign.Center)
 
+      // 第四行（进度条）：与第三行间距 6vp
       Stack({ alignContent: Alignment.Start }) {
         Row()
           .width('100%')
           .height(4)
-          .borderRadius(2)
-          .backgroundColor(TunBoxColors.controlTrack(this.themeRevision))
-          .opacity(this.usageRatio(sub) >= 0 ? 1 : 0.45)
-        if (this.usageRatio(sub) >= 0) {
+          .borderRadius(TunBoxGeometry.pillRadius)
+          .backgroundColor(TunBoxColors.progressTrack(this.themeRevision))
+        if (this.usageRatio(sub) > 0) {
           Row()
             .width(`${Math.max(2, Math.round(this.usageRatio(sub) * 100))}%`)
             .height(4)
-            .borderRadius(2)
+            .borderRadius(TunBoxGeometry.pillRadius)
             .backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
-            .opacity(0.82)
         }
       }
       .width('100%')
       .height(4)
+      .margin({ top: 6 })
       .clip(true)
     }
     .width(tapToClose ? '94%' : '100%')
     .margin({ left: tapToClose ? '3%' : 0, right: tapToClose ? '3%' : 0 })
-    .padding({ left: 16, right: 16, top: 14, bottom: 14 })
+    .padding(TunBoxGeometry.cardPadding)
     .alignItems(HorizontalAlign.Start)
-    .borderRadius(TunBoxGeometry.cardRadiusSmall)
-    .backgroundColor(sub.id === this.currentProfileId
-      ? TunBoxColors.activeSubBgFor(this.themeRevision)
-      : TunBoxColors.surfaceCard(this.themeRevision))
+    .borderRadius(TunBoxGeometry.cardRadius)
+    .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
     .border({
-      width: sub.id === this.currentProfileId ? 2 : 1,
+      width: sub.id === this.currentProfileId ? 1.5 : 1,
       color: sub.id === this.currentProfileId
         ? TunBoxColors.activeSubBorderFor(this.themeRevision)
-        : TunBoxColors.cardBorder(this.themeRevision)
+        : TunBoxColors.cardSubtleBorder(this.themeRevision)
     })
-    .shadow(sub.id === this.currentProfileId
-      ? { radius: 14, color: TunBoxColors.activeSubShadowFor(this.themeRevision), offsetX: 0, offsetY: 2 }
-      : { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 })
     .clickEffect(TunBoxMotion.pressCard())
     .onClick((): void => {
       if (tapToClose) {
@@ -2247,7 +2293,11 @@ export struct SubscriptionSection {
     Row({ space: 10 }) {
       Column({ space: 3 }) {
         Text(node.name)
-          .fontSize(14).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+          .fontSize(14)
+          .fontWeight(this.isActiveNode(node) ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(this.isActiveNode(node)
+            ? TunBoxColors.activeNodeTextFor(this.themeRevision)
+            : TunBoxTextColors.primaryFor(this.themeRevision))
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
         Text(this.protoOf(node))
@@ -2276,8 +2326,8 @@ export struct SubscriptionSection {
       } else {
         Stack({ alignContent: Alignment.Center }) {
           Circle({ width: 20, height: 20 })
-            .fill(this.isActiveNode(node) ? TunBoxColors.success : Color.Transparent)
-            .stroke(this.isActiveNode(node) ? TunBoxColors.success : TunBoxColors.textMutedFor(this.themeRevision))
+            .fill(this.isActiveNode(node) ? TunBoxColors.activeNodeAccentFor(this.themeRevision) : Color.Transparent)
+            .stroke(this.isActiveNode(node) ? TunBoxColors.activeNodeAccentFor(this.themeRevision) : TunBoxColors.textMutedFor(this.themeRevision))
             .strokeWidth(1.6)
           if (this.isActiveNode(node)) {
             Circle({ width: 7, height: 7 }).fill(Color.White)
@@ -2290,11 +2340,20 @@ export struct SubscriptionSection {
       }
     }
     .width('100%')
-    .padding({ left: 12, right: 12, top: 12, bottom: 12 })
+    .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+    .margin({ top: 4, bottom: 4 })
+    .borderRadius(TunBoxGeometry.controlRadius)
     .backgroundColor(this.deleteSheetOn
-      ? (this.isDeleteChecked(node.id) ? TunBoxColors.dangerLight : Color.Transparent)
-      : (this.isActiveNode(node) ? TunBoxColors.successTint : Color.Transparent))
-    .border({ width: { bottom: 1 }, color: TunBoxColors.cardBorder(this.themeRevision) })
+      ? (this.isDeleteChecked(node.id) ? TunBoxColors.dangerLight : TunBoxColors.surfaceCard(this.themeRevision))
+      : (this.isActiveNode(node) ? TunBoxColors.activeNodeBgFor(this.themeRevision) : TunBoxColors.surfaceCard(this.themeRevision)))
+    .border({
+      width: (this.deleteSheetOn ? this.isDeleteChecked(node.id) : this.isActiveNode(node)) ? 1.5 : 1,
+      color: this.deleteSheetOn
+        ? (this.isDeleteChecked(node.id) ? TunBoxColors.danger : TunBoxColors.cardSubtleBorder(this.themeRevision))
+        : (this.isActiveNode(node) ? TunBoxColors.activeNodeBorderFor(this.themeRevision) : TunBoxColors.cardSubtleBorder(this.themeRevision))
+    })
+    .animation(TunBoxMotion.stateChange())
+    .clickEffect(TunBoxMotion.pressCard())
     .alignItems(VerticalAlign.Center)
     // 长按任意节点 → 底部删除弹层（2026-10-29 用户要求）
     .gesture(LongPressGesture({ repeat: false, duration: 400 })
@@ -2313,7 +2372,11 @@ export struct SubscriptionSection {
     Column({ space: 6 }) {
       Row({ space: 6 }) {
         Text(node.name)
-          .fontSize(13).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+          .fontSize(13)
+          .fontWeight(this.isActiveNode(node) ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(this.isActiveNode(node)
+            ? TunBoxColors.activeNodeTextFor(this.themeRevision)
+            : TunBoxTextColors.primaryFor(this.themeRevision))
           .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
         // 右侧圆圈：与 NodeRow 一样，删除选择态下变勾选框（2026-10-29 语义保持不变）
@@ -2330,8 +2393,8 @@ export struct SubscriptionSection {
         } else {
           Stack({ alignContent: Alignment.Center }) {
             Circle({ width: 18, height: 18 })
-              .fill(this.isActiveNode(node) ? TunBoxColors.success : Color.Transparent)
-              .stroke(this.isActiveNode(node) ? TunBoxColors.success : TunBoxColors.textMutedFor(this.themeRevision))
+              .fill(this.isActiveNode(node) ? TunBoxColors.activeNodeAccentFor(this.themeRevision) : Color.Transparent)
+              .stroke(this.isActiveNode(node) ? TunBoxColors.activeNodeAccentFor(this.themeRevision) : TunBoxColors.textMutedFor(this.themeRevision))
               .strokeWidth(1.5)
             if (this.isActiveNode(node)) {
               Circle({ width: 6, height: 6 }).fill(Color.White)
@@ -2360,12 +2423,19 @@ export struct SubscriptionSection {
     .layoutWeight(1)
     .height(68)
     .justifyContent(FlexAlign.SpaceBetween)
-    .padding({ left: 10, right: 10, top: 8, bottom: 8 })
-    .borderRadius(10)
+    .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+    .borderRadius(TunBoxGeometry.controlRadius)
     .backgroundColor(this.deleteSheetOn
-      ? (this.isDeleteChecked(node.id) ? TunBoxColors.dangerLight : TunBoxColors.chipBg(this.themeRevision))
-      : (this.isActiveNode(node) ? TunBoxColors.successTint : TunBoxColors.chipBg(this.themeRevision)))
-    .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+      ? (this.isDeleteChecked(node.id) ? TunBoxColors.dangerLight : TunBoxColors.surfaceCard(this.themeRevision))
+      : (this.isActiveNode(node) ? TunBoxColors.activeNodeBgFor(this.themeRevision) : TunBoxColors.surfaceCard(this.themeRevision)))
+    .border({
+      width: (this.deleteSheetOn ? this.isDeleteChecked(node.id) : this.isActiveNode(node)) ? 1.5 : 1,
+      color: this.deleteSheetOn
+        ? (this.isDeleteChecked(node.id) ? TunBoxColors.danger : TunBoxColors.cardSubtleBorder(this.themeRevision))
+        : (this.isActiveNode(node) ? TunBoxColors.activeNodeBorderFor(this.themeRevision) : TunBoxColors.cardSubtleBorder(this.themeRevision))
+    })
+    .animation(TunBoxMotion.stateChange())
+    .clickEffect(TunBoxMotion.pressCard())
     .gesture(LongPressGesture({ repeat: false, duration: 400 })
       .onAction((): void => { this.handleNodeLongPress(node); }))
     .onClick((): void => { this.handleNodeTap(node); })
@@ -2648,22 +2718,61 @@ export struct SubscriptionSection {
 
   @Builder
   NodePanelBackButton() {
-    Button('返回')
-      .width('100%')
-      .height(44)
-      .fontSize(14)
-      .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-      .backgroundColor(TunBoxColors.chipBg(this.themeRevision))
-      .borderRadius(TunBoxGeometry.controlRadius)
-      .margin({ left: 24, right: 24, top: 4, bottom: 12 })
-      .onClick((): void => {
-        // 删除选择态下「返回」先退出选择态（不直接关面板），否则误触会把整个面板关掉
-        if (this.deleteSheetOn) {
-          this.closeDeleteSheet();
-          return;
-        }
-        this.closePanel();
-      })
+    Stack({ alignContent: Alignment.Center }) {
+      // 上沿极淡镜面高光，与底栏液态玻璃保持一致的柔和光感
+      Column()
+        .width('100%')
+        .height(20)
+        .position({ x: 0, y: 0 })
+        .linearGradient({
+          angle: 180,
+          colors: [
+            [TunBoxColors.dockSheenStrong(this.themeRevision), 0.0],
+            [TunBoxColors.dockSheenClear, 1.0]
+          ]
+        })
+        .hitTestBehavior(HitTestMode.None)
+
+      Row({ space: 6 }) {
+        Image($r('app.media.ic_arrow_left'))
+          .width(16).height(16)
+          .fillColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        Text('返回')
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .width(this.wideNodePanel ? '100%' : '46%')
+    .constraintSize(this.wideNodePanel ? {} : { minWidth: 148, maxWidth: 210 })
+    .height(46)
+    .borderRadius(TunBoxGeometry.pillRadius)
+    .clip(true)
+    .backgroundEffect({
+      radius: TunBoxGlass.BLUR_DOCK,
+      saturation: TunBoxGlass.saturation(this.themeRevision),
+      brightness: TunBoxGlass.brightness(this.themeRevision),
+      color: TunBoxColors.dockGlassTint(this.themeRevision)
+    })
+    .linearGradient({
+      angle: 180,
+      colors: [
+        [TunBoxColors.dockGradientTop(this.themeRevision), 0.0],
+        [TunBoxColors.dockGradientBottom(this.themeRevision), 1.0]
+      ]
+    })
+    .border({ width: 1, color: TunBoxColors.panelPillBorder(this.themeRevision) })
+    .clickEffect(TunBoxMotion.pressControl())
+    .accessibilityText('返回')
+    .onClick((): void => {
+      // 删除选择态下「返回」先退出选择态（不直接关面板），否则误触会把整个面板关掉
+      if (this.deleteSheetOn) {
+        this.closeDeleteSheet();
+        return;
+      }
+      this.closePanel();
+    })
   }
 
   @Builder
@@ -2702,10 +2811,29 @@ export struct SubscriptionSection {
     }
   }
 
+  private panelTopPad(): number {
+    if (this.avoidActive) {
+      return 0;
+    }
+    return Math.max(0, this.insetTop > 0 ? this.insetTop : this.statusBarH);
+  }
+
   /** 全屏节点面板：窄屏保留固定表头；宽屏把订阅和分组放到节点列表左侧。 */
   @Builder
   NodePanelCover() {
     Stack({ alignContent: Alignment.Bottom }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .linearGradient({
+          angle: 180,
+          colors: [
+            [TunBoxColors.bgGradientStart(this.themeRevision), 0.0],
+            [TunBoxColors.bgGradientEnd(this.themeRevision), 1.0]
+          ]
+        })
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+
       Flex({ direction: this.wideNodePanel ? FlexDirection.Row : FlexDirection.Column,
         alignItems: ItemAlign.Stretch }) {
         Column() {
@@ -2742,7 +2870,11 @@ export struct SubscriptionSection {
               this.NodePanelBackButton()
             }
             .width('100%')
-            .padding({ top: TunBoxGeometry.pagePadding / 2 })
+            .padding({
+              left: 20, right: 20,
+              top: TunBoxGeometry.pagePadding / 2,
+              bottom: TunBoxGeometry.dockBottomMargin()
+            })
             .margin({ bottom: this.deleteSheetOn ? 108 : 0 })
           } else {
             Column({ space: 10 }) {
@@ -2820,15 +2952,12 @@ export struct SubscriptionSection {
             .cachedCount(6)
             .width('100%')
             .layoutWeight(1)
-            .padding({ left: 20, right: 20, bottom: 24 })
+            .padding({ left: 20, right: 20, bottom: this.wideNodePanel ? 24 : 92 })
             // 选择态下给底部操作条让位（操作条高约 100vp）
             .margin({ bottom: this.deleteSheetOn ? 108 : 0 })
             .scrollBar(BarState.Off)
             .edgeEffect(EdgeEffect.Spring)
             .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(TunBoxGeometry.scrollFadeEdge) })
-          }
-          if (!this.wideNodePanel) {
-            this.NodePanelBackButton()
           }
         }
         .width(this.wideNodePanel ? '67%' : '100%')
@@ -2842,7 +2971,19 @@ export struct SubscriptionSection {
       }
       .width('100%')
       .height('100%')
+      .padding({ top: this.panelTopPad() })
       .constraintSize({ maxWidth: TunBoxGeometry.tabContentMaxWidth(this.wideNodePanel) })
+
+      if (!this.wideNodePanel && !this.deleteSheetOn) {
+        Column() {
+          this.NodePanelBackButton()
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Center)
+        .margin({ bottom: TunBoxGeometry.dockBottomMargin() })
+        .translate({ y: TunBoxGeometry.dockSink() })
+        .hitTestBehavior(HitTestMode.Transparent)
+      }
 
       if (this.deleteSheetOn) {
         this.NodeDeleteBar()
@@ -2850,8 +2991,6 @@ export struct SubscriptionSection {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(TunBoxColors.background(this.themeRevision))
-    .padding({ top: this.statusBarH })
     .onAreaChange((): void => {
       const ui = this.getUIContext();
       this.wideNodePanel = TunBoxGeometry.isWideWindow(ui.getWindowWidthBreakpoint(), ui.getWindowHeightBreakpoint());
@@ -2873,9 +3012,9 @@ export struct SubscriptionSection {
         }
         .width('100%')
         .padding(TunBoxGeometry.cardPadding)
-        .borderRadius(TunBoxGeometry.cardRadiusSmall)
+        .borderRadius(TunBoxGeometry.cardRadius)
         .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
-        .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+        .border({ width: 1, color: TunBoxColors.cardSubtleBorder(this.themeRevision) })
         .onClick((): void => { this.addDialog.open(); })
       } else {
         ForEach(this.subs, (sub: Subscription, index: number) => {
@@ -2925,7 +3064,7 @@ export struct SubscriptionSection {
       // 不认 transition，面板仍有系统默认的升起/落下动画，而不是直接闪现。
       modalTransition: ModalTransition.DEFAULT,
       transition: TunBoxMotion.panelZoom(),
-      backgroundColor: TunBoxColors.background(this.themeRevision),
+      backgroundColor: TunBoxColors.bgGradientStart(this.themeRevision),
       onDisappear: (): void => {
         this.showPanel = false;
         // 面板关闭时清掉删除选择态，否则下次进来还挂着上次的勾选

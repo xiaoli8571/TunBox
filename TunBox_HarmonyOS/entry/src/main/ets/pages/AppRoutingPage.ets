@@ -6,7 +6,7 @@ import { TopNavBar } from '../components/TopNavBar';
 import { AppSettings } from '../commons/models/AppSettings';
 import { AppRoutingCustomApp, AppRoutingEntry, AppRoutingPolicy } from '../commons/services/AppRoutingPolicy';
 import { SettingsService } from '../commons/services/SettingsService';
-import { ConnectionOrchestrator } from '../commons/services/ConnectionOrchestrator';
+import { ConnectionOrchestrator, ConnState } from '../commons/services/ConnectionOrchestrator';
 
 class RoutingRow {
   bundleName: string = '';
@@ -370,12 +370,24 @@ struct AppRoutingPage {
     if (error.length > 0) { this.toast(error); return; }
     this.busy = true;
     try {
-      const response = await promptAction.showDialog({
-        title: '应用分流变更',
-        message: '保存不会改变网站规则。立即应用会在 VPN 已连接时重建隧道，网络可能短暂中断；也可以仅保存供下次连接使用。',
-        buttons: [{ text: '取消', color: $r('app.color.ui_text_secondary') }, { text: '仅保存', color: $r('app.color.ui_text_blue') }, { text: '保存并应用', color: $r('app.color.ui_text_blue') }]
-      });
-      if (response.index === 0) { return; }
+      const connected: boolean = this.orchestrator.state === ConnState.CONNECTED
+        || this.orchestrator.state === ConnState.CONNECTING
+        || this.orchestrator.state === ConnState.RECOVERING
+        || this.orchestrator.isTunnelAlive();
+      let applyNow: boolean = false;
+      if (connected) {
+        const response = await promptAction.showDialog({
+          title: '应用分流变更',
+          message: '当前代理已连接。点「保存并应用」会立即重建 VPN 隧道使新分流名单生效；点「仅保存」则在下次连接时生效。',
+          buttons: [
+            { text: '取消', color: $r('app.color.ui_text_secondary') },
+            { text: '仅保存', color: $r('app.color.ui_text_blue') },
+            { text: '保存并应用', color: $r('app.color.ui_text_blue') }
+          ]
+        });
+        if (response.index === 0) { return; }
+        applyNow = response.index === 2;
+      }
       // 字段级写入（patchSettings）：只覆盖本页字段。旧写法 load()→改→save(整份) 会把
       // 同一窗口内别的写者（设置页节点选择、订阅刷新）整份盖掉。
       await SettingsService.patchSettings((current: AppSettings): void => {
@@ -386,10 +398,14 @@ struct AppRoutingPage {
         current.appRoutingCustomApps = this.customApps.slice();
         current.appRoutingRemovedPresets = this.removedPresets.slice();
       });
+      // 立刻落盘，避免防抖窗口（300ms）内跨进程快捷开关或立即切后台读到旧分流模式。
+      await SettingsService.flushNow();
       this.original = this.fingerprint();
       this.rebuild();
-      this.resultText = '已保存，下次连接生效；当前隧道接管范围尚未改变。';
-      if (response.index === 2) {
+      this.resultText = connected
+        ? '已保存，下次连接生效；当前隧道接管范围尚未改变。'
+        : '已保存，启动代理后立即生效。';
+      if (applyNow) {
         try {
           const restarted = await this.orchestrator.restartIfConnected('appRoutingChanged');
           this.resultText = restarted ? '已保存并请求重连，请在主页确认连接结果。' : '已保存，下次连接生效。';
@@ -594,9 +610,12 @@ struct AppRoutingPage {
                 Text(this.batchMode ? '取消全选' : '取消当前结果').fontSize(12).fontColor(TunBoxColors.textSecondaryFor(this.themeRevision))
                   .onClick(() => { if (this.batchMode) { this.selectVisibleForDelete(false); } else { this.selectVisible(false); } })
                 Blank()
-                Text(this.batchMode ? `已勾选 ${this.pendingDeletes.length} 项` : (this.dirty ? '草稿未保存' : '无未保存更改'))
+                Text(this.batchMode ? `已勾选 ${this.pendingDeletes.length} 项` : (this.dirty ? '有未保存更改，请点右上角「保存」' : '已保存'))
                   .fontSize(11)
-                  .fontColor(this.batchMode && this.pendingDeletes.length > 0 ? TunBoxColors.danger : TunBoxColors.textMutedFor(this.themeRevision))
+                  .fontWeight(this.dirty && !this.batchMode ? FontWeight.Medium : FontWeight.Normal)
+                  .fontColor(this.batchMode && this.pendingDeletes.length > 0
+                    ? TunBoxColors.danger
+                    : (this.dirty && !this.batchMode ? TunBoxColors.primaryFor(this.themeRevision) : TunBoxColors.textMutedFor(this.themeRevision)))
               }.width('100%').enabled(this.ready && !this.busy && (this.batchMode || this.mode !== 'all'))
               Row({ space: 12 }) {
                 if (this.batchMode) {

@@ -83,7 +83,7 @@ struct StatsRateChart {
   @Prop downPoints: number[] = [];
 
   @State private chartW: number = 300;
-  @State private chartH: number = 92;
+  @State private chartH: number = 100;
 
   private toPoints(data: number[]): number[][] {
     const n: number = Math.max(2, data.length);
@@ -119,8 +119,8 @@ struct StatsRateChart {
     Stack({ alignContent: Alignment.Center }) {
       Polyline({ width: this.chartW, height: this.chartH })
         .points([[0, this.chartH * 0.5], [this.chartW, this.chartH * 0.5]])
-        .stroke(TunBoxColors.cardBorder(this.themeRevision))
-        .strokeWidth(0.8)
+        .stroke(TunBoxColors.dividerLine(this.themeRevision))
+        .strokeWidth(1)
         .strokeDashArray([4, 4])
         .fill(Color.Transparent)
 
@@ -139,24 +139,26 @@ struct StatsRateChart {
           .fill(Color.Transparent)
         Polyline({ width: this.chartW, height: this.chartH })
           .points(this.toPoints(this.upPoints))
-          .stroke(TunBoxColors.success)
+          .stroke(TunBoxColors.dotActive(this.themeRevision))
           .strokeWidth(2)
           .strokeLineCap(LineCapStyle.Round)
           .strokeLineJoin(LineJoinStyle.Round)
           .fill(Color.Transparent)
       } else {
-        Polyline({ width: this.chartW, height: this.chartH })
-          .points([[0, this.chartH - 4], [this.chartW, this.chartH - 4]])
-          .stroke(TunBoxColors.cardBorder(this.themeRevision))
-          .strokeWidth(1)
-          .fill(Color.Transparent)
         Text('暂无实时速率')
-          .fontSize(11)
+          .fontSize(12)
           .fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+          .padding({ left: 12, right: 12, top: 4, bottom: 4 })
+          .borderRadius(TunBoxGeometry.pillRadius)
+          .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+          .border({ width: 1, color: TunBoxColors.cardSubtleBorder(this.themeRevision) })
       }
     }
     .width('100%')
-    .height(this.chartH)
+    .height(100)
+    .borderRadius(14)
+    .backgroundColor(TunBoxColors.insetSurface(this.themeRevision))
+    .clip(true)
     .onAreaChange((_old: Area, cur: Area) => {
       const w: number = Number(cur.width);
       const h: number = Number(cur.height);
@@ -571,9 +573,16 @@ export struct StatsPage {
     this.ipBusy = true;
     this.ipState = 1;
     try {
-      const info: PublicIpInfo = await PublicIpService.query('stats/' + trigger, true,
-        (): boolean => this.pageMounted && requestId === this.ipRequestId
-          && this.orchestrator.state === ConnState.CONNECTED);
+      const node = this.orchestrator.confirmedExitIpv6Node();
+      const config = this.orchestrator.kernelConfigSeq();
+      const revision = AppStorage.get<number>('public_ip_revision') ?? 0;
+      const current = (): boolean => this.pageMounted && requestId === this.ipRequestId
+        && this.orchestrator.state === ConnState.CONNECTED && this.orchestrator.kernelConfigSeq() === config
+        && (AppStorage.get<number>('public_ip_revision') ?? 0) === revision && this.orchestrator.confirmedExitIpv6Node() === node;
+      const info: PublicIpInfo = await PublicIpService.query('stats/' + trigger, true, current,
+        node.length > 0 ? { key: `${config}:${revision}:${node}`,
+          query: (): Promise<string> => this.orchestrator.api.queryExitIpv6(node) } : undefined);
+      if (!current()) { return; }
       if (requestId !== this.ipRequestId) {
         return;
       }
@@ -764,7 +773,7 @@ export struct StatsPage {
       return TunBoxColors.danger;
     }
     if (state === ProbeState.IDLE || state === ProbeState.TESTING) {
-      return TunBoxColors.textMutedFor(this.themeRevision);
+      return TunBoxTextColors.mutedFor(this.themeRevision);
     }
     return TunBoxColors.danger;
   }
@@ -773,19 +782,24 @@ export struct StatsPage {
 
   @Builder
   MetricRow(icon: Resource, label: string, value: string) {
-    Row({ space: 6 }) {
-      Image(icon).width(13).height(13).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
+    Row({ space: 8 }) {
+      Image(icon).width(16).height(16).fillColor(TunBoxColors.iconMuted(this.themeRevision))
       Text(label)
-        .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+        .fontSize(13)
+        .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
         .maxLines(1)
-      Blank()
       Text(value)
-        .fontSize(12).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        .fontSize(13)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        .fontFeature('"tnum" on')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
         .textAlign(TextAlign.End)
     }
     .width('100%')
+    .height(34)
     .alignItems(VerticalAlign.Center)
   }
 
@@ -795,48 +809,61 @@ export struct StatsPage {
    */
   @Builder
   TrafficMetricRow(icon: Resource, label: string, kind: number) {
-    Row({ space: 6 }) {
-      Image(icon).width(13).height(13).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
+    Row({ space: 8 }) {
+      Image(icon).width(16).height(16).fillColor(TunBoxColors.iconMuted(this.themeRevision))
       Text(label)
-        .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+        .fontSize(13)
+        .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
         .maxLines(1)
-      Blank()
       Text(this.trafficMetricText(kind))
-        .fontSize(12).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        .fontSize(13)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        .fontFeature('"tnum" on')
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
         .textAlign(TextAlign.End)
     }
     .width('100%')
+    .height(34)
     .alignItems(VerticalAlign.Center)
   }
 
   @Builder
   SpeedCard() {
-    Column({ space: 10 }) {
-      Row({ space: 10 }) {
-        Column({ space: 2 }) {
+    Column({ space: 0 }) {
+      Row({ space: 12 }) {
+        Column({ space: 4 }) {
           Row({ space: 4 }) {
-            Image($r('app.media.ic_chevron_down')).width(12).height(12).fillColor(TunBoxColors.primaryFor(this.themeRevision))
-            Text('下载').fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            Image($r('app.media.ic_chevron_down')).width(14).height(14).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+            Text('下载').fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
           }
           Text(this.formatSpeed(this.downSpeed))
-            .fontSize(18).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontSize(22)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+            .fontFeature('"tnum" on')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
-        Column({ space: 2 }) {
+        Column({ space: 4 }) {
           Row({ space: 4 }) {
             Image($r('app.media.ic_chevron_down'))
-              .width(12).height(12).fillColor(TunBoxColors.success)
+              .width(14).height(14).fillColor(TunBoxColors.dotActive(this.themeRevision))
               .rotate({ angle: 180 })
-            Text('上传').fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            Text('上传').fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
           }
           Text(this.formatSpeed(this.upSpeed))
-            .fontSize(18).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontSize(22)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+            .fontFeature('"tnum" on')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -844,49 +871,63 @@ export struct StatsPage {
       .width('100%')
       .alignItems(VerticalAlign.Top)
 
-      StatsRateChart({ upPoints: this.upPoints, downPoints: this.downPoints })
+      Column() {
+        StatsRateChart({ upPoints: this.upPoints, downPoints: this.downPoints })
+      }
+      .width('100%')
+      .margin({ top: 14, bottom: 14 })
 
       this.TrafficMetricRow($r('app.media.ic_bolt'), '峰值', METRIC_PEAK)
       this.TrafficMetricRow($r('app.media.ic_sort'), '平均', METRIC_AVG)
 
-      Divider().color(TunBoxColors.cardBorder(this.themeRevision)).strokeWidth(1)
+      Divider()
+        .color(TunBoxColors.dividerLine(this.themeRevision))
+        .strokeWidth(0.5)
+        .margin({ top: 4, bottom: 4 })
 
       this.TrafficMetricRow($r('app.media.ic_swap'), '本次连接', METRIC_SESSION)
       this.TrafficMetricRow($r('app.media.ic_doc'), '累计总量', METRIC_LIFETIME)
       this.TrafficMetricRow($r('app.media.ic_globe'), '今日', METRIC_TODAY)
 
-      Text(`每月 ${this.resetDay} 日 00:00 自动清零累计（点按选择 1–28 日）`)
-        .fontSize(10).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+      Text(`每月 ${this.resetDay} 日 00:00 自动清零累计（点按选择 1-28 日）`)
+        .fontSize(11)
+        .fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
         .width('100%')
-        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        .margin({ top: 8 })
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
         .onClick((): void => { this.resetDayDialog.open(); })
     }
     .width('100%')
-    .padding(TunBoxGeometry.cardPaddingLarge)
+    .padding(TunBoxGeometry.cardPadding)
     .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
     .borderRadius(TunBoxGeometry.cardRadius)
-    .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+    .border({ width: 1, color: TunBoxColors.cardSubtleBorder(this.themeRevision) })
     .clip(true)
   }
 
-  /** 内存占用 / 运行时间：两张独立卡片（2026-10-28 用户要求改成卡片 + 加图标） */
+  /** 内存占用 / 运行时长：两张独立卡片 */
   @Builder
   GridCard() {
     Row({ space: 12 }) {
       Column({ space: 6 }) {
-        Row({ space: 5 }) {
-          Image($r('app.media.ic_memory')).width(14).height(14).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+        Row({ space: 6 }) {
+          Image($r('app.media.ic_memory')).width(15).height(15).fillColor(TunBoxColors.primaryFor(this.themeRevision))
           Text('内存占用')
-            .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontSize(12)
+            .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
         Text(this.memoryText)
-          .fontSize(20).fontWeight(FontWeight.Bold)
-          .fontColor(this.memoryText === '--'
-            ? TunBoxTextColors.mutedFor(this.themeRevision) : TunBoxTextColors.primaryFor(this.themeRevision))
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .fontSize(18)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+          .fontFeature('"tnum" on')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
       }
       .layoutWeight(1)
@@ -894,22 +935,26 @@ export struct StatsPage {
       .padding(14)
       .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
       .borderRadius(TunBoxGeometry.cardRadius)
-      .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+      .border({ width: 1, color: TunBoxColors.cardSubtleBorder(this.themeRevision) })
 
       Column({ space: 6 }) {
-        Row({ space: 5 }) {
-          Image($r('app.media.ic_clock')).width(14).height(14).fillColor(TunBoxColors.primaryFor(this.themeRevision))
-          Text('运行时间')
-            .fontSize(12).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Row({ space: 6 }) {
+          Image($r('app.media.ic_clock')).width(15).height(15).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+          Text('运行时长')
+            .fontSize(12)
+            .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
         Text(this.uptimeText)
-          .fontSize(20).fontWeight(FontWeight.Bold)
-          .fontColor(this.uptimeText === '--:--:--'
-            ? TunBoxTextColors.mutedFor(this.themeRevision) : TunBoxTextColors.primaryFor(this.themeRevision))
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .fontSize(18)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+          .fontFeature('"tnum" on')
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
       }
       .layoutWeight(1)
@@ -917,7 +962,7 @@ export struct StatsPage {
       .padding(14)
       .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
       .borderRadius(TunBoxGeometry.cardRadius)
-      .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+      .border({ width: 1, color: TunBoxColors.cardSubtleBorder(this.themeRevision) })
     }
     .width('100%')
     .alignItems(VerticalAlign.Top)
@@ -925,75 +970,109 @@ export struct StatsPage {
 
   @Builder
   IpCard() {
-    Column({ space: 8 }) {
-      Row({ space: 6 }) {
-        Image($r('app.media.ic_globe')).width(14).height(14).fillColor(TunBoxColors.primaryFor(this.themeRevision))
-        Text('出口 IP')
-          .fontSize(13).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-        Blank()
-        if (this.ipFlag.length > 0) {
-          Text(this.ipFlag).fontSize(16).margin({ right: 6 })
+    Column({ space: 10 }) {
+      Row({ space: 10 }) {
+        Image($r('app.media.ic_globe'))
+          .width(18)
+          .height(18)
+          .fillColor(TunBoxColors.primaryFor(this.themeRevision))
+          .flexShrink(0)
+        Column({ space: 2 }) {
+          Text('出口 IP')
+            .fontSize(15)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+          Text(this.ipState === 3
+            ? '未取得出口信息（节点可能不可用，或查询被限流）'
+            : (this.ipState === 2
+              ? (this.ipCountry.length > 0 ? `${this.ipCountry}${this.ipCity.length > 0 ? ' · ' + this.ipCity : ''}` : '已获取代理出口信息')
+              : (this.isConnected ? '正在通过隧道查询出口信息…' : '连接后显示出口信息')))
+            .fontSize(12)
+            .fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
-        Text(this.ipState === 1 ? '获取中…'
-          : (this.ipState === 3 ? '获取失败，点按重试'
-            : (this.ipText.length > 0 ? this.ipText : '--')))
-          .fontSize(12)
-          .fontColor(this.ipState === 3 ? TunBoxColors.danger
-            : (this.ipState === 1 ? TunBoxTextColors.mutedFor(this.themeRevision) : TunBoxTextColors.primaryFor(this.themeRevision)))
-          .fontFamily('monospace')
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          .onClick((): void => { this.queryIp('user-retry'); })
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Row({ space: 4 }) {
+          if (this.ipFlag.length > 0) {
+            Text(this.ipFlag).fontSize(14)
+          }
+          Text(this.ipState === 1 ? '获取中…'
+            : (this.ipState === 3 ? '点按重试'
+              : (this.ipText.length > 0 ? this.ipText : '--')))
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.ipState === 3 ? TunBoxColors.danger
+              : (this.ipState === 1 ? TunBoxTextColors.mutedFor(this.themeRevision)
+                : (this.ipText.length > 0 ? TunBoxTextColors.primaryFor(this.themeRevision) : TunBoxTextColors.secondaryFor(this.themeRevision))))
+            .fontFeature('"tnum" on')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .padding({ left: 10, right: 10, top: 5, bottom: 5 })
+        .borderRadius(TunBoxGeometry.pillRadius)
+        .backgroundColor(TunBoxColors.neutralChipBg(this.themeRevision))
+        .flexShrink(0)
+        .onClick((): void => { this.queryIp('user-retry'); })
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
       if (this.ipState === 2) {
-        this.MetricRow($r('app.media.ic_globe'), '国家/地区',
-          this.ipCountry.length > 0 ? this.ipCountry : '--')
-        this.MetricRow($r('app.media.ic_globe'), '城市',
-          this.ipCity.length > 0 ? this.ipCity : '--')
-        this.MetricRow($r('app.media.ic_globe'), 'ISP',
-          this.ipIsp.length > 0 ? this.ipIsp : '--')
-        this.MetricRow($r('app.media.ic_globe'), 'ASN',
-          this.ipAsn.length > 0 ? this.ipAsn : '--')
-        this.MetricRow($r('app.media.ic_globe'), '时区',
-          this.ipTimezone.length > 0 ? this.ipTimezone : '--')
-      } else {
-        Text(this.ipState === 3 ? '未取得出口信息（节点可能不可用，或查询被限流）'
-          : (this.isConnected ? '正在通过隧道查询出口信息…' : '连接后显示出口信息'))
-          .fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
-          .width('100%')
-          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Divider()
+          .color(TunBoxColors.dividerLine(this.themeRevision))
+          .strokeWidth(0.5)
+        Column({ space: 0 }) {
+          this.MetricRow($r('app.media.ic_globe'), '国家/地区',
+            this.ipCountry.length > 0 ? this.ipCountry : '--')
+          this.MetricRow($r('app.media.ic_globe'), '城市',
+            this.ipCity.length > 0 ? this.ipCity : '--')
+          this.MetricRow($r('app.media.ic_globe'), 'ISP',
+            this.ipIsp.length > 0 ? this.ipIsp : '--')
+          this.MetricRow($r('app.media.ic_globe'), 'ASN',
+            this.ipAsn.length > 0 ? this.ipAsn : '--')
+          this.MetricRow($r('app.media.ic_globe'), '时区',
+            this.ipTimezone.length > 0 ? this.ipTimezone : '--')
+        }
+        .width('100%')
       }
     }
     .width('100%')
-    .padding(TunBoxGeometry.cardPaddingLarge)
+    .padding(TunBoxGeometry.cardPadding)
     .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
     .borderRadius(TunBoxGeometry.cardRadius)
-    .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+    .border({ width: 1, color: TunBoxColors.cardSubtleBorder(this.themeRevision) })
     .clip(true)
   }
 
   @Builder
   ConnectivityRow(entry: ConnectivityEntry) {
     Row({ space: 10 }) {
-      Circle({ width: 7, height: 7 })
+      Circle({ width: 8, height: 8 })
         .fill(this.probeStateColor(entry.state, entry.delayMs))
+        .flexShrink(0)
       Text(entry.host)
-        .fontSize(13).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
-        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        .fontSize(13)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
       Text(entry.state === ProbeState.OK
         ? (entry.delayMs >= 0 ? `${entry.delayMs} ms` : '通')
         : this.probeStateText(entry.state))
-        .fontSize(12).fontWeight(FontWeight.Medium)
+        .fontSize(13)
+        .fontWeight(FontWeight.Medium)
         .fontColor(this.probeStateColor(entry.state, entry.delayMs))
+        .fontFeature('"tnum" on')
         .flexShrink(0)
     }
     .width('100%')
-    .height(40)
-    .padding({ left: 12, right: 12 })
-    .backgroundColor(TunBoxColors.surfaceSubtle(this.themeRevision))
+    .constraintSize({ minHeight: 44 })
+    .padding(12)
+    .backgroundColor(TunBoxColors.insetSurface(this.themeRevision))
     .borderRadius(12)
     .alignItems(VerticalAlign.Center)
     .onClick((): void => { this.testEntry(entry); })
@@ -1015,30 +1094,38 @@ export struct StatsPage {
   ConnectivityCard() {
     Column({ space: 10 }) {
       Row({ space: 8 }) {
-        Image($r('app.media.ic_shield')).width(14).height(14).fillColor(TunBoxColors.primaryFor(this.themeRevision))
+        Image($r('app.media.ic_shield')).width(18).height(18).fillColor(TunBoxColors.primaryFor(this.themeRevision))
         Text('连通性')
-          .fontSize(13).fontWeight(FontWeight.Bold).fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
         Blank()
         Row({ space: 4 }) {
           if (this.testingAll) {
-            LoadingProgress().width(12).height(12).color(TunBoxColors.primaryFor(this.themeRevision))
+            LoadingProgress().width(13).height(13).color(TunBoxColors.primaryFor(this.themeRevision))
           } else {
             Image($r('app.media.ic_bolt')).width(13).height(13).fillColor(TunBoxColors.primaryFor(this.themeRevision))
           }
-          Text('全部测试').fontSize(11).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.accentBlueFor(this.themeRevision))
+          Text('全部测试')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(TunBoxTextColors.accentBlueFor(this.themeRevision))
         }
-        .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+        .padding({ left: 10, right: 10, top: 6, bottom: 6 })
         .borderRadius(TunBoxGeometry.pillRadius)
-        .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
+        .backgroundColor(TunBoxColors.accentPillBgFor(this.themeRevision))
         .onClick((): void => { this.testAll(); })
 
         Row({ space: 4 }) {
-          Image($r('app.media.ic_plus')).width(13).height(13).fillColor(TunBoxColors.textMutedFor(this.themeRevision))
-          Text('添加').fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+          Image($r('app.media.ic_plus')).width(13).height(13).fillColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+          Text('添加')
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
         }
-        .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+        .padding({ left: 10, right: 10, top: 6, bottom: 6 })
         .borderRadius(TunBoxGeometry.pillRadius)
-        .backgroundColor(TunBoxColors.chipBg(this.themeRevision))
+        .backgroundColor(TunBoxColors.neutralChipBg(this.themeRevision))
         .onClick((): void => { this.addingHost = !this.addingHost; })
       }
       .width('100%')
@@ -1047,17 +1134,20 @@ export struct StatsPage {
       if (this.addingHost) {
         Row({ space: 8 }) {
           TextInput({ placeholder: 'example.com 或 https://example.com/path' })
-            .height(36)
+            .height(38)
             .layoutWeight(1)
             .fontSize(12)
-            .backgroundColor(TunBoxColors.surfaceSubtle(this.themeRevision))
+            .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+            .backgroundColor(TunBoxColors.insetSurface(this.themeRevision))
             .borderRadius(10)
             .onChange((v: string): void => { this.hostInput = v; })
             .onSubmit((_key: EnterKeyType): void => { this.addHost(); })
           Text('确定')
-            .fontSize(12).fontWeight(FontWeight.Medium).fontColor(TunBoxTextColors.accentBlueFor(this.themeRevision))
-            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-            .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(TunBoxTextColors.accentBlueFor(this.themeRevision))
+            .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+            .backgroundColor(TunBoxColors.accentPillBgFor(this.themeRevision))
             .borderRadius(10)
             .onClick((): void => { this.addHost(); })
         }
@@ -1074,28 +1164,29 @@ export struct StatsPage {
               this.ConnectivityRow(entry)
             }
             .swipeAction({ end: this.DeleteAction(entry.host) })
-          }, (entry: ConnectivityEntry) => `${entry.host}|${entry.state}|${entry.delayMs}`)
+          }, (entry: ConnectivityEntry) => `${entry.host}|${entry.state}|${entry.delayMs}|${this.themeRevision}`)
         }
         .width('100%')
-        .height(Math.min(this.entries.length * 48, 240))
+        .height(Math.min(this.entries.length * 52 - 8, 252))
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring)
         .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(TunBoxGeometry.scrollFadeEdge) })
       } else {
         Text('暂无目标，点「添加」输入域名')
-          .fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).width('100%')
+          .fontSize(12).fontColor(TunBoxTextColors.mutedFor(this.themeRevision)).width('100%')
       }
 
-      Text('TCP 直连目标 443；HTTP/HTTPS 在代理运行时经本机代理端口。点按单项重测，左滑删除。')
-        .fontSize(10).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+      Text('TCP 直连目标 443; HTTP/HTTPS 在代理运行时经本机代理端口。点按单项重测，左滑删除。')
+        .fontSize(11)
+        .fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+        .lineHeight(16)
         .width('100%')
-        .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .width('100%')
-    .padding(TunBoxGeometry.cardPaddingLarge)
+    .padding(TunBoxGeometry.cardPadding)
     .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
     .borderRadius(TunBoxGeometry.cardRadius)
-    .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+    .border({ width: 1, color: TunBoxColors.cardSubtleBorder(this.themeRevision) })
     .clip(true)
   }
 
@@ -1104,17 +1195,17 @@ export struct StatsPage {
     // 所以根节点从 Column 换成 Stack：Scroll 铺满、顶栏最后画（在最上层）。
     Stack({ alignContent: Alignment.Top }) {
       Column() {
-        Blank().height(Math.max(36, TunBoxGeometry.headerReserve() - 36))
+        Blank().height(Math.max(20, TunBoxGeometry.headerReserve() - 36))
         Scroll() {
           Column() {
             Flex({ direction: this.wideLayout ? FlexDirection.Row : FlexDirection.Column, alignItems: ItemAlign.Start }) {
-              Column({ space: 14 }) {
+              Column({ space: 12 }) {
                 this.SpeedCard()
                 this.GridCard()
               }
               .width(this.wideLayout ? '50%' : '100%')
-              .padding({ right: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : 0, bottom: this.wideLayout ? 0 : 14 })
-              Column({ space: 14 }) {
+              .padding({ right: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : 0, bottom: this.wideLayout ? 0 : 12 })
+              Column({ space: 12 }) {
                 this.IpCard()
                 this.ConnectivityCard()
               }
@@ -1129,7 +1220,7 @@ export struct StatsPage {
           .padding({
             left: TunBoxGeometry.pagePadding,
             right: TunBoxGeometry.pagePadding,
-            top: TunBoxGeometry.scrollFadeEdge,
+            top: 28,
             bottom: TunBoxGeometry.dockClearance()
           })
         }
@@ -1143,7 +1234,7 @@ export struct StatsPage {
       .width('100%')
       .height('100%')
 
-      TopNavBar({ title: '数据', wideLayout: this.wideLayout })
+      TopNavBar({ title: '数据', wideLayout: this.wideLayout, titleSize: 24, barHeight: 48 })
     }
     .width('100%')
     .height('100%')

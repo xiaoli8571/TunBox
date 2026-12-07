@@ -6,9 +6,7 @@
 
 use crate::backup_crypto;
 use crate::body_dispatch;
-use crate::clash_config_generator::{
-    self, GenerateRequestDto, ProxyGroupDto, ProxyNodeDto, SubDnsUpstreamDto,
-};
+use crate::clash_config_generator::{self, GenerateRequestDto, ProxyNodeDto};
 use crate::core_bridge::{
     self, ohos as core_ohos, validate_config_path, validate_fetch_args, validate_profile_text,
     MAX_AGE_KEY_BYTES,
@@ -286,6 +284,20 @@ unsafe fn spawn_async_promise<T: Send + 'static>(
 
 // ────────────────────────── Phase 1: Core Bridge Exports (18) ──────────────────────────
 
+unsafe fn start_bridge_failure(env: napi_env, reason: &str) -> napi_value {
+    make_string(env, &json!({ "ok": false, "diagnostic": format!("stage=bridge; reason={reason}") }).to_string())
+}
+
+unsafe fn resolve_start_bridge_failure(env: napi_env, reason: &str) -> napi_value {
+    let mut deferred = ptr::null_mut();
+    let mut promise = ptr::null_mut();
+    if napi_create_promise(env, &mut deferred, &mut promise) != NAPI_OK {
+        return ptr::null_mut();
+    }
+    napi_resolve_deferred(env, deferred, start_bridge_failure(env, reason));
+    promise
+}
+
 unsafe extern "C" fn napi_start_core(env: napi_env, info: napi_callback_info) -> napi_value {
     let (argc, argv) = get_args::<2>(env, info);
     let config_path = if argc >= 2 {
@@ -299,42 +311,28 @@ unsafe extern "C" fn napi_start_core(env: napi_env, info: napi_callback_info) ->
         None
     };
     let (Some(config_path), Some(tun_fd_arg)) = (config_path, tun_fd_arg) else {
-        let mut deferred = ptr::null_mut();
-        let mut promise = ptr::null_mut();
-        if napi_create_promise(env, &mut deferred, &mut promise) != NAPI_OK {
-            return ptr::null_mut();
-        }
-        let val = make_bool(env, false);
-        napi_resolve_deferred(env, deferred, val);
-        return promise;
+        return resolve_start_bridge_failure(env, "invalid native startup arguments");
     };
     if !validate_config_path(&config_path) {
-        let mut deferred = ptr::null_mut();
-        let mut promise = ptr::null_mut();
-        if napi_create_promise(env, &mut deferred, &mut promise) != NAPI_OK {
-            return ptr::null_mut();
-        }
-        let val = make_bool(env, false);
-        napi_resolve_deferred(env, deferred, val);
-        return promise;
+        return resolve_start_bridge_failure(env, "configuration path is not allowed");
     }
     let Some(dup_fd) = core_ohos::dup_tun_fd_for_start(tun_fd_arg) else {
-        let mut deferred = ptr::null_mut();
-        let mut promise = ptr::null_mut();
-        if napi_create_promise(env, &mut deferred, &mut promise) != NAPI_OK {
-            return ptr::null_mut();
-        }
-        let val = make_bool(env, false);
-        napi_resolve_deferred(env, deferred, val);
-        return promise;
+        return resolve_start_bridge_failure(env, "TUN descriptor duplication failed");
     };
     let ticket = core_ohos::begin_operation();
     spawn_async_promise(
         env,
         "TunBoxStartCore",
         move || core_ohos::execute_start_core(&config_path, dup_fd, ticket),
-        |env, status, ok| make_bool(env, status == NAPI_OK && ok),
-        |env, deferred| { napi_resolve_deferred(env, deferred, make_bool(env, false)); },
+        |env, status, result| {
+            if status != NAPI_OK {
+                return start_bridge_failure(env, "native startup worker did not complete");
+            }
+            make_string(env, &json!(result).to_string())
+        },
+        |env, deferred| {
+            napi_resolve_deferred(env, deferred, start_bridge_failure(env, "native startup worker unavailable"));
+        },
     )
 }
 
@@ -389,8 +387,14 @@ unsafe fn profile_symbol_call(
     arg_err: &'static str,
     worker_err: &'static str,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let text = if argc == 1 {
+    let (argc, argv) = get_args::<2>(env, info);
+    let runtime_document = if argc == 2 && symbol == "TunBoxPrepareProfile" {
+        match read_bool(env, argv[1]) {
+            Some(value) => value,
+            None => return throw_error(env, "Expected a runtime validation flag"),
+        }
+    } else { false };
+    let text = if argc == 1 || (argc == 2 && symbol == "TunBoxPrepareProfile") {
         read_utf8_string_strict(env, argv[0], max_len)
     } else {
         None
@@ -401,7 +405,13 @@ unsafe fn profile_symbol_call(
     spawn_async_promise(
         env,
         rname,
-        move || core_ohos::execute_profile_symbol(symbol, &text),
+        move || {
+            if symbol == "TunBoxPrepareProfile" {
+                core_ohos::execute_prepare_profile(&text, runtime_document)
+            } else {
+                core_ohos::execute_profile_symbol(symbol, &text)
+            }
+        },
         |env, _status, out| make_string(env, &out),
         move |env, deferred| {
             let msg = make_string(env, worker_err);
@@ -492,8 +502,8 @@ unsafe extern "C" fn napi_validate_profile(env: napi_env, info: napi_callback_in
 }
 
 unsafe extern "C" fn napi_fetch_text(env: napi_env, info: napi_callback_info) -> napi_value {
-    let (argc, argv) = get_args::<4>(env, info);
-    if argc != 4 {
+    let (argc, argv) = get_args::<5>(env, info);
+    if argc != 4 && argc != 5 {
         return throw_error(env, "Invalid fetch arguments");
     }
     let Some(url) = read_utf8_string(env, argv[0], core_bridge::MAX_URL_BYTES) else {
@@ -508,13 +518,18 @@ unsafe extern "C" fn napi_fetch_text(env: napi_env, info: napi_callback_info) ->
     let Some(proxy_port) = read_i32(env, argv[3]) else {
         return throw_error(env, "Invalid fetch arguments");
     };
+    let physical_net_id = if argc == 5 {
+        read_i32(env, argv[4]).unwrap_or(0)
+    } else {
+        0
+    };
     if !validate_fetch_args(&url, &ua, &auth, proxy_port) {
         return throw_error(env, "Invalid fetch arguments");
     }
     spawn_async_promise(
         env,
         "FetchText",
-        move || core_ohos::execute_fetch_text(&url, &ua, &auth, proxy_port),
+        move || core_ohos::execute_fetch_text(&url, &ua, &auth, proxy_port, physical_net_id),
         |env, _status, out| make_string(env, &out),
         |env, deferred| {
             let val = make_string(env, "{\"body\":\"\",\"error\":\"fetch worker unavailable\"}");
@@ -1054,81 +1069,6 @@ unsafe extern "C" fn napi_yaml_proxy_item_groups(
     make_string(env, &json)
 }
 
-unsafe extern "C" fn napi_yaml_unescape_double_quoted(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let inner = arg_string(env, argc, &argv, 0);
-    make_string(env, &yaml_merger::unescape_double_quoted(&inner))
-}
-
-unsafe extern "C" fn napi_yaml_has_structured_slots(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let pt = arg_string(env, argc, &argv, 0);
-    make_bool(env, yaml_merger::has_structured_slots(&pt))
-}
-
-unsafe extern "C" fn napi_yaml_is_relay_type(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let pt = arg_string(env, argc, &argv, 0);
-    make_bool(env, yaml_merger::is_relay_type(&pt))
-}
-
-unsafe extern "C" fn napi_yaml_supports_alpn(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let pt = arg_string(env, argc, &argv, 0);
-    make_bool(env, yaml_merger::supports_alpn(&pt))
-}
-
-unsafe extern "C" fn napi_yaml_uses_sni_key(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let pt = arg_string(env, argc, &argv, 0);
-    make_bool(env, yaml_merger::uses_sni_key(&pt))
-}
-
-unsafe extern "C" fn napi_yaml_is_safe_extra_key(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let key = arg_string(env, argc, &argv, 0);
-    make_bool(env, yaml_merger::is_safe_extra_key(&key))
-}
-
-unsafe extern "C" fn napi_yaml_parse_extra_opts(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let extra = arg_string(env, argc, &argv, 0);
-    let out = yaml_merger::parse_extra_opts(&extra);
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_yaml_dialer_proxy_target(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let proxy_json = arg_string(env, argc, &argv, 0);
-    let p: MergedProxy = serde_json::from_str(&proxy_json).unwrap_or_default();
-    make_string(env, &yaml_merger::dialer_proxy_target(&p))
-}
-
 unsafe extern "C" fn napi_yaml_parse_proxy_item(
     env: napi_env,
     info: napi_callback_info,
@@ -1142,34 +1082,6 @@ unsafe extern "C" fn napi_yaml_parse_proxy_item(
         Err(YamlError::Merge(msg)) => json!({ "ok": false, "kind": "input", "message": msg }),
     };
     make_string(env, &payload.to_string())
-}
-
-unsafe extern "C" fn napi_yaml_normalize_bandwidth(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let val = arg_string(env, argc, &argv, 0);
-    make_string(env, &yaml_merger::normalize_bandwidth(&val))
-}
-
-unsafe extern "C" fn napi_yaml_normalize_alpn_list(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let val = arg_string(env, argc, &argv, 0);
-    make_string(env, &yaml_merger::normalize_alpn_list(&val))
-}
-
-unsafe extern "C" fn napi_yaml_identity_fingerprint(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let proxy_json = arg_string(env, argc, &argv, 0);
-    let p: MergedProxy = serde_json::from_str(&proxy_json).unwrap_or_default();
-    make_string(env, &yaml_merger::identity_fingerprint(&p))
 }
 
 unsafe extern "C" fn napi_yaml_to_yaml(env: napi_env, info: napi_callback_info) -> napi_value {
@@ -1268,101 +1180,6 @@ unsafe extern "C" fn napi_clash_normalize_rule_line(
     make_string(env, &clash_config_generator::normalize_rule_line(&rule))
 }
 
-unsafe extern "C" fn napi_clash_parse_provider_blocks(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let lines_json = arg_string(env, argc, &argv, 0);
-    let lines: Vec<String> = serde_json::from_str(&lines_json).unwrap_or_default();
-    let out = clash_config_generator::parse_provider_blocks(&lines);
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_clash_provider_block_key_names(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let lines_json = arg_string(env, argc, &argv, 0);
-    let lines: Vec<String> = serde_json::from_str(&lines_json).unwrap_or_default();
-    let out = clash_config_generator::provider_block_key_names(&lines);
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_clash_normalize_provider_block(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let raw_json = arg_string(env, argc, &argv, 0);
-    let raw_lines: Vec<String> = serde_json::from_str(&raw_json).unwrap_or_default();
-    let out = clash_config_generator::normalize_provider_block(&raw_lines);
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_clash_split_key_value(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let text = arg_string(env, argc, &argv, 0);
-    let out = clash_config_generator::split_key_value(&text);
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_clash_split_top_level_blocks(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let lines_json = arg_string(env, argc, &argv, 0);
-    let lines: Vec<String> = serde_json::from_str(&lines_json).unwrap_or_default();
-    let out = clash_config_generator::split_top_level_blocks(&lines);
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_clash_strip_top_level_blocks(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<2>(env, info);
-    let lines_json = arg_string(env, argc, &argv, 0);
-    let keys_json = arg_string(env, argc, &argv, 1);
-    let lines: Vec<String> = serde_json::from_str(&lines_json).unwrap_or_default();
-    let keys: Vec<String> = serde_json::from_str(&keys_json).unwrap_or_default();
-    let out = clash_config_generator::strip_top_level_blocks(&lines, &keys);
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_clash_normalize_override_booleans(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let lines_json = arg_string(env, argc, &argv, 0);
-    let lines: Vec<String> = serde_json::from_str(&lines_json).unwrap_or_default();
-    let out = clash_config_generator::normalize_override_booleans(&lines);
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_clash_proxy_group_key(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let group_json = arg_string(env, argc, &argv, 0);
-    let group: ProxyGroupDto = serde_json::from_str(&group_json).unwrap_or_default();
-    make_string(env, &clash_config_generator::proxy_group_key(&group))
-}
-
 unsafe extern "C" fn napi_clash_safe_group_url(
     env: napi_env,
     info: napi_callback_info,
@@ -1383,41 +1200,6 @@ unsafe extern "C" fn napi_clash_clamp_group_interval(
         0
     };
     make_i32(env, clash_config_generator::clamp_group_interval(sec))
-}
-
-unsafe extern "C" fn napi_clash_parse_proxy_group_selections(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let raw = arg_string(env, argc, &argv, 0);
-    let out = clash_config_generator::parse_proxy_group_selections(&raw);
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_clash_uses_name(env: napi_env, info: napi_callback_info) -> napi_value {
-    let (argc, argv) = get_args::<3>(env, info);
-    let nodes_json = arg_string(env, argc, &argv, 0);
-    let groups_json = arg_string(env, argc, &argv, 1);
-    let name = arg_string(env, argc, &argv, 2);
-    let nodes: Vec<ProxyNodeDto> = serde_json::from_str(&nodes_json).unwrap_or_default();
-    let groups: Vec<ProxyGroupDto> = serde_json::from_str(&groups_json).unwrap_or_default();
-    make_bool(env, clash_config_generator::uses_name(&nodes, &groups, &name))
-}
-
-unsafe extern "C" fn napi_clash_plan_proxy_groups(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<2>(env, info);
-    let groups_json = arg_string(env, argc, &argv, 0);
-    let nodes_json = arg_string(env, argc, &argv, 1);
-    let groups: Vec<ProxyGroupDto> = serde_json::from_str(&groups_json).unwrap_or_default();
-    let nodes: Vec<ProxyNodeDto> = serde_json::from_str(&nodes_json).unwrap_or_default();
-    let out = clash_config_generator::plan_proxy_groups(&groups, &nodes);
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
-    make_string(env, &json)
 }
 
 unsafe extern "C" fn napi_clash_normalize_custom_rules(
@@ -1455,40 +1237,6 @@ unsafe extern "C" fn napi_clash_debug_domain_match(
     make_string(env, &clash_config_generator::debug_domain_match(&domain, &rules))
 }
 
-unsafe extern "C" fn napi_clash_drop_reason_for(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let node_json = arg_string(env, argc, &argv, 0);
-    let node: ProxyNodeDto = serde_json::from_str(&node_json).unwrap_or_default();
-    make_string(env, clash_config_generator::drop_reason_for(&node))
-}
-
-unsafe extern "C" fn napi_clash_count_dropped_nodes(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let nodes_json = arg_string(env, argc, &argv, 0);
-    let nodes: Vec<ProxyNodeDto> = serde_json::from_str(&nodes_json).unwrap_or_default();
-    let out = clash_config_generator::count_dropped_nodes(&nodes);
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_clash_ensure_unique_proxy_names(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let nodes_json = arg_string(env, argc, &argv, 0);
-    let mut nodes: Vec<ProxyNodeDto> = serde_json::from_str(&nodes_json).unwrap_or_default();
-    let renamed = clash_config_generator::ensure_unique_proxy_names(&mut nodes);
-    let payload = json!({ "renamed": renamed, "nodes": nodes });
-    make_string(env, &payload.to_string())
-}
-
 unsafe extern "C" fn napi_clash_proxy_yaml_line(
     env: napi_env,
     info: napi_callback_info,
@@ -1497,56 +1245,6 @@ unsafe extern "C" fn napi_clash_proxy_yaml_line(
     let node_json = arg_string(env, argc, &argv, 0);
     let node: ProxyNodeDto = serde_json::from_str(&node_json).unwrap_or_default();
     make_string(env, &clash_config_generator::proxy_yaml_line(&node))
-}
-
-unsafe extern "C" fn napi_clash_normalize_nameservers(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let values_json = arg_string(env, argc, &argv, 0);
-    let values: Vec<String> = serde_json::from_str(&values_json).unwrap_or_default();
-    let out = clash_config_generator::normalize_nameservers(&values);
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_clash_normalize_nameserver(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let raw = arg_string(env, argc, &argv, 0);
-    make_string(env, &clash_config_generator::normalize_nameserver(&raw))
-}
-
-unsafe extern "C" fn napi_clash_normalize_dns_upstreams(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<2>(env, info);
-    let upstreams_json = arg_string(env, argc, &argv, 0);
-    let nodes_json = arg_string(env, argc, &argv, 1);
-    let upstreams: Vec<SubDnsUpstreamDto> =
-        serde_json::from_str(&upstreams_json).unwrap_or_default();
-    let nodes: Vec<ProxyNodeDto> = serde_json::from_str(&nodes_json).unwrap_or_default();
-    let out = clash_config_generator::normalize_dns_upstreams(&upstreams, &nodes);
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_clash_normalize_dns_policies(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<2>(env, info);
-    let pairs_json = arg_string(env, argc, &argv, 0);
-    let nodes_json = arg_string(env, argc, &argv, 1);
-    let pairs: Vec<[String; 2]> = serde_json::from_str(&pairs_json).unwrap_or_default();
-    let nodes: Vec<ProxyNodeDto> = serde_json::from_str(&nodes_json).unwrap_or_default();
-    let out = clash_config_generator::normalize_dns_policies(&pairs, &nodes);
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
-    make_string(env, &json)
 }
 
 unsafe extern "C" fn napi_clash_escape_yaml(
@@ -1574,15 +1272,6 @@ unsafe extern "C" fn napi_clash_sanitize_control_chars(
     let (argc, argv) = get_args::<1>(env, info);
     let val = arg_string(env, argc, &argv, 0);
     make_string(env, &clash_config_generator::sanitize_control_chars(&val))
-}
-
-unsafe extern "C" fn napi_clash_required_ports(
-    env: napi_env,
-    _info: napi_callback_info,
-) -> napi_value {
-    let out = clash_config_generator::required_ports();
-    let json = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
-    make_string(env, &json)
 }
 
 unsafe extern "C" fn napi_sample_process_pss(
@@ -1680,18 +1369,7 @@ pub unsafe extern "C" fn tunbox_rust_napi_init(env: napi_env, exports: napi_valu
         prop(b"yamlExtractDnsPolicyPairs\0", napi_yaml_extract_dns_policy_pairs),
         prop(b"yamlRemoveSection\0", napi_yaml_remove_section),
         prop(b"yamlProxyItemGroups\0", napi_yaml_proxy_item_groups),
-        prop(b"yamlUnescapeDoubleQuoted\0", napi_yaml_unescape_double_quoted),
-        prop(b"yamlHasStructuredSlots\0", napi_yaml_has_structured_slots),
-        prop(b"yamlIsRelayType\0", napi_yaml_is_relay_type),
-        prop(b"yamlSupportsAlpn\0", napi_yaml_supports_alpn),
-        prop(b"yamlUsesSniKey\0", napi_yaml_uses_sni_key),
-        prop(b"yamlIsSafeExtraKey\0", napi_yaml_is_safe_extra_key),
-        prop(b"yamlParseExtraOpts\0", napi_yaml_parse_extra_opts),
-        prop(b"yamlDialerProxyTarget\0", napi_yaml_dialer_proxy_target),
         prop(b"yamlParseProxyItem\0", napi_yaml_parse_proxy_item),
-        prop(b"yamlNormalizeBandwidth\0", napi_yaml_normalize_bandwidth),
-        prop(b"yamlNormalizeAlpnList\0", napi_yaml_normalize_alpn_list),
-        prop(b"yamlIdentityFingerprint\0", napi_yaml_identity_fingerprint),
         prop(b"yamlToYaml\0", napi_yaml_to_yaml),
         prop(b"yamlMerge\0", napi_yaml_merge),
         prop(b"subConvert\0", napi_sub_convert),
@@ -1700,34 +1378,15 @@ pub unsafe extern "C" fn tunbox_rust_napi_init(env: napi_env, exports: napi_valu
         prop(b"clashGenerate\0", napi_clash_generate),
         prop(b"clashValidateYamlOverride\0", napi_clash_validate_yaml_override),
         prop(b"clashNormalizeRuleLine\0", napi_clash_normalize_rule_line),
-        prop(b"clashParseProviderBlocks\0", napi_clash_parse_provider_blocks),
-        prop(b"clashProviderBlockKeyNames\0", napi_clash_provider_block_key_names),
-        prop(b"clashNormalizeProviderBlock\0", napi_clash_normalize_provider_block),
-        prop(b"clashSplitKeyValue\0", napi_clash_split_key_value),
-        prop(b"clashSplitTopLevelBlocks\0", napi_clash_split_top_level_blocks),
-        prop(b"clashStripTopLevelBlocks\0", napi_clash_strip_top_level_blocks),
-        prop(b"clashNormalizeOverrideBooleans\0", napi_clash_normalize_override_booleans),
-        prop(b"clashProxyGroupKey\0", napi_clash_proxy_group_key),
         prop(b"clashSafeGroupUrl\0", napi_clash_safe_group_url),
         prop(b"clashClampGroupInterval\0", napi_clash_clamp_group_interval),
-        prop(b"clashParseProxyGroupSelections\0", napi_clash_parse_proxy_group_selections),
-        prop(b"clashUsesName\0", napi_clash_uses_name),
-        prop(b"clashPlanProxyGroups\0", napi_clash_plan_proxy_groups),
         prop(b"clashNormalizeCustomRules\0", napi_clash_normalize_custom_rules),
         prop(b"clashValidateCustomRuleDetailed\0", napi_clash_validate_custom_rule_detailed),
         prop(b"clashDebugDomainMatch\0", napi_clash_debug_domain_match),
-        prop(b"clashDropReasonFor\0", napi_clash_drop_reason_for),
-        prop(b"clashCountDroppedNodes\0", napi_clash_count_dropped_nodes),
-        prop(b"clashEnsureUniqueProxyNames\0", napi_clash_ensure_unique_proxy_names),
         prop(b"clashProxyYamlLine\0", napi_clash_proxy_yaml_line),
-        prop(b"clashNormalizeNameservers\0", napi_clash_normalize_nameservers),
-        prop(b"clashNormalizeNameserver\0", napi_clash_normalize_nameserver),
-        prop(b"clashNormalizeDnsUpstreams\0", napi_clash_normalize_dns_upstreams),
-        prop(b"clashNormalizeDnsPolicies\0", napi_clash_normalize_dns_policies),
         prop(b"clashEscapeYaml\0", napi_clash_escape_yaml),
         prop(b"clashSanitizeFileKey\0", napi_clash_sanitize_file_key),
         prop(b"clashSanitizeControlChars\0", napi_clash_sanitize_control_chars),
-        prop(b"clashRequiredPorts\0", napi_clash_required_ports),
     ];
     napi_define_properties(env, exports, desc.len(), desc.as_ptr());
     exports

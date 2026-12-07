@@ -289,6 +289,10 @@ export class ThemeService {
     AppStorage.setOrCreate('theme_mode', mode);
     const revision = (AppStorage.get<number>('theme_revision') ?? 0) + 1;
     AppStorage.setOrCreate('theme_revision', revision);
+    const win = AppStorage.get<window.Window>('main_window');
+    if (win !== undefined) {
+      await ThemeService.syncSystemBars(win);
+    }
     if (ThemeService.store !== null) {
       await ThemeService.store.put(KEY_THEME_MODE, mode);
       await ThemeService.store.flush();
@@ -329,11 +333,18 @@ export class ThemeService {
     const contentColor = dark ? '#F5F7FF' : '#171B2A';
     // 窗口底色与页面同色：这是系统栏那一条的实际来源（栏本身透明），
     // 同时让加载首帧/页面切换的缝隙也不会露出另一层颜色。
-    win.setWindowBackgroundColor(pageBg);
+    // loadContent 前调用时 UIContent 尚未就绪，忽略该次异常并在 loadContent 后重刷。
+    try {
+      win.setWindowBackgroundColor(pageBg);
+    } catch (_e) {
+      // Pre-loadContent calls still apply system bar properties below.
+    }
     await win.setWindowSystemBarProperties({
       statusBarColor: ThemeService.BAR_TRANSPARENT,
+      isStatusBarLightIcon: dark,
       statusBarContentColor: contentColor,
       navigationBarColor: ThemeService.BAR_TRANSPARENT,
+      isNavigationBarLightIcon: dark,
       navigationBarContentColor: contentColor
     });
   }

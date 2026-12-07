@@ -1,6 +1,7 @@
 /** TunBox native Meow session interface. */
 import native from 'libtunbox_core_napi.so';
 import { AppLogger } from '../commons/utils/AppLogger';
+import { PersistentLogStore } from '../commons/services/PersistentLogStore';
 
 const TAG = 'CoreBridge';
 const CORE_LIB = 'libtunbox_core_napi.so';
@@ -8,10 +9,11 @@ const CORE_LIB = 'libtunbox_core_napi.so';
 interface NativeCoreModule {
   setPhysicalNetId(netId: number, dnsJson: string): boolean;
   attachTunFd(fd: number, mtu: number): boolean;
-  startCore(configPath: string, tunFd: number): Promise<boolean>;
+  startCore(configPath: string, tunFd: number): Promise<string>;
   stopCore(): Promise<void>;
   updateNetwork(dnsJson: string, resetFlows: boolean): Promise<boolean>;
-  prepareProfile(text: string): Promise<string>;
+  prepareProfile(text: string, runtimeDocument?: boolean): Promise<string>;
+
   /** mihomo 解析 profile 文件 -> JSON {"config","digest","proxies","proxyGroups","rules","matchRules","error"} */
   getProfileBase(path: string): Promise<string>;
   /** 内核同一 yaml 库解码 -> JSON {"map","error"} */
@@ -24,7 +26,7 @@ interface NativeCoreModule {
   /** FlClash handleGetProfileOutbounds 移植 -> JSON {"proxies","proxy-groups","error"} */
   getProfileOutbounds(path: string): Promise<string>;
   /** 内核侧 utls 取回（浏览器级 TLS 指纹），返回 JSON {"body","error"} */
-  fetchText(url: string, userAgent: string, authHeader: string, proxyPort: number): Promise<string>;
+  fetchText(url: string, userAgent: string, authHeader: string, proxyPort: number, physicalNetId?: number): Promise<string>;
   isCoreAlive(): boolean;
   coreVersion(): string;
   lastError(): string;
@@ -75,8 +77,8 @@ export class CoreBridgeImpl {
   private tunFd: number = -1;
 
 
-  async prepareProfile(text: string): Promise<string> {
-    const result = await nativeModule.prepareProfile(text);
+  async prepareProfile(text: string, runtimeDocument: boolean = false): Promise<string> {
+    const result = await nativeModule.prepareProfile(text, runtimeDocument);
     if (result.length === 0) {
       throw new Error('内核订阅校验器不可用');
     }
@@ -204,8 +206,8 @@ export class CoreBridgeImpl {
     return map as Record<string, Object>;
   }
 
-  async fetchText(url: string, userAgent: string, authHeader: string, proxyPort: number = 0): Promise<CoreFetchResult> {
-    const raw = await nativeModule.fetchText(url, userAgent, authHeader, proxyPort);
+  async fetchText(url: string, userAgent: string, authHeader: string, proxyPort: number = 0, physicalNetId: number = 0): Promise<CoreFetchResult> {
+    const raw = await nativeModule.fetchText(url, userAgent, authHeader, proxyPort, physicalNetId);
     if (raw.length === 0) {
       throw new Error('内核取回模块不可用');
     }
@@ -263,9 +265,26 @@ export class CoreBridgeImpl {
     return attached;
   }
 
-  /** The native operation lane cancels any superseded start. */
+  /** Keep the outer boolean contract; log this attempt's native diagnostic before cleanup. */
   async startCore(configPath: string): Promise<boolean> {
-    return this.ensureLoaded() && await nativeModule.startCore(configPath, this.tunFd);
+    if (!this.ensureLoaded()) { return false; }
+    const mode = this.tunFd >= 0 ? 'tunnel' : 'headless';
+    const raw = await nativeModule.startCore(configPath, this.tunFd);
+    let diagnosis: string = 'stage=bridge; reason=native startup result missing or invalid';
+    if (typeof raw === 'string') {
+      try {
+        const result = JSON.parse(raw) as Record<string, Object> | null;
+        if (result !== null && result['ok'] === true) { return true; }
+        if (result !== null && result['ok'] === false && typeof result['diagnostic'] === 'string') {
+          diagnosis = result['diagnostic'] as string;
+        }
+      } catch (_e) { /* never log a malformed native payload */ }
+    }
+    if (diagnosis.length > 0) {
+      AppLogger.error(TAG, `Meow start failed: mode=${mode}; ${diagnosis}`);
+      PersistentLogStore.flush();
+    }
+    return false;
   }
 
   async stopCore(): Promise<void> {

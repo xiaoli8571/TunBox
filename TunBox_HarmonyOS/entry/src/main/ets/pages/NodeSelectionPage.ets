@@ -19,7 +19,7 @@ import { ProxyNode, ProxyNodeType } from '../commons/models/ProxyNode';
 import { ProxyGroup } from '../commons/models/ProxyGroup';
 import { ClashApiService } from '../commons/services/ClashApiService';
 import { ArrayDataSource } from '../commons/utils/ArrayDataSource';
-import { ConnectionOrchestrator, ConnState } from '../commons/services/ConnectionOrchestrator';
+import { ConnectionOrchestrator, ConnState, NodeSwitchOutcome } from '../commons/services/ConnectionOrchestrator';
 import { LatencyChannel, LatencyContext, LatencyPolicy, LatencyProgress, LatencyRecord, LatencyState } from '../commons/services/LatencyState';
 import { BackgroundLatencyService } from '../commons/services/BackgroundLatencyService';
 import { TunBoxLatencyService } from '../commons/tunbox/TunBoxLatencyService';
@@ -1272,11 +1272,11 @@ struct NodeSelectionPage {
     if (this.smartSelecting) { return; }
     this.smartSelecting = true;
     try {
-      const restarted = await this.orchestrator.selectSmartSubscription(
+      const applied = await this.orchestrator.selectSmartSubscription(
         this.filterSubId || ProfileRepository.currentId(), this.subs);
       this.settings = await SettingsService.load();
       this.rebuildRows();
-      promptAction.showToast({ message: restarted ? '已启用本订阅智能选择，代理已重启' : '已选择智能选点，下次连接生效' });
+      promptAction.showToast({ message: applied ? '已启用本订阅智能选择' : '已选择智能选点，下次连接生效' });
     } catch (e) {
       promptAction.showToast({ message: AppLogger.errText(e) });
     } finally { this.smartSelecting = false; }
@@ -1306,13 +1306,15 @@ struct NodeSelectionPage {
       this.latencyTick++;
       const revision = AppStorage.get<number>('node_switch_revision') ?? 0;
       AppStorage.setOrCreate('node_switch_revision', revision + 1);
-      const didRestart = await this.orchestrator.reconnectWithNode(intent, this.subs, 'proxyGroup=' + strategy.name);
-      if (didRestart) {
+      const outcome = await this.orchestrator.applyNodeSelection(intent, this.subs,
+        'proxyGroup=' + strategy.name, parent.name, true);
+      if (outcome === NodeSwitchOutcome.HOT || outcome === NodeSwitchOutcome.RESTARTED) {
         const ipRevision = AppStorage.get<number>('public_ip_revision') ?? 0;
         AppStorage.setOrCreate('public_ip_revision', ipRevision + 1);
       }
-      promptAction.showToast({ message: didRestart
-        ? `已选择 ${strategy.name}，代理已重启` : `已保存 ${strategy.name}` });
+      promptAction.showToast({ message: outcome === NodeSwitchOutcome.HOT
+        ? `已切换到 ${strategy.name}`
+        : (outcome === NodeSwitchOutcome.RESTARTED ? `已选择 ${strategy.name}，代理已重启` : `已保存 ${strategy.name}`) });
     } catch (e) {
       AppLogger.warn(TAG, `select strategy failed: ${AppLogger.errText(e)}`);
       promptAction.showToast({ message: '切换策略失败，请重试' });
@@ -1342,25 +1344,27 @@ struct NodeSelectionPage {
       s.preferredNodeNamesBySubscription = AppSettings.rememberPreferredNodeName(
         s.preferredNodeNamesBySubscription, node.subscriptionId, node.name);
     });
-    // 节点切换始终执行完整重连。Mihomo controller 返回 2xx 只能证明请求被接受，
-    // 不能证明现有连接已迁移到新节点；此前因此错误提示“未重建隧道”，但流量仍走旧节点。
+    // 同订阅已连接时优先走热切换（PUT /proxies + 清理旧连接，不拆隧道、不重载规则）；
+    // 跨订阅或热切换未能确认时由 applyNodeSelection 自动回退完整重连。
     const nodeRevision = AppStorage.get<number>('node_switch_revision') ?? 0;
     AppStorage.setOrCreate('node_switch_revision', nodeRevision + 1);
-    let didRestart: boolean = false;
+    let outcome: NodeSwitchOutcome = NodeSwitchOutcome.DEFERRED;
     try {
-      didRestart = await this.orchestrator.reconnectWithNode(node, this.subs, 'preferredNode=' + node.id);
+      outcome = await this.orchestrator.applyNodeSelection(node, this.subs, 'preferredNode=' + node.id);
     } catch (e) {
       AppLogger.warn(TAG, `reconnect after node pick failed: ${AppLogger.errText(e)}`);
       promptAction.showToast({ message: '已保存选择，但代理重启失败，请重试' });
       return;
     }
-    // 通知仍驻留在导航栈中的主页：重连完成后重新查询出口公网 IP，不能继续显示旧 @State 缓存。
-    if (didRestart) {
+    // 通知仍驻留在导航栈中的主页：切换完成后重新查询出口公网 IP，不能继续显示旧 @State 缓存。
+    if (outcome === NodeSwitchOutcome.HOT || outcome === NodeSwitchOutcome.RESTARTED) {
       const revision = AppStorage.get<number>('public_ip_revision') ?? 0;
       AppStorage.setOrCreate('public_ip_revision', revision + 1);
     }
     promptAction.showToast({
-      message: didRestart ? `已选择 ${node.name}，代理已重启` : `已选择 ${node.name}，下次连接生效`
+      message: outcome === NodeSwitchOutcome.HOT
+        ? `已切换到 ${node.name}`
+        : (outcome === NodeSwitchOutcome.RESTARTED ? `已选择 ${node.name}，代理已重启` : `已选择 ${node.name}，下次连接生效`)
     });
   }
 

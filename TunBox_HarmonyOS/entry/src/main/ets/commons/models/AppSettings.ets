@@ -59,7 +59,6 @@ export class CustomRuleSet {
 export class AppSettingsJson {
   themeMode: number = 0;
   floatingQuickLaunchEnabled: boolean = false;
-  autoConnectOnBoot: boolean = true;
   bypassDomesticApps: boolean = true;
   excludedApps: string[] = [];
   includedApps: string[] = [];
@@ -114,8 +113,6 @@ export class AppSettingsJson {
   /** 各订阅代理组当前策略选择（JSON 对象：稳定组键 -> 成员名）；旧配置缺失时为空串。 */
   proxyGroupSelections: string = '';
   // ── 第二阶段新增（旧版本配置缺这些字段时由 fromJson 取默认值） ──
-  /** 网络类型变化时是否自动重连 */
-  autoReconnectOnNetworkChange: boolean = true;
   /** 是否启用连续失败自动切换节点 */
   failoverEnabled: boolean = true;
   /** 触发切换的连续失败阈值（1..10） */
@@ -124,8 +121,6 @@ export class AppSettingsJson {
   failoverCooldownSec: number = 60;
   /** 自动选点模式：'manual'（默认，用户固定） / 'auto'（按评分自动选点） */
   autoSelectMode: string = 'manual';
-  /** 一次性试用标记：1 = 已完成 2026-11-27 智能选路试用迁移，之后不再覆盖用户选择 */
-  smartTrial: number = 0;
   /** 是否启用链路自检与有限自动修复 */
   healthCheckEnabled: boolean = true;
   /** 自检后最多执行的修复步数（0..3） */
@@ -180,12 +175,6 @@ export class AppSettingsJson {
    * 出问题可一键关回 false（设置页「订阅原文交给内核解析」）。
    */
   useRawProviderConfig: boolean = false;
-  /**
-   * 「provider 已切回默认关」的一次性迁移标记（providerOffV6，2026-10-22 21:50）。
-   * 默认开的那一版在真机上出现「配置里 proxies: [] + provider 载不出节点」，
-   * 靠这个标记把存量配置强制关回一次，之后尊重用户在设置页的开关。
-   */
-  providerOffV6: boolean = true;
   /** 内核 smart 组 policy-priority（见 AppSettings.smartPolicyPriority）；旧配置缺失时为空串。 */
   smartPolicyPriority: string = '';
   /**
@@ -271,7 +260,6 @@ export class AppSettings {
   themeMode: number = 0; // 0=system, 1=dark, 2=light
   /** 是否在主页面底栏右侧显示快捷连接按钮 */
   floatingQuickLaunchEnabled: boolean = false;
-  autoConnectOnBoot: boolean = true;
   bypassDomesticApps: boolean = true;
   excludedApps: string[] = [];
   /** 两份名单独立保留，只有 appRoutingMode 选中的一份参与运行。 */
@@ -336,8 +324,6 @@ export class AppSettings {
   nodeSortSnapshot: string = '';
 
   // ── 第二阶段新增设置 ────────────────────────────────────────────────
-  /** 网络类型变化（含 none→有网恢复）时，若用户意图为已连接则自动退避重连。默认 true */
-  autoReconnectOnNetworkChange: boolean = true;
   /** 是否启用「连续失败→自动切换节点」。默认 true */
   failoverEnabled: boolean = true;
   /** 触发自动切换的连续失败阈值，范围 1..10，默认 3 */
@@ -346,8 +332,6 @@ export class AppSettings {
   failoverCooldownSec: number = 60;
   /** 自动选点模式：'manual'（默认，维持用户固定节点）/ 'auto'（按 SmartSelector 评分自动选点并允许切换） */
   autoSelectMode: string = 'manual';
-  /** 一次性试用标记：1 = 已完成 2026-11-27 智能选路试用迁移 */
-  smartTrial: number = 0;
   /** 是否启用链路自检与有限自动修复。默认 true */
   healthCheckEnabled: boolean = true;
   /** 自检后最多执行的修复步数，范围 0..3，默认 2 */
@@ -379,8 +363,6 @@ export class AppSettings {
    * 开关仍在设置页（「订阅原文交给内核解析」），供 verify 通过后再逐台打开验证。
    */
   useRawProviderConfig: boolean = false;
-  /** 一次性迁移标记：provider 默认值已切回 false（providerOffV6，见 fromJson） */
-  providerOffV6: boolean = true;
   /** 各订阅代理组当前策略选择（JSON 对象：稳定组键 -> 成员名）。 */
   proxyGroupSelections: string = '';
   /**
@@ -422,7 +404,6 @@ export class AppSettings {
     const j = new AppSettingsJson();
     j.themeMode = this.themeMode;
     j.floatingQuickLaunchEnabled = this.floatingQuickLaunchEnabled;
-    j.autoConnectOnBoot = this.autoConnectOnBoot;
     j.bypassDomesticApps = this.bypassDomesticApps;
     j.excludedApps = this.excludedApps;
     j.includedApps = this.includedApps;
@@ -447,12 +428,10 @@ export class AppSettings {
     j.nodeListSortMode = this.nodeListSortMode;
     j.nodeSortSnapshot = this.nodeSortSnapshot;
     j.proxyGroupSelections = this.proxyGroupSelections;
-    j.autoReconnectOnNetworkChange = this.autoReconnectOnNetworkChange;
     j.failoverEnabled = this.failoverEnabled;
     j.failoverFailureThreshold = this.failoverFailureThreshold;
     j.failoverCooldownSec = this.failoverCooldownSec;
     j.autoSelectMode = this.autoSelectMode;
-    j.smartTrial = this.smartTrial;
     j.healthCheckEnabled = this.healthCheckEnabled;
     j.healthRepairMaxSteps = this.healthRepairMaxSteps;
     j.allowInsecureSubscriptionHttp = this.allowInsecureSubscriptionHttp;
@@ -462,7 +441,6 @@ export class AppSettings {
     j.customRuleSets = this.customRuleSets;
     j.yamlOverride = this.yamlOverride;
     j.useRawProviderConfig = this.useRawProviderConfig;
-    j.providerOffV6 = this.providerOffV6;
     j.smartPolicyPriority = this.smartPolicyPriority;
     j.sniffingEnabled = this.sniffingEnabled;
     j.coreLogLevel = this.coreLogLevel;
@@ -599,7 +577,6 @@ export class AppSettings {
     const s = new AppSettings();
     s.themeMode = j.themeMode === 1 || j.themeMode === 2 ? j.themeMode : 0;
     s.floatingQuickLaunchEnabled = j.floatingQuickLaunchEnabled === true;
-    s.autoConnectOnBoot = typeof j.autoConnectOnBoot === 'boolean' ? j.autoConnectOnBoot : true;
     s.bypassDomesticApps = typeof j.bypassDomesticApps === 'boolean' ? j.bypassDomesticApps : true;
     // 不能 filter 无效项：丢掉仅代理名单会扩大接管，丢掉绕过名单会改变用户边界。
     s.excludedApps = Array.isArray(j.excludedApps) ? AppRoutingPolicy.normalizePackages(j.excludedApps)
@@ -673,21 +650,10 @@ export class AppSettings {
     s.nodeSortSnapshot = typeof j.nodeSortSnapshot === 'string' ? j.nodeSortSnapshot : '';
     s.proxyGroupSelections = typeof j.proxyGroupSelections === 'string' ? j.proxyGroupSelections : '';
     // 旧版本配置缺字段 → 取默认值；非法值 → 回落/夹取（加载不炸、保存幂等）
-    s.autoReconnectOnNetworkChange = typeof j.autoReconnectOnNetworkChange === 'boolean'
-      ? j.autoReconnectOnNetworkChange : true;
     s.failoverEnabled = typeof j.failoverEnabled === 'boolean' ? j.failoverEnabled : true;
     s.failoverFailureThreshold = clampInt(j.failoverFailureThreshold, 3, 1, 10);
     s.failoverCooldownSec = clampInt(j.failoverCooldownSec, 60, 0, 3600);
     s.autoSelectMode = AutoSelectModes.normalize(j.autoSelectMode);
-    // ── 2026-11-27 智能选路试用（一次性迁移，可随时回退）────────────────
-    // 首次加载这一版设置时：自动选点交给内核 smart 组（按站点、真实流量、零重连），
-    // 同时关闭应用层「连续失败→换节点」，避免两套选点互相打。
-    // 标记落盘后不再覆盖用户选择：手动点节点会把 autoSelectMode 改回 manual。
-    if (j.smartTrial !== 1) {
-      s.autoSelectMode = AutoSelectModes.AUTO;
-      s.failoverEnabled = false;
-    }
-    s.smartTrial = 1;
     s.healthCheckEnabled = typeof j.healthCheckEnabled === 'boolean' ? j.healthCheckEnabled : true;
     s.healthRepairMaxSteps = clampInt(j.healthRepairMaxSteps, 2, 0, 3);
     // 明文订阅默认拒绝：字段缺失（用户从未设置过）→ false，只认显式 true。
@@ -711,12 +677,6 @@ export class AppSettings {
       ? j.yamlOverride.slice(0, ImportFilePolicy.YAML_OVERRIDE_MAX_CHARS) : '';
     // 订阅原文交给内核解析（provider 双轨）：缺字段/脏值回落 **false**（默认关 = 全内联）
     s.useRawProviderConfig = typeof j.useRawProviderConfig === 'boolean' ? j.useRawProviderConfig : false;
-    // 一次性迁移（2026-10-22 21:50）：默认开的那一版在真机上出现「proxies: [] + provider 空」
-    // ⇒ 存量配置统一强制关回一次并写新标记；此后尊重用户在设置页的开关。
-    if (j.providerOffV6 !== true) {
-      s.useRawProviderConfig = false;
-      s.providerOffV6 = true;
-    }
     // policy-priority：缺字段/非字符串回落空串（=不生成该键，行为与旧版一致）。
     // 长度上限防止脏配置把生成的 YAML 撑爆；合法性（pattern:factor）交给内核判定，
     // 内核遇到非法规则只告警跳过，不会启动失败。

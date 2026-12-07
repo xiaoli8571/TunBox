@@ -69,7 +69,7 @@ const CLEARANCE_FLOOR: number = 112;
  * 扣掉这一半，标题上沿就贴到状态栏下沿 8vp 处，不再空一条。
  * 上限：不得超过行内留白，否则标题会顶进状态栏。
  */
-const TOP_TRIM: number = 12;
+const TOP_TRIM: number = 0;
 /** 量到的 vp 与整屏 vp 差多少以内算「没避让」（像素取整误差，2vp 足够） */
 const AVOID_EPSILON: number = 2;
 
@@ -86,6 +86,7 @@ export class SafeArea {
   static readonly KEY_SCREEN_VP: string = 'tb_screen_vp';
 
   private static density: number = 3;
+  private static windowHeightPx: number = 0;
   private static calibrated: boolean = false;
   private static lastBoxHeightVp: number = 0;
   private static listening: boolean = false;
@@ -129,6 +130,14 @@ export class SafeArea {
     } catch (e) {
       AppLogger.warn(TAG, `display probe failed: ${AppLogger.errText(e)}`);
     }
+    try {
+      const props: window.WindowProperties = win.getWindowProperties();
+      if (props.windowRect.height > 0) {
+        SafeArea.windowHeightPx = props.windowRect.height;
+      }
+    } catch (_e) {
+      // Fallback to display height in calibrate() when window properties are unavailable.
+    }
     let topPx: number = 0;
     let bottomPx: number = 0;
     try {
@@ -165,11 +174,15 @@ export class SafeArea {
       return;
     }
     let screenVp: number = 0;
-    try {
-      const d = display.getDefaultDisplaySync();
-      screenVp = SafeArea.px2vp(d.height);
-    } catch (e) {
-      return;
+    if (SafeArea.windowHeightPx > 0) {
+      screenVp = SafeArea.px2vp(SafeArea.windowHeightPx);
+    } else {
+      try {
+        const d = display.getDefaultDisplaySync();
+        screenVp = SafeArea.px2vp(d.height);
+      } catch (e) {
+        return;
+      }
     }
     if (screenVp <= 0) {
       return;

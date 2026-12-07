@@ -31,7 +31,7 @@
  * DNS 来源开关 → 用户按键覆盖 → system DNS → 鸿蒙 IPv6 地址池兼容约束。
  * TunBox 的可选 Smart 增强在同一 map 上执行，仅在当前订阅明确选中 AUTO 且模型就绪时启用。
  */
-import { coreBridge } from '../../core/CoreBridge';
+import lazy { coreBridge } from '../../core/CoreBridge';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { tunboxUserAgent } from '../services/SubscriptionFetchPolicy';
 import { AppLogger } from '../utils/AppLogger';
@@ -72,6 +72,8 @@ export class TunBoxProfileInput {
   profileYaml: string = '';
   /** profile 目录（provider 缓存根：`<profilesDir>/providers/<id>/<type>/<md5>`）。 */
   profilesDir: string = '';
+  /** App-owned loopback DNS socket; ignore per-profile public listener binds. */
+  dnsPort: number = 0;
   /** 生成器 overlay（本仓 patchClashConfig 等价物；仅取运行期键）。 */
   overlayYaml: string = '';
   /** 每 profile 覆盖层（effectiveOverride：per-profile > 全局；空串 = 无）。 */
@@ -83,6 +85,7 @@ export class TunBoxProfileInput {
   tunEnabled: boolean = true;
   /** 鸿蒙双栈开关（默认 false）；fake IPv6 池必须与 VPN on-link /64 同源。 */
   ipv6Enabled: boolean = false;
+  sniffingEnabled: boolean = true;
   /** TUN mtu（与 VpnExtensionAbility 同源）。 */
   mtu: number = 0;
   useSmart: boolean = false;
@@ -121,6 +124,8 @@ export class TunBoxProfileResult {
   applied: string = '';
   /** 收容了 path 的 provider 数（proxy + rule）。 */
   confinedProviders: number = 0;
+  /** 本次构建里尚未命中本地缓存、启动时需联网拉取的远端 provider 数。 */
+  uncachedProviders: number = 0;
   /** 测速核里被换成空 inline 的规则集数（见 TunBoxProfileInput.skipUncachedRuleProviders）。 */
   offlineRuleProviders: number = 0;
   /** legacy→新 provider 缓存迁移（旧 URL-only MD5 → name@url MD5；build best-effort 改名）。 */
@@ -469,7 +474,7 @@ export class TunBoxProfileBuilder {
         dns['proxy-server-nameserver'] = bootstrap;
       }
       // 裸 IP 的 DoT 不需再引导解析；显式组名不受规则、直连、全局模式影响。
-      dns['nameserver'] = [`tls://1.1.1.1:853#${name}`];
+      dns['nameserver'] = [TunBoxProfileBuilder.protectedDnsUpstream(name)];
       raw['dns'] = dns;
       const tun = mapOf(raw['tun']);
       if (tun === null) { throw new Error('DNS 防泄露要求配置启用 TUN 接管'); }
@@ -488,6 +493,10 @@ export class TunBoxProfileBuilder {
     return name;
   }
 
+  private static protectedDnsUpstream(groupName: string): string {
+    return `tls://1.1.1.1:853?proxy=${encodeURIComponent(groupName)}`;
+  }
+
   /** 恢复会话时从已应用的配置认定保护组，不另存运行模式标记。 */
   static leakProtectionGroup(raw: Record<string, Object>): string {
     const groups = Array.isArray(raw['proxy-groups']) ? raw['proxy-groups'] as Object[] : [];
@@ -501,7 +510,8 @@ export class TunBoxProfileBuilder {
       const rules = stringListOf(raw['rules']);
       const dns = mapOf(raw['dns']);
       if ((rules[0] === `${WEBRTC_STUN_UDP},${name}` && rules[1] === `${WEBRTC_STUN_UDP},REJECT`)
-        || (dns !== null && stringListOf(dns['nameserver'])[0] === `tls://1.1.1.1:853#${name}`)) {
+        || (dns !== null && (stringListOf(dns['nameserver'])[0] === TunBoxProfileBuilder.protectedDnsUpstream(name)
+          || stringListOf(dns['nameserver'])[0] === `tls://1.1.1.1:853#${name}`))) {
         return name;
       }
     }
@@ -599,7 +609,10 @@ export class TunBoxProfileBuilder {
     const providers = mapOf(raw['proxy-providers']);
     const providerNames = providers === null ? [] : Object.keys(providers);
     if (candidates.length < 2 && providerNames.length === 0) {
-      result.error = '本订阅没有足够的智能选点候选节点';
+      // 单个有效节点不需要智能选点，仍沿用订阅原有的代理组与规则。
+      if (candidates.length === 0) {
+        result.error = '本订阅没有足够的智能选点候选节点';
+      }
       return;
     }
     const groups: Object[] = Array.isArray(raw['proxy-groups']) ? raw['proxy-groups'] as Object[] : [];
@@ -806,6 +819,12 @@ export class TunBoxProfileBuilder {
     if (raw['tcp-concurrent'] === undefined || raw['tcp-concurrent'] === null) {
       raw['tcp-concurrent'] = true;
     }
+    // meow-rs Issue #1062 将未声明 strict 时的 rules 准入改为了默认严格模式，
+    // 导致机场订阅中常见的非 ASCII 域名等规则直接阻断启动或热重载；
+    // 除非订阅或用户覆盖层显式声明 strict，否则默认按宽容模式加载。
+    if (raw['strict'] === undefined || raw['strict'] === null) {
+      raw['strict'] = false;
+    }
     raw['geo-auto-update'] = false;
     raw['geo-update-interval'] = 24;
 
@@ -840,10 +859,13 @@ export class TunBoxProfileBuilder {
     const rawSniffer = mapOf(raw['sniffer']);
     const overlaySniffer = mapOf(overlay['sniffer']);
     const overridesSniffer = overrides !== null ? mapOf(overrides['sniffer']) : null;
-    if (overlaySniffer !== null || overridesSniffer !== null) {
+    if (overlaySniffer !== null || overridesSniffer !== null || (!input.sniffingEnabled && rawSniffer !== null)) {
       const sniffer: Record<string, Object> = {};
       if (rawSniffer !== null) {
         TunBoxProfileBuilder.setAll(sniffer, rawSniffer);
+        if (!input.sniffingEnabled && overlaySniffer === null) {
+          sniffer['enable'] = false;
+        }
       }
       if (overlaySniffer !== null) {
         TunBoxProfileBuilder.mergeSnifferOverride(sniffer, overlaySniffer);
@@ -888,6 +910,7 @@ export class TunBoxProfileBuilder {
     //     换成同名空 inline —— 内核不为它联网，测速不必先等规则集下载（每个最多 20s）。
     //     只动 rule-providers；proxy-providers 是节点来源，必须照常加载。
     let confined = 0;
+    let uncached = 0;
     let offlineRules = 0;
     const providerSections: string[][] = [['proxy-providers', 'proxies'], ['rule-providers', 'rules']];
     for (const pair of providerSections) {
@@ -907,17 +930,39 @@ export class TunBoxProfileBuilder {
         }
         const url = provider['url'];
         const hasUrl = typeof url === 'string' && url.length > 0;
+        const headers = mapOf(provider['header']);
+        const hasCustomHeaders = headers !== null && Object.keys(headers).length > 0;
+        const sharedRuleCache = section === 'rule-providers'
+          && provider['type'] === 'http' && hasUrl && !hasCustomHeaders;
         const key = hasUrl ? `${name}@${url}` : `${section}/${name}`;
-        const cachePath = `${input.profilesDir}/providers/${input.profileId}/${type}/${md5Hex(key)}`;
-        const legacyPath = hasUrl
+        const perProfilePath = `${input.profilesDir}/providers/${input.profileId}/${type}/${md5Hex(key)}`;
+        const legacyUrlPath = hasUrl
           ? `${input.profilesDir}/providers/${input.profileId}/${type}/${md5Hex(url as string)}` : '';
+        const cachePath = sharedRuleCache
+          ? `${input.profilesDir}/providers/shared/rules/${md5Hex(url as string)}`
+          : perProfilePath;
+        const migrationSources: string[] = [];
+        if (sharedRuleCache) {
+          migrationSources.push(perProfilePath);
+          if (legacyUrlPath.length > 0 && legacyUrlPath !== perProfilePath) {
+            migrationSources.push(legacyUrlPath);
+          }
+        } else if (hasUrl && legacyUrlPath.length > 0 && legacyUrlPath !== cachePath) {
+          migrationSources.push(legacyUrlPath);
+        }
+        let hasCache = TunBoxProfileBuilder.fileExists(cachePath);
+        if (!hasCache) {
+          for (const source of migrationSources) {
+            if (TunBoxProfileBuilder.fileExists(source)) {
+              hasCache = true;
+              break;
+            }
+          }
+        }
         // behavior 不是字符串的条目不碰：内核本来就会拒它，报错要保持是内核的原话。
         const behavior = provider['behavior'];
         if (input.skipUncachedRuleProviders && section === 'rule-providers'
-          && provider['type'] === 'http' && typeof behavior === 'string'
-          && !TunBoxProfileBuilder.fileExists(cachePath)
-          // 旧路径上有缓存也算有：build() 随后会把它改名到新路径
-          && !(legacyPath.length > 0 && TunBoxProfileBuilder.fileExists(legacyPath))) {
+          && provider['type'] === 'http' && typeof behavior === 'string' && !hasCache) {
           const placeholder: Record<string, Object> = {};
           const emptyPayload: string[] = [];
           placeholder['type'] = 'inline';
@@ -928,17 +973,21 @@ export class TunBoxProfileBuilder {
           continue;
         }
         provider['path'] = cachePath;
-        if (hasUrl) {
+        for (const source of migrationSources) {
           const migration = new TunBoxProviderMigration();
-          migration.from = legacyPath;
+          migration.from = source;
           migration.to = cachePath;
           out.providerMigrations.push(migration);
         }
         confined += 1;
+        if (provider['type'] === 'http' && hasUrl && !hasCache) {
+          uncached += 1;
+        }
       }
       applied.push(section);
     }
     out.confinedProviders = confined;
+    out.uncachedProviders = uncached;
     out.offlineRuleProviders = offlineRules;
 
     // 3.6 geox-url / global-ua（FlClash task.dart:280-281）：
@@ -1047,6 +1096,9 @@ export class TunBoxProfileBuilder {
       }
       rawDns = withoutPool;
     }
+    // DNS listen is app-owned. Bind only the reserved loopback port for this core;
+    // preserve profile upstreams and all other DNS policy without exposing a socket.
+    if (input.dnsPort > 0) { rawDns['listen'] = `127.0.0.1:${input.dnsPort}`; }
     raw['dns'] = rawDns;
     applied.push('dns');
 

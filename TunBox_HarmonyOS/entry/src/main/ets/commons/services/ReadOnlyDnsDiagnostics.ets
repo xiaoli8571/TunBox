@@ -1,4 +1,4 @@
-/** Display projections for mihomo hub/route/dns.go and tunnel/tunnel.go. */
+/** Display projections for mihomo hub/route/dns.go and meow-tunnel logs. */
 export interface DnsQueryAnswer {
   name: string;
   type: number;
@@ -56,28 +56,56 @@ export class ReadOnlyDnsDiagnostics {
     }
   }
 
-  /** Both logMetadataErr variants contain a destination host:port and literal error separator. */
+  /** Match both legacy Mihomo dial warnings and Meow tunnel TCP/UDP dial errors. */
   static dialFailure(level: string, text: string): DialFailureEvidence | null {
     if (level !== 'warning') { return null; }
-    const matched = /^\[(TCP|UDP)\] dial (.+?) --> (\S+:\d+) error: ([\s\S]+)$/.exec(text.trim());
-    if (matched === null) { return null; }
-    const evidence = new DialFailureEvidence();
-    evidence.network = matched[1];
-    // Keep adapter/rule/source verbatim rather than splitting free-form names and rule payloads.
-    evidence.context = matched[2];
-    evidence.target = matched[3];
-    evidence.detail = matched[4];
-    evidence.symptom = ReadOnlyDnsDiagnostics.explicitSymptom(evidence.detail);
-    return evidence;
+    const line = text.trim();
+    const mihomo = /^\[(TCP|UDP)\] dial (.+?) --> (\S+:\d+) error: ([\s\S]+)$/.exec(line);
+    if (mihomo !== null) {
+      const evidence = new DialFailureEvidence();
+      evidence.network = mihomo[1];
+      // Keep adapter/rule/source verbatim rather than splitting free-form names and rule payloads.
+      evidence.context = mihomo[2];
+      evidence.target = mihomo[3];
+      evidence.detail = mihomo[4];
+      evidence.symptom = ReadOnlyDnsDiagnostics.explicitSymptom(evidence.detail);
+      return evidence;
+    }
+    const meowTcp = /^([A-Za-z0-9]+) (\S+:\d+) dial error using ([^:]+): ([\s\S]+)$/.exec(line);
+    if (meowTcp !== null) {
+      const evidence = new DialFailureEvidence();
+      evidence.network = 'TCP';
+      evidence.context = meowTcp[1] + ' · ' + meowTcp[3].trim();
+      evidence.target = meowTcp[2];
+      evidence.detail = meowTcp[4];
+      evidence.symptom = ReadOnlyDnsDiagnostics.explicitSymptom(evidence.detail);
+      return evidence;
+    }
+    const meowUdp = /^UDP (?:dial|initial write) error for (\S+) -> (\S+:\d+): ([\s\S]+)$/.exec(line);
+    if (meowUdp !== null) {
+      const evidence = new DialFailureEvidence();
+      evidence.network = 'UDP';
+      evidence.context = meowUdp[1];
+      evidence.target = meowUdp[2];
+      evidence.detail = meowUdp[3];
+      evidence.symptom = ReadOnlyDnsDiagnostics.explicitSymptom(evidence.detail);
+      return evidence;
+    }
+    return null;
   }
 
   /** Only literal error evidence; the underlying cause is not established by a dial log. */
   private static explicitSymptom(detail: string): string {
-    if (/(?:^|: )(?:all DNS requests failed(?:$|, first error: )|couldn't find ip$)/.test(detail)) {
+    if (/(?:^|: )(?:all DNS requests failed(?:$|, first error: )|couldn't find ip$|all upstreams failed\b|DNS resolution failed\b|physical DNS\b.*failed|physical DNS returned no addresses)/.test(detail)) {
       return 'DNS 解析失败';
     }
-    if (/(?:^|: )(?:i\/o timeout|context deadline exceeded)$/.test(detail)) { return '超时'; }
-    if (/(?:^|: )connection refused$/.test(detail)) { return '连接被拒绝'; }
+    if (/(?:^|: )(?:i\/o timeout|context deadline exceeded)$/.test(detail)
+      || /(?:^|: )(?:connect |dial )?timed out\b|deadline has elapsed/.test(detail)) {
+      return '超时';
+    }
+    if (/(?:^|: )connection refused$/i.test(detail) || /\bConnection refused\b|\(os error 111\)/.test(detail)) {
+      return '连接被拒绝';
+    }
     return '未识别';
   }
 }

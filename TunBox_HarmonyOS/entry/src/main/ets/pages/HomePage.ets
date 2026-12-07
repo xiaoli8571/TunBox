@@ -15,7 +15,7 @@ import { TunBoxTextColors } from '../theme/TextColors';
 import { TopNavBar } from '../components/TopNavBar';
 import { CelestialPowerOrb } from '../components/CelestialPowerOrb';
 import { SubscriptionSection } from '../components/SubscriptionSection';
-import { TrafficStatsStore } from '../commons/services/TrafficStatsStore';
+import lazy { TrafficStatsStore } from '../commons/services/TrafficStatsStore';
 import { TabLifecycleBridge } from '../commons/utils/TabLifecycleBridge';
 import { ConnectionOrchestrator, ConnState, ProxyModeApply } from '../commons/services/ConnectionOrchestrator';
 import { SubscriptionService } from '../commons/services/SubscriptionService';
@@ -53,11 +53,10 @@ export struct HomePage {
   /** 页面准备阶段也必须可取消，避免订阅/节点查询晚到后重新启动。 */
   private startRequestSeq: number = 0;
   /**
-   * 冷启动节点尚未就绪（订阅 hydrate / 首次刷新还没出节点）。
-   * true 时启动按钮显示「节点加载中…」，用户点了也不能直接连 —— 否则
-   * 立刻点启动会拿空/旧节点表生成配置，最后报「节点选择未生效」。
+   * 仅当存在订阅且节点表仍在刷新/补齐时显示「节点加载中…」；
+   * 初始默认 false，避免全新安装无订阅时首页长时间停留在加载占位态（影响 AGC 启动加载完成时延）。
    */
-  @State nodesLoading: boolean = true;
+  @State nodesLoading: boolean = false;
   /** 用户已在加载中点了启动：节点就绪后自动补一次连接（再点一次取消） */
   private pendingConnectAfterNodes: boolean = false;
   private nodeWatchTimer: number = -1;
@@ -276,9 +275,6 @@ export struct HomePage {
       this.orchestrator.addListener(this.connectionListener);
     }
     await SettingsService.init(ctx);
-    // 数据页流量记账：App 级每秒 tick（不依赖「数据」页是否被打开）
-    await TrafficStatsStore.init(ctx);
-    TrafficStatsStore.startAccounting();
     await this.subs.init(ctx);
     this.settings = await SettingsService.load();
     // 冷启动兜底：把当前订阅上次手动选的节点还原成生效偏好。
@@ -286,11 +282,15 @@ export struct HomePage {
     // 该订阅第一个节点（用户感知为随机选点）。
     await this.subs.restoreRememberedNodeForCurrentProfile();
     this.settings = await SettingsService.load();
-    // 冷启动节点就绪看门狗：未就绪时启动按钮显示「节点加载中…」，
-    // 避免用户秒点启动时拿空/旧节点表去生成配置（报「节点选择未生效」）。
+    this.proxyMode = this.orchestrator.currentProxyMode(this.settings.proxyMode);
+    // 冷启动节点就绪看门狗：仅在已配置订阅但节点表暂空时显示「节点加载中…」。
     this.startNodeReadinessWatch();
     this.applyOrchestratorState();
     this.pageReady = true;
+    // 数据页流量记账不阻塞首页首屏就绪（延后到 pageReady 之后异步初始化）。
+    TrafficStatsStore.init(ctx).then((): void => {
+      TrafficStatsStore.startAccounting();
+    }).catch((): void => {});
     // ── 测速结论恢复：**新真源**（LatencyStore，字段级落盘）────────────
     //
     // 旧形态是「进程内 Map」+「落盘 nodeSortSnapshot」两份源，冷启动时旧快照能把
@@ -459,6 +459,11 @@ export struct HomePage {
       return;
     }
     if (this.hasUsableNodes()) {
+      this.nodesLoading = false;
+      return;
+    }
+    // 全新安装或未配置任何订阅：不存在待加载的节点，立即结束加载态，避免 20s 占位。
+    if (Array.isArray(this.subs.subscriptions) && this.subs.subscriptions.length === 0) {
       this.nodesLoading = false;
       return;
     }
@@ -639,8 +644,16 @@ export struct HomePage {
     this.publicIpRefreshing = true;
     this.publicIpError = '';
     try {
-      const info: PublicIpInfo = await PublicIpService.query(trigger, state === ConnState.CONNECTED,
-        (): boolean => this.pageMounted && seq === this.ipQuerySeq && this.orchestrator.state === state);
+      const node = state === ConnState.CONNECTED ? this.orchestrator.confirmedExitIpv6Node() : '';
+      const config = this.orchestrator.kernelConfigSeq();
+      const revision = this.publicIpRevision;
+      const current = (): boolean => this.pageMounted && seq === this.ipQuerySeq && this.orchestrator.state === state
+        && this.orchestrator.kernelConfigSeq() === config && this.publicIpRevision === revision
+        && (state !== ConnState.CONNECTED || this.orchestrator.confirmedExitIpv6Node() === node);
+      const info: PublicIpInfo = await PublicIpService.query(trigger, state === ConnState.CONNECTED, current,
+        node.length > 0 ? { key: `${config}:${revision}:${node}`,
+          query: (): Promise<string> => this.orchestrator.api.queryExitIpv6(node) } : undefined);
+      if (!current()) { return; }
       if (seq !== this.ipQuerySeq) {
         // 已有更新的一次查询在跑：本结果作废，绝不覆盖（这就是旧版的核心 bug）
         return;
@@ -764,14 +777,16 @@ export struct HomePage {
     }
   }
 
-  /** 代理模式三段分段器：居中紧凑胶囊底槽 + 选中滑片高亮，避免三项在宽屏上零散分布 */
+  /** 代理模式三段分段器：胶囊外容器（#FFFFFF/半透白，内边距 4vp，圆角 999vp）+ 浅蓝高亮选中态 */
   @Builder
   ProxyModeButton(mode: string, label: string) {
     Row() {
       Text(label)
         .fontSize(13)
         .fontWeight(this.proxyMode === mode ? FontWeight.Bold : FontWeight.Medium)
-        .fontColor(this.proxyMode === mode ? TunBoxTextColors.accentBlueFor(this.themeRevision) : TunBoxTextColors.secondaryFor(this.themeRevision))
+        .fontColor(this.proxyMode === mode
+          ? TunBoxTextColors.accentBlueFor(this.themeRevision)
+          : TunBoxTextColors.secondaryFor(this.themeRevision))
         .maxLines(1)
     }
     .layoutWeight(1)
@@ -779,15 +794,12 @@ export struct HomePage {
     .justifyContent(FlexAlign.Center)
     .borderRadius(TunBoxGeometry.pillRadius)
     .backgroundColor(this.proxyMode === mode
-      ? (ThemeService.isDark() ? TunBoxColors.modeChipFillFor(this.themeRevision) : TunBoxColors.surfaceCard(this.themeRevision))
+      ? TunBoxColors.modeChipFillFor(this.themeRevision)
       : Color.Transparent)
     .border({
       width: this.proxyMode === mode && ThemeService.isDark() ? 1 : 0,
       color: this.proxyMode === mode && ThemeService.isDark() ? TunBoxColors.modeChipBorderFor(this.themeRevision) : Color.Transparent
     })
-    .shadow(this.proxyMode === mode && !ThemeService.isDark()
-      ? { radius: 6, color: 'rgba(15, 23, 42, 0.08)', offsetX: 0, offsetY: 1 }
-      : { radius: 0, color: '#00000000', offsetX: 0, offsetY: 0 })
     .animation(TunBoxMotion.stateChange())
     .clickEffect(TunBoxMotion.pressControl())
     .onClick(() => this.applyProxyMode(mode))
@@ -812,7 +824,7 @@ export struct HomePage {
         Scroll() {
           Column() {
             Flex({ direction: this.wideLayout ? FlexDirection.Row : FlexDirection.Column, alignItems: ItemAlign.Start }) {
-              Column({ space: 16 }) {
+              Column({ space: 14 }) {
               // ── 2. 天体轨域启动按钮（2026-10-17 用户按 stitch 设计稿「方案一」重构；
               //       节点名放回按钮内部，副标题/状态胶囊按用户要求删除）──
               // 2026-10-19 用户要求「启动按钮缩小一点，下面整体往上挪一行」：
@@ -840,7 +852,7 @@ export struct HomePage {
                 Text(this.startHint)
                   .width('100%')
                   .fontSize(12)
-                  .fontColor(TunBoxColors.textMutedFor(this.themeRevision))
+                  .fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
                   .textAlign(TextAlign.Center)
                   .maxLines(2)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -855,17 +867,17 @@ export struct HomePage {
               }
               .width('100%')
               .constraintSize({ maxWidth: 320 })
-              .height(42)
-              .padding(3)
+              .height(44)
+              .padding(4)
               .borderRadius(TunBoxGeometry.pillRadius)
-              .backgroundColor(TunBoxColors.controlTrackSoft(this.themeRevision))
-              .border({ width: 1, color: TunBoxColors.cardBorder(this.themeRevision) })
+              .backgroundColor(TunBoxColors.modeCapsuleBg(this.themeRevision))
+              .border({ width: 1, color: TunBoxColors.cardSubtleBorder(this.themeRevision) })
               }
               .width(this.wideLayout ? '50%' : '100%')
               .alignItems(HorizontalAlign.Center)
-              .padding({ right: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : 0, bottom: this.wideLayout ? 0 : 16 })
+              .padding({ right: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : 0, bottom: this.wideLayout ? 0 : 14 })
 
-              Column({ space: 16 }) {
+              Column({ space: 12 }) {
               // ── 订阅区块（2026-10-28：订阅从独立页签迁到主页，对齐 ClashPlus「内联 profiles」）──
               // 点订阅卡 → 全屏覆盖展开节点列表（bindContentCover），选完节点自动返回。
               SubscriptionSection()
@@ -924,12 +936,12 @@ export struct HomePage {
 
       // ── 1. 顶部导航浮层（文档 §2.1，无返回）：半透明玻璃 + 下缘渐隐，
       //      内容从它下面滚过去时是「渐变模糊」而不是硬切一块。rightSlot 只留主题切换 ──
-      TopNavBar({ title: 'TunBox', wideLayout: this.wideLayout }) {
+      TopNavBar({ title: 'TunBox', wideLayout: this.wideLayout, titleSize: 20, barHeight: 52 }) {
         Row({ space: 8 }) {
           Button() {
             SymbolGlyph($r('sys.symbol.sun_max'))
               .fontSize(20)
-              .fontColor([TunBoxColors.textMutedFor(this.themeRevision)])
+              .fontColor([TunBoxTextColors.secondaryFor(this.themeRevision)])
           }
           .width(40)
           .height(40)
@@ -949,6 +961,7 @@ export struct HomePage {
           .width('100%')
           .height('100%')
           .backgroundColor(TunBoxColors.scrim)
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
           .transition(TunBoxMotion.fade())
         Column() {
           Blank()

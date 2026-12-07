@@ -21,7 +21,7 @@
 import { RawBodyCache } from './RawProxyYaml';
 // FlClash 同构：订阅原文 = profile 文件（App 侧不再把节点当作权威来源）
 import { ProfileRepository } from '../tunbox/ProfileRepository';
-import { coreBridge } from '../../core/CoreBridge';
+import lazy { coreBridge } from '../../core/CoreBridge';
 // convertProxies（mihomo convert.ConvertsV2Ray 的 ArkTS 移植）：base64 / URI 列表订阅
 import { SubConverter } from '../tunbox/SubConverter';
 import { CoreCatalogService } from '../tunbox/CoreCatalogService';

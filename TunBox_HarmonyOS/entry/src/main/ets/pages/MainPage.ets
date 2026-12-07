@@ -28,8 +28,8 @@ import { SafeArea } from '../theme/SafeArea';
 import { AppLogger } from '../commons/utils/AppLogger';
 import { SettingsService } from '../commons/services/SettingsService';
 import { HomePage } from './HomePage';
-import { StatsPage } from './StatsPage'; // 页签 1「数据」= ClashPlus 数据页
-import { SettingsView } from './SettingsPage';
+import lazy { StatsPage } from './StatsPage'; // 页签 1「数据」= ClashPlus 数据页
+import lazy { SettingsView } from './SettingsPage';
 
 const TAG = 'MainPage';
 /** 页签数：主页 / 数据 / 设置 */
@@ -50,6 +50,12 @@ struct MainPage {
   @State private wideLayout: boolean = false;
   /** 页签切入方向：+1 向右切（新页从右滑入），-1 向左切（新页从左滑入） */
   @State private slideDir: number = 1;
+  /** 重复切页签时显式驱动新旧页签滑入/滑出（ArkUI .transition 仅在挂载/卸载触发，不作用于 visibility） */
+  @State private tabOpacity: number[] = [1, 0, 0];
+  @State private tabOffset: number[] = [0, 0, 0];
+  @State private leavingTab: number = -1;
+  private tabAnimSeq: number = 0;
+  private tabAnimTimer: number = -1;
   private prevTab: number = TAB_HOME;
   /** 页签内容与宿主之间的「重新展示」桥（替代原各页 onPageShow 语义） */
   private homeBridge: TabLifecycleBridge = new TabLifecycleBridge();
@@ -58,6 +64,14 @@ struct MainPage {
 
   aboutToAppear(): void {
     this.loadQuickLaunchPreference();
+  }
+
+  aboutToDisappear(): void {
+    if (this.tabAnimTimer >= 0) {
+      clearTimeout(this.tabAnimTimer);
+      this.tabAnimTimer = -1;
+    }
+    this.tabAnimSeq += 1;
   }
 
   private async loadQuickLaunchPreference(): Promise<void> {
@@ -83,12 +97,69 @@ struct MainPage {
   }
 
   private onTabChanged(): void {
-    const dir = this.activeIndex === this.prevTab ? 0 : (this.activeIndex > this.prevTab ? 1 : -1);
+    const from = this.prevTab;
+    const to = this.activeIndex;
+    if (to < 0 || to >= TAB_COUNT) {
+      this.notifyTab(to);
+      return;
+    }
+    const dir: number = to === from ? 0 : (to > from ? 1 : -1);
     if (dir !== 0) {
       this.slideDir = dir;
     }
-    this.prevTab = this.activeIndex;
-    this.notifyTab(this.activeIndex);
+    this.prevTab = to;
+    const wasVisited = this.visited[to];
+    this.notifyTab(to);
+    if (dir === 0) {
+      return;
+    }
+    if (this.tabAnimTimer >= 0) {
+      clearTimeout(this.tabAnimTimer);
+      this.tabAnimTimer = -1;
+    }
+    const seq = ++this.tabAnimSeq;
+    const startOpacity: number[] = [0, 0, 0];
+    const startOffset: number[] = [0, 0, 0];
+    startOpacity[from] = 1;
+    startOffset[from] = 0;
+    // 首次访问由 ArkUI .transition 负责入场；已挂载页签由 animateTo 负责显式滑入，避免 0ms 瞬切
+    startOpacity[to] = wasVisited ? 0 : 1;
+    startOffset[to] = wasVisited ? dir * TunBoxMotion.slideVp : 0;
+    this.leavingTab = from;
+    this.tabOpacity = startOpacity;
+    this.tabOffset = startOffset;
+
+    const endOpacity: number[] = [0, 0, 0];
+    const endOffset: number[] = [0, 0, 0];
+    endOpacity[from] = 0;
+    endOffset[from] = dir * -TunBoxMotion.slideVp;
+    endOpacity[to] = 1;
+    endOffset[to] = 0;
+
+    this.tabAnimTimer = setTimeout((): void => {
+      this.tabAnimTimer = -1;
+      if (seq !== this.tabAnimSeq) {
+        return;
+      }
+      try {
+        this.getUIContext().animateTo({
+          duration: TunBoxMotion.ms,
+          curve: TunBoxMotion.curve,
+          onFinish: (): void => {
+            if (seq === this.tabAnimSeq) {
+              this.leavingTab = -1;
+            }
+          }
+        }, (): void => {
+          this.tabOpacity = endOpacity;
+          this.tabOffset = endOffset;
+        });
+      } catch (_e) {
+        this.tabOpacity = endOpacity;
+        this.tabOffset = endOffset;
+        this.leavingTab = -1;
+      }
+    }, 16);
   }
 
   /**
@@ -146,7 +217,11 @@ struct MainPage {
         if (this.visited[TAB_HOME]) {
           HomePage({ shownBridge: this.homeBridge, wideLayout: this.wideLayout })
             .width('100%').height('100%')
-            .visibility(this.activeIndex === TAB_HOME ? Visibility.Visible : Visibility.None)
+            .visibility(this.activeIndex === TAB_HOME || this.leavingTab === TAB_HOME ? Visibility.Visible : Visibility.None)
+            .opacity(this.tabOpacity[TAB_HOME])
+            .translate({ x: this.tabOffset[TAB_HOME], y: 0 })
+            .hitTestBehavior(this.activeIndex === TAB_HOME ? HitTestMode.Default : HitTestMode.None)
+            .zIndex(this.activeIndex === TAB_HOME ? 1 : 0)
             .transition(TransitionEffect.asymmetric(
               TransitionEffect.OPACITY.combine(TransitionEffect.translate({ x: this.slideDir * TunBoxMotion.slideVp }))
                 .animation({ duration: TunBoxMotion.ms, curve: TunBoxMotion.curve }),
@@ -156,7 +231,11 @@ struct MainPage {
         if (this.visited[TAB_SUBS]) {
           StatsPage({ shownBridge: this.statsBridge, wideLayout: this.wideLayout })
             .width('100%').height('100%')
-            .visibility(this.activeIndex === TAB_SUBS ? Visibility.Visible : Visibility.None)
+            .visibility(this.activeIndex === TAB_SUBS || this.leavingTab === TAB_SUBS ? Visibility.Visible : Visibility.None)
+            .opacity(this.tabOpacity[TAB_SUBS])
+            .translate({ x: this.tabOffset[TAB_SUBS], y: 0 })
+            .hitTestBehavior(this.activeIndex === TAB_SUBS ? HitTestMode.Default : HitTestMode.None)
+            .zIndex(this.activeIndex === TAB_SUBS ? 1 : 0)
             .transition(TransitionEffect.asymmetric(
               TransitionEffect.OPACITY.combine(TransitionEffect.translate({ x: this.slideDir * TunBoxMotion.slideVp }))
                 .animation({ duration: TunBoxMotion.ms, curve: TunBoxMotion.curve }),
@@ -166,7 +245,11 @@ struct MainPage {
         if (this.visited[TAB_SETTINGS]) {
           SettingsView({ shownBridge: this.settingsBridge, wideLayout: this.wideLayout })
             .width('100%').height('100%')
-            .visibility(this.activeIndex === TAB_SETTINGS ? Visibility.Visible : Visibility.None)
+            .visibility(this.activeIndex === TAB_SETTINGS || this.leavingTab === TAB_SETTINGS ? Visibility.Visible : Visibility.None)
+            .opacity(this.tabOpacity[TAB_SETTINGS])
+            .translate({ x: this.tabOffset[TAB_SETTINGS], y: 0 })
+            .hitTestBehavior(this.activeIndex === TAB_SETTINGS ? HitTestMode.Default : HitTestMode.None)
+            .zIndex(this.activeIndex === TAB_SETTINGS ? 1 : 0)
             .transition(TransitionEffect.asymmetric(
               TransitionEffect.OPACITY.combine(TransitionEffect.translate({ x: this.slideDir * TunBoxMotion.slideVp }))
                 .animation({ duration: TunBoxMotion.ms, curve: TunBoxMotion.curve }),

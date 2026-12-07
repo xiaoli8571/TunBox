@@ -4,12 +4,13 @@
  */
 import { connection } from '@kit.NetworkKit';
 import { AppProxyRoute } from './AppProxyRoute';
+import { physicalNetworkHandle } from './NetworkStateWatcher';
 import { url, util } from '@kit.ArkTS';
 import { AppLogger } from '../utils/AppLogger';
 import { AppInfo } from '../utils/AppInfo';
 import { LocalSubConverter } from './LocalSubConverter';
 import { HttpBodyCodec } from '../subscription/HttpBodyCodec';
-import { coreBridge } from '../../core/CoreBridge';
+import lazy { coreBridge } from '../../core/CoreBridge';
 import { SettingsService } from './SettingsService';
 
 const TAG = 'SubscriptionFetchPolicy';
@@ -232,8 +233,16 @@ export class SubscriptionFetchPolicy {
     // 上游在启动时显式走 mixed-port。Go 不读取 setAppHttpProxy，必须跨 NAPI 接线。
     // 本项目使用 uTLS；不能把其 ClientHello 称为 Dart HttpClient 的相同指纹。
     try {
-      const native = await coreBridge.fetchText(fetchUrl, ua, auth.header,
-        AppProxyRoute.isReady() ? AppProxyRoute.activePort() : 0);
+      const proxyPort = AppProxyRoute.isReady() ? AppProxyRoute.activePort() : 0;
+      let physicalNetId = 0;
+      if (proxyPort === 0) {
+        try {
+          physicalNetId = physicalNetworkHandle()?.netId ?? 0;
+        } catch (_e) {
+          physicalNetId = 0;
+        }
+      }
+      const native = await coreBridge.fetchText(fetchUrl, ua, auth.header, proxyPort, physicalNetId);
       const result = new SubscriptionFetchResult();
       result.body = native.body;
       result.etag = native.etag;

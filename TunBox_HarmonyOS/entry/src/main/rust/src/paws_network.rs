@@ -201,32 +201,3 @@ pub fn current_physical_network() -> i32 {
 pub fn clear_physical_network() {
     platform::clear();
 }
-
-#[allow(dead_code)]
-pub fn physical_network_snapshot() -> serde_json::Value {
-    #[cfg(target_env = "ohos")]
-    return platform::snapshot();
-    #[cfg(not(target_env = "ohos"))]
-    serde_json::json!({"platform":"host","bindAttempts":0,"bindFailures":0,"failClosed":true})
-}
-
-/// Resolve only on the explicitly selected physical network. Used by the
-/// independent bootstrap diagnostic; it does not claim to test remote DNS.
-#[allow(dead_code)]
-pub async fn resolve_physical_host(host: &str) -> std::io::Result<Vec<std::net::IpAddr>> {
-    if let Ok(address) = host.parse::<std::net::IpAddr>() {
-        return Ok(vec![address]);
-    }
-    #[cfg(target_env = "ohos")]
-    {
-        platform::resolve_host(host).await
-    }
-    #[cfg(not(target_env = "ohos"))]
-    {
-        Ok(tokio::net::lookup_host((host, 0))
-            .await?
-            .map(|a| a.ip())
-            .take(32)
-            .collect())
-    }
-}

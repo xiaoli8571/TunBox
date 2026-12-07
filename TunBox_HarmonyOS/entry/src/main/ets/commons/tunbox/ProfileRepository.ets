@@ -39,7 +39,7 @@ import { util } from '@kit.ArkTS';
 import { AppLogger } from '../utils/AppLogger';
 import { BodyDispatch } from '../subscription/BodyDispatch';
 // FlClash saveFile 同构：订阅校验由内核完成（mihomo 同一解析器）
-import { coreBridge } from '../../core/CoreBridge';
+import lazy { coreBridge } from '../../core/CoreBridge';
 
 const TAG = 'ProfileRepository';
 const PREF_NAME = 'tunbox_profiles';

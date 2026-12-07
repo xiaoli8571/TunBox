@@ -2,6 +2,7 @@
 //! The OS owns routing and the original descriptor. Meow receives packets via
 //! Paws' TunSession/MeowTunnel, not the desktop listener which creates a TUN.
 
+use crate::meow_start_diagnostics::{self, BUILD_CONFIG, LOAD_CONFIG};
 use crate::paws_network::{
     clear_physical_network, configure_physical_network, current_physical_network,
 };
@@ -25,13 +26,22 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tokio::sync::{broadcast, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing_subscriber::layer::SubscriberExt;
 
-pub const VERSION: &str = "meow-rs 0.30.0 (TunBox Smart)";
+#[path = "../vendor/meow/crates/meow-app/src/ntp.rs"]
+mod ntp;
+
+pub const VERSION: &str = "meow-rs 0.30.0+6c9fc97 (TunBox Smart)";
+/// Upper bound on synchronous startup/hot-reload waits for uncached remote
+/// providers. Cached providers load immediately from disk; any slow or
+/// unreachable feed detaches after this budget and finishes in the background
+/// (hot-installing rules and persisting its cache once it lands).
+const PROVIDER_FETCH_DEADLINE: Duration = Duration::from_secs(2);
 type ProxyProviders = Arc<DashMap<String, Arc<meow_config::proxy_provider::ProxyProvider>>>;
 type RuleProviders = Arc<RwLock<HashMap<String, Arc<meow_config::rule_provider::RuleProvider>>>>;
 type DnsListener = Arc<RwLock<Option<DnsServerHandle>>>;
@@ -55,6 +65,10 @@ fn runtime() -> Result<&'static Runtime> {
     .map_err(|error| anyhow!("Meow runtime: {error}"))
 }
 
+pub(crate) fn block_on<F: std::future::Future>(fut: F) -> Result<F::Output> {
+    Ok(runtime()?.block_on(fut))
+}
+
 fn logs() -> broadcast::Sender<LogMessage> {
     static LOGS: OnceLock<broadcast::Sender<LogMessage>> = OnceLock::new();
     LOGS.get_or_init(|| {
@@ -62,6 +76,19 @@ fn logs() -> broadcast::Sender<LogMessage> {
         let _ = tracing::subscriber::set_global_default(
             tracing_subscriber::registry().with(LogBroadcastLayer { tx: tx.clone() }),
         );
+        // Mirror meow-app/src/main.rs: cap the `log` facade at Debug (or Off
+        // when `silent`) so quiche's per-packet TRACE records are filtered
+        // before crossing into `tracing-log`, while keeping GET /logs?level=debug.
+        log::set_max_level(log::LevelFilter::Debug);
+        meow_api::log_stream::install_log_reloader(|level| {
+            let max_level = if level.eq_ignore_ascii_case("silent") {
+                log::LevelFilter::Off
+            } else {
+                log::LevelFilter::Debug
+            };
+            log::set_max_level(max_level);
+            Ok(())
+        });
         tx
     })
     .clone()
@@ -119,7 +146,13 @@ pub fn alive() -> bool {
     ENGINE.lock().as_ref().is_some_and(Active::alive)
 }
 
-pub fn start(path: &str, fd: Option<OwnedFd>, mtu: Option<u16>, ticket: u64) -> bool {
+#[derive(serde::Serialize)]
+pub(crate) struct StartResult {
+    pub(crate) ok: bool,
+    pub(crate) diagnostic: String,
+}
+
+pub(crate) fn start(path: &str, fd: Option<OwnedFd>, mtu: Option<u16>, ticket: u64) -> StartResult {
     let outcome = runtime().and_then(|rt| {
         rt.block_on(async {
             let mut changed = epoch().subscribe();
@@ -162,17 +195,26 @@ pub fn start(path: &str, fd: Option<OwnedFd>, mtu: Option<u16>, ticket: u64) -> 
             Ok(true)
         })
     });
-    if *epoch().borrow() == ticket {
-        let mut error = LAST_ERROR.lock();
-        *error = match &outcome {
-            Err(e) => e.to_string(),
-            Ok(_) => String::new(),
-        };
+    // Do not publish a cancelled/stale attempt as the latest launch error.
+    if *epoch().borrow() != ticket {
+        return StartResult { ok: false, diagnostic: String::new() };
     }
-    if let Err(error) = &outcome {
-        crate::napi_sys::hilog_error(&format!("Meow start failed: {error}"));
+    let mut result = StartResult { ok: false, diagnostic: String::new() };
+    let mut last_error = LAST_ERROR.lock();
+    match outcome {
+        Ok(ok) => {
+            last_error.clear();
+            result.ok = ok;
+        }
+        Err(error) => {
+            // Keep the UI message separate. Only the safe native cause crosses
+            // into app-owned diagnostics, tied to this exact promise result.
+            let summary = error.to_string();
+            result.diagnostic = meow_start_diagnostics::describe(&summary, &format!("{error:#}"));
+            *last_error = summary;
+        }
     }
-    matches!(outcome, Ok(true))
+    result
 }
 
 pub fn stop(ticket: u64) {
@@ -259,33 +301,64 @@ impl Prepared {
         // Like the Paws embedded runtime, a subscription has no authority to
         // launch a SIP003 subprocess in the application sandbox.
         meow_config::set_external_plugins_allowed(false);
+        meow_config::set_provider_fetch_deadline(Some(PROVIDER_FETCH_DEADLINE));
         let provider_root = std::path::Path::new("/data/storage/el2/base/haps/entry/files/profiles/providers");
         meow_config::set_platform_provider_root(provider_root).map_err(anyhow::Error::msg)?;
-        let mut raw = meow_config::load_raw_config(path).await
-            .map_err(|error| {
-                // Surface the parse/IO cause on the device log; the launch status
-                // keeps the generic text so a node or secret cannot leak into UI.
-                crate::napi_sys::hilog_error(&format!("Meow config load failed ({path}): {error}"));
-                anyhow!("Meow could not read or parse this configuration")
-            })?;
+        let mut raw = meow_config::load_raw_config(path).await.context(LOAD_CONFIG)?;
+        // Third-party subscriptions frequently include benign legacy/non-ASCII rules.
+        // Keep omitted `strict` lenient unless a config explicitly requests strict mode.
+        if raw.strict.is_none() {
+            raw.strict = Some(false);
+        }
 
-        let provider_cache = meow_config::resource_cache_dir_for_config_path(path);
-        // Use the app's existing downloaded GeoIP and GEOSITE resources.
-        for (file, is_mmdb) in [("geoip.metadb", true), ("geosite.dat", false)] {
-            let candidate = provider_cache.join(file);
-            if candidate.is_file() {
-                let geodata = raw.geodata.get_or_insert_with(Default::default);
-                let slot = if is_mmdb { &mut geodata.mmdb_path } else { &mut geodata.geosite_path };
-                if slot.is_none() { *slot = candidate.to_str().map(str::to_owned); }
+        if std::env::var_os("RUST_LOG").is_none() {
+            let level = raw.log_level.as_deref().unwrap_or("info");
+            if meow_api::log_stream::is_valid_log_level(level) {
+                if let Err(e) = meow_api::log_stream::reload_log_level(level) {
+                    tracing::warn!("failed to apply log-level '{level}': {e}");
+                }
             }
         }
-        let config = meow_config::build_config(raw, Some(&provider_cache)).await
-            .map_err(|error| {
-                // An upstream cause can contain a password, node or provider URL.
-                // Keep it out of the launch status; log it for device diagnosis.
-                crate::napi_sys::hilog_error(&format!("Meow config build failed: {error}"));
-                anyhow!("Meow rejected this configuration; check protocols, DNS and rule resources")
-            })?;
+
+        let provider_cache = meow_config::resource_cache_dir_for_config_path(path);
+        // Use the app's existing downloaded GeoIP, ASN and GEOSITE resources,
+        // and fall back to the writable provider cache directory rather than
+        // unconfigured $HOME/.config/meow defaults.
+        {
+            let resolve_existing = |candidates: &[&str], default_name: &str| -> PathBuf {
+                candidates
+                    .iter()
+                    .map(|name| provider_cache.join(name))
+                    .find(|candidate| candidate.is_file())
+                    .unwrap_or_else(|| provider_cache.join(default_name))
+            };
+            let geodata = raw.geodata.get_or_insert_with(Default::default);
+            if geodata.mmdb_path.is_none() {
+                let target = resolve_existing(
+                    &["geoip.metadb", "Country.mmdb", "country.mmdb"],
+                    "geoip.metadb",
+                );
+                geodata.mmdb_path = target.to_str().map(str::to_owned);
+            }
+            if geodata.geosite_path.is_none() {
+                let target = resolve_existing(&["geosite.dat", "GeoSite.dat"], "geosite.dat");
+                geodata.geosite_path = target.to_str().map(str::to_owned);
+            }
+            if geodata.asn_path.is_none() {
+                let target = resolve_existing(&["GeoLite2-ASN.mmdb", "ASN.mmdb"], "GeoLite2-ASN.mmdb");
+                geodata.asn_path = target.to_str().map(str::to_owned);
+            }
+        }
+        meow_common::set_global_ua(
+            meow_config::validate_global_ua(raw.global_ua.as_deref()).context(BUILD_CONFIG)?,
+        );
+        meow_common::dial::set_tcp_concurrent(meow_config::effective_tcp_concurrent(
+            raw.tcp_concurrent,
+        ));
+        meow_common::set_outbound_tcp_keepalive(
+            meow_config::resolve_outbound_tcp_keepalive(&raw).context(BUILD_CONFIG)?,
+        );
+        let config = meow_config::build_config(raw, Some(&provider_cache)).await.context(BUILD_CONFIG)?;
         let controller = config.api.external_controller.context("no Meow controller address")?;
         if config.api.secret.as_deref().is_none_or(str::is_empty) {
             bail!("Meow controller requires the TunBox session secret");
@@ -348,6 +421,15 @@ impl Prepared {
         tunnel.update_routing(config.proxies, config.rules, config.sub_rules, config.dialer_registry);
         let vpn = TunSession::default();
         tunnel.set_external_tun(vpn.running_probe());
+        let flush_dns = vpn.dns_cache_flush_handle();
+        let close_udp = vpn.udp_close_handle();
+        tunnel.set_external_tun_control(move |operation| {
+            use meow_tunnel::tunnel::ExternalTunControl;
+            match operation {
+                ExternalTunControl::FlushDns => flush_dns(),
+                ExternalTunControl::CloseUdp => close_udp(),
+            }
+        });
         let mut tun = MeowTunnel::new(tunnel.clone(), config.sniffer.clone());
         if vpn_options.dns_hijacking { tun = tun.with_dns_hijack(); }
         let tun = Arc::new(tun);
@@ -388,6 +470,11 @@ impl Prepared {
             *dns.write() = Some(DnsServerHandle { listen, task, resolver_slot, socket: Some(socket) });
         }
         let raw = Arc::new(RwLock::new(config.raw));
+        let ntp_supervisor = Arc::new(ntp::NtpSupervisor::new(&tunnel));
+        let ntp_reconcile: meow_api::routes::NtpReconcile = {
+            let supervisor = Arc::clone(&ntp_supervisor);
+            Arc::new(move |cfg| supervisor.reconcile(cfg))
+        };
         // Only ArkTS promotes accepted configurations into the session recovery file.
         // Controller persistence targets the compatibility file, never that snapshot.
         let controller_path = controller_backing_path(&path);
@@ -395,11 +482,17 @@ impl Prepared {
             tunnel.clone(), config.api.external_controller, config.api.secret, config.api.cors,
             Some(controller_path), Arc::clone(&raw), logs(), Arc::clone(&proxy_providers),
             Arc::clone(&rule_providers), rule_refresh, proxy_refresh,
-            config.listeners.named, None, Arc::clone(&dns), config.provider_dialer_registry, None,
+            config.listeners.named, None, Arc::clone(&dns), config.provider_dialer_registry,
+            Some(ntp_reconcile),
         );
         let api = tokio::spawn(async move {
             if controller.run_on(api_socket).await.is_err() { tracing::warn!("Meow controller stopped"); }
         });
+        ntp_supervisor.settle();
+        match meow_config::resolve_ntp(&raw.read()) {
+            Ok(ntp) => ntp_supervisor.reconcile(ntp),
+            Err(e) => tracing::warn!("startup ntp resolution failed; worker left stopped: {e}"),
+        }
         let mut tasks = JoinSet::new();
         let mut listeners = Vec::new();
         for provider in proxy_providers.iter() {
@@ -425,7 +518,7 @@ impl Prepared {
             }));
         }
         let network = Arc::new(ActiveNetwork { tunnel, vpn, dns, raw, proxy_providers, rule_providers, provider_cache });
-        Ok(Active { network, fd, api, tasks, listeners })
+        Ok(Active { network, fd, api, tasks, listeners, ntp: ntp_supervisor })
     }
 }
 
@@ -474,6 +567,12 @@ impl ActiveNetwork {
             [&dns.nameserver, &dns.fallback, &dns.default_nameserver,
              &dns.proxy_server_nameserver, &dns.direct_nameserver]
                 .into_iter().flatten().flatten().any(|server| server == "system://")
+                || [&dns.nameserver_policy, &dns.proxy_server_nameserver_policy]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|map| map.values())
+                    .flat_map(|v| v.as_urls())
+                    .any(|server| server == "system://")
         });
         if has_system_dns {
             let old = self.tunnel.resolver();
@@ -501,6 +600,7 @@ struct Active {
     api: JoinHandle<()>,
     tasks: JoinSet<()>,
     listeners: Vec<tokio::task::AbortHandle>,
+    ntp: Arc<ntp::NtpSupervisor>,
 }
 
 impl Active {
@@ -519,6 +619,7 @@ impl Active {
         // lane before clearing DNS globals or a retiring controller can
         // publish its old resolver into a new session.
         let _config = CONFIG_MUTATION.lock().await;
+        self.ntp.shutdown().await;
         let dns = self.network.dns.write().take();
         if let Some(dns) = dns {
             dns.task.abort();

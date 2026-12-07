@@ -239,6 +239,11 @@ export struct CelestialPowerOrb {
    *  投影由组件 .shadow 属性自动过渡 */
   private onConnectionChanged(): void {
     this.redrawAll();
+    if (this.isConnected) {
+      this.startTicker();
+    } else {
+      this.stopTicker();
+    }
     this.startSpin();
   }
 
@@ -247,7 +252,11 @@ export struct CelestialPowerOrb {
     if (isVisible) {
       this.redrawStatic();
       this.redrawAll();
-      this.startTicker();
+      if (this.isConnected) {
+        this.startTicker();
+      } else {
+        this.stopTicker();
+      }
       this.startSpin();
     } else {
       this.stopTicker();
@@ -590,7 +599,9 @@ export struct CelestialPowerOrb {
           .onReady((): void => {
             this.glowReady = true;
             this.redrawGlow();
-            this.startTicker();
+            if (this.isConnected) {
+              this.startTicker();
+            }
           })
 
         // 静态轨道层（玻璃下方）：点阵轨道 + 渐变轨环（不随相位变化）

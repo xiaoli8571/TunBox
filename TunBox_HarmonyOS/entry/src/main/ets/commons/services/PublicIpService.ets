@@ -45,20 +45,27 @@ const RETRY_DELAY_MS = 400;
  * 「主页 A、数据页 B」。TTL 内复用同一答案；会话变更时自然失效。
  */
 const EXIT_CACHE_TTL_MS = 4000;
+export interface ExitIpv6Query {
+  key: string;
+  query: () => Promise<string>;
+}
+
 class ExitIpCache {
+  private key: string = '';
   private revision: number = -1;
   private proxied: boolean = false;
   private expiresAt: number = 0;
   private info: PublicIpInfo = PublicIpInfo.empty();
 
-  hit(revision: number, proxied: boolean, now: number): PublicIpInfo | null {
-    if (revision !== this.revision || proxied !== this.proxied || now >= this.expiresAt) {
+  hit(revision: number, proxied: boolean, now: number, key: string): PublicIpInfo | null {
+    if (revision !== this.revision || proxied !== this.proxied || key !== this.key || now >= this.expiresAt) {
       return null;
     }
     return this.info;
   }
 
-  store(revision: number, proxied: boolean, now: number, info: PublicIpInfo): void {
+  store(revision: number, proxied: boolean, now: number, info: PublicIpInfo, key: string): void {
+    this.key = key;
     this.revision = revision;
     this.proxied = proxied;
     this.expiresAt = now + EXIT_CACHE_TTL_MS;
@@ -155,24 +162,35 @@ export class PublicIpService {
    * @param trigger 触发来源（只用于日志定位：home-bootstrap / after-connect / retry …）
    */
   static async query(trigger: string = 'unknown', requireProxy: boolean = true,
-    isCurrent: () => boolean = (): boolean => true): Promise<PublicIpInfo> {
+    isCurrent: () => boolean = (): boolean => true, ipv6?: ExitIpv6Query): Promise<PublicIpInfo> {
     const revision = AppProxyRoute.revision();
     const port = requireProxy ? AppProxyRoute.activePort() : 0;
+    const key = requireProxy ? (ipv6?.key ?? '') : '';
     const current = (): boolean => isCurrent() && revision === AppProxyRoute.revision();
     if (!current()) { return PublicIpInfo.empty(); }
     // 只缓存「经隧道」的出口查询：直连（未连接）结果不是出口，缓存它只会掩盖会话切换。
     const cached: PublicIpInfo | null = requireProxy
-      ? PublicIpService.cache.hit(revision, true, Date.now()) : null;
+      ? PublicIpService.cache.hit(revision, true, Date.now(), key) : null;
     if (cached !== null) { return cached; }
     if (requireProxy && (port <= 0 || !await AppProxyRoute.waitUntilReady(1500))) {
       AppLogger.warn(TAG, `ip query deferred: trigger=${trigger} proxy channel not ready`);
       return PublicIpInfo.empty();
     }
     if (!current()) { return PublicIpInfo.empty(); }
+    if (requireProxy && ipv6 !== undefined) {
+      const address = await ipv6.query();
+      if (!current()) { return PublicIpInfo.empty(); }
+      if (address.length > 0) {
+        const info = await PublicIpService.enrichIpv6Metadata(trigger, port, address);
+        if (!current()) { return PublicIpInfo.empty(); }
+        PublicIpService.cache.store(revision, true, Date.now(), info, key);
+        return info;
+      }
+    }
     const first = await PublicIpService.queryPrimary(trigger, port);
     if (!current()) { return PublicIpInfo.empty(); }
     if (first.info.ip.length > 0) {
-      if (requireProxy) { PublicIpService.cache.store(revision, true, Date.now(), first.info); }
+      if (requireProxy) { PublicIpService.cache.store(revision, true, Date.now(), first.info, key); }
       return first.info;
     }
     // 网络类失败才重试：限流/内网地址重试只会加剧限流，且必定同样失败。
@@ -182,7 +200,7 @@ export class PublicIpService {
       const retry = await PublicIpService.queryPrimary(`${trigger}/retry`, port);
       if (!current()) { return PublicIpInfo.empty(); }
       if (retry.info.ip.length > 0) {
-        if (requireProxy) { PublicIpService.cache.store(revision, true, Date.now(), retry.info); }
+        if (requireProxy) { PublicIpService.cache.store(revision, true, Date.now(), retry.info, key); }
         return retry.info;
       }
     }
@@ -191,7 +209,7 @@ export class PublicIpService {
     const fallback = await PublicIpService.queryFallback(trigger, port);
     if (!current()) { return PublicIpInfo.empty(); }
     if (fallback.info.ip.length > 0) {
-      if (requireProxy) { PublicIpService.cache.store(revision, true, Date.now(), fallback.info); }
+      if (requireProxy) { PublicIpService.cache.store(revision, true, Date.now(), fallback.info, key); }
       return fallback.info;
     }
     AppLogger.warn(TAG, `ip query exhausted: trigger=${trigger} `
@@ -200,15 +218,37 @@ export class PublicIpService {
     return PublicIpInfo.empty();
   }
 
+  /**
+   * 按已核验的出口 IPv6 显式查询归属地/ISP/ASN/时区（不回退 IPv4 出口元数据）。
+   * 仅当响应里的 query 归一化后与同一 IPv6 完全一致时才写入字段；失败仍保留已核验 IPv6。
+   */
+  private static async enrichIpv6Metadata(trigger: string, proxyPort: number, address: string): Promise<PublicIpInfo> {
+    const info = PublicIpInfo.empty();
+    info.ip = address;
+    info.queryTime = Date.now();
+    const meta = await PublicIpService.queryPrimary(`${trigger}/ipv6-meta`, proxyPort, address);
+    if (meta.outcome === IpQueryOutcome.OK && PublicIpService.sameIpv6(meta.info.ip, address)) {
+      info.country = meta.info.country;
+      info.countryCode = meta.info.countryCode;
+      info.city = meta.info.city;
+      info.isp = meta.info.isp;
+      info.asn = meta.info.asn;
+      info.timezone = meta.info.timezone;
+      info.queryTime = meta.info.queryTime;
+    }
+    return info;
+  }
+
   /** 主端点：ip-api（免费版仅 HTTP；HTTPS 是付费 pro 端点，实测 403）。 */
-  private static async queryPrimary(trigger: string, proxyPort: number): Promise<IpQueryResult> {
+  private static async queryPrimary(trigger: string, proxyPort: number, targetIp: string = ''): Promise<IpQueryResult> {
     const result = new IpQueryResult();
     result.proxyPort = proxyPort;
     result.endpoint = 'ip-api';
     const t0 = Date.now();
     const req = http.createHttp();
+    const targetPath = targetIp.length > 0 ? encodeURIComponent(targetIp) : '';
     try {
-      const resp = await req.request('http://ip-api.com/json/?fields=status,message,query,country,countryCode,city,isp,as,timezone', {
+      const resp = await req.request(`http://ip-api.com/json/${targetPath}?fields=status,message,query,country,countryCode,city,isp,as,timezone`, {
         method: http.RequestMethod.GET,
         connectTimeout: CONNECT_TIMEOUT_MS,
         readTimeout: READ_TIMEOUT_MS,
@@ -350,6 +390,45 @@ export class PublicIpService {
       return false;
     }
     return /^[0-9a-fA-F:.]+$/.test(value);
+  }
+
+  /** 展开 IPv6 为 8 组 4 位小写十六进制；非纯 IPv6 字面量返回空串。 */
+  private static normalizeIpv6(ip: string): string {
+    const lower = ip.trim().toLowerCase();
+    if (!lower.includes(':') || lower.includes('.')) {
+      return '';
+    }
+    const parts = lower.split('::');
+    if (parts.length > 2) {
+      return '';
+    }
+    const left = parts[0].length > 0 ? parts[0].split(':') : [];
+    const right = parts.length === 2 && parts[1].length > 0 ? parts[1].split(':') : [];
+    const groups: string[] = [];
+    if (parts.length === 1) {
+      if (left.length !== 8) { return ''; }
+      for (let i = 0; i < left.length; i++) { groups.push(left[i]); }
+    } else {
+      const missing = 8 - left.length - right.length;
+      if (missing < 1) { return ''; }
+      for (let i = 0; i < left.length; i++) { groups.push(left[i]); }
+      for (let i = 0; i < missing; i++) { groups.push('0'); }
+      for (let i = 0; i < right.length; i++) { groups.push(right[i]); }
+    }
+    const out: string[] = [];
+    for (let i = 0; i < groups.length; i++) {
+      const g = groups[i];
+      if (g.length === 0 || g.length > 4 || !/^[0-9a-f]+$/.test(g)) {
+        return '';
+      }
+      out.push(g.padStart(4, '0'));
+    }
+    return out.join(':');
+  }
+
+  private static sameIpv6(a: string, b: string): boolean {
+    const na = PublicIpService.normalizeIpv6(a);
+    return na.length > 0 && na === PublicIpService.normalizeIpv6(b);
   }
 
   /**
