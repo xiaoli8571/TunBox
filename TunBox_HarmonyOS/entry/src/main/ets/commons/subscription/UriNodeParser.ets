@@ -488,6 +488,59 @@ export class UriNodeParser {
    *   宁可丢掉这个装饰参数，也不要让整份配置起不来）。
    */
   static normalizeEarlyData(network: string, params: Map<string, string>): void {
+    if ((network === 'ws' || network === 'httpupgrade') && params.has('ws-path')) {
+      const rawPath = params.get('ws-path') ?? '';
+      const qmark = rawPath.indexOf('?');
+      if (qmark >= 0) {
+        const base = rawPath.substring(0, qmark);
+        const query = rawPath.substring(qmark + 1);
+        const kept: string[] = [];
+        let extractedEd = '';
+        let extractedEh = '';
+        let changed = false;
+        for (const part of query.split('&')) {
+          if (part.length === 0) {
+            continue;
+          }
+          const eq = part.indexOf('=');
+          if (eq >= 0) {
+            const k = part.substring(0, eq);
+            const v = part.substring(eq + 1);
+            if (k === 'ed' && /^\d{1,6}$/.test(v)) {
+              if (extractedEd.length === 0) {
+                extractedEd = v;
+              }
+              changed = true;
+              continue;
+            }
+            if (k === 'eh' && v.length > 0) {
+              if (extractedEh.length === 0) {
+                extractedEh = UriNodeParser.percentDecode(v);
+              }
+              changed = true;
+              continue;
+            }
+          }
+          kept.push(part);
+        }
+        if (changed) {
+          const clean = kept.length === 0 ? base : `${base}?${kept.join('&')}`;
+          params.set('ws-path', clean);
+          if (extractedEd.length > 0) {
+            if (network === 'ws') {
+              if (!params.has('ws-early-data')) {
+                params.set('ws-early-data', extractedEd);
+              }
+            } else if (!params.has('ws-early-data-fast-open')) {
+              params.set('ws-early-data-fast-open', extractedEd);
+            }
+          }
+          if (extractedEh.length > 0 && !params.has('ws-early-data-header-name')) {
+            params.set('ws-early-data-header-name', extractedEh);
+          }
+        }
+      }
+    }
     const fast = params.get('ws-early-data-fast-open');
     if (fast !== undefined && fast.length > 0) {
       if (/^\d{1,6}$/.test(fast)) {
@@ -670,8 +723,10 @@ function parseVmess(raw: string, body: string): ParsedNode | ParseError {
   const portRaw = jsonField(obj, 'port');
   const name = jsonField(obj, 'ps');
   const tls = jsonField(obj, 'tls').toLowerCase() === 'tls';
+  const effNet = network.length > 0 ? network : 'tcp';
+  UriNodeParser.normalizeEarlyData(effNet, params);
   return UriNodeParser.finish('vmess', raw, name, server, portRaw,
-    network.length > 0 ? network : 'tcp', tls, params, unknown);
+    effNet, tls, params, unknown);
 }
 
 /** ssr://base64(host:port:protocol:method:obfs:password/?obfsparam=&protoparam=&remarks=) */

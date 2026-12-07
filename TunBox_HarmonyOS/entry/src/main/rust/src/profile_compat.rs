@@ -171,7 +171,16 @@ pub fn check_static_rules(
                 return Err(format!("invalid rule: {rule}"));
             }
             check_logic_rule_set_providers(fields[1], rule_providers)?;
-            fields[fields.len() - 1]
+            let mut target_idx = fields.len() - 1;
+            while target_idx > 2
+                && matches!(
+                    fields[target_idx].to_ascii_lowercase().as_str(),
+                    "no-resolve" | "src"
+                )
+            {
+                target_idx -= 1;
+            }
+            fields[target_idx]
         } else {
             if fields.len() < 3 {
                 return Err(format!("invalid rule: {rule}"));
@@ -366,8 +375,14 @@ pub fn prepare_profile(text: &str, runtime_document: bool) -> String {
                 return err_json(&msg);
             }
         };
-        if let Err(err) = validate_static_raw_references(&raw) {
-            return err_json(&err);
+        // Match Meow's `effective_rule_strict(raw.strict)` (omitted/true = strict;
+        // explicit `strict: false` = lenient). In runtime lenient mode, Meow warns
+        // and skips dangling rule targets/providers (and supports dynamic rules
+        // targeting proxy-provider nodes) instead of rejecting the entire profile.
+        if !runtime_document || raw.strict != Some(false) {
+            if let Err(err) = validate_static_raw_references(&raw) {
+                return err_json(&err);
+            }
         }
         if runtime_document {
             return json!({ "yaml": text }).to_string();
@@ -391,8 +406,12 @@ pub fn prepare_profile(text: &str, runtime_document: bool) -> String {
             Ok(v) => v,
             Err(e) => return err_json(&e),
         };
-        if let Err(e) = validate_json_config_references(&val) {
-            return err_json(&e);
+        let lenient_runtime = runtime_document
+            && val.get("strict").and_then(Value::as_bool) == Some(false);
+        if !lenient_runtime {
+            if let Err(e) = validate_json_config_references(&val) {
+                return err_json(&e);
+            }
         }
         if runtime_document {
             return json!({ "yaml": text }).to_string();
@@ -761,6 +780,8 @@ mod tests {
                 "DOMAIN-SUFFIX,example.com,Proxy".to_string(),
                 "RULE-SET,ad,DIRECT".to_string(),
                 "SUB-RULE,(DOMAIN,foo.com),SubA".to_string(),
+                "AND,((IP-CIDR,1.1.1.1/32),(NETWORK,UDP)),DIRECT,no-resolve".to_string(),
+                "OR,((DOMAIN,a.com),(DST-PORT,443)),Proxy,src,no-resolve".to_string(),
                 "MATCH,Proxy".to_string(),
             ],
             &outbounds,
@@ -768,6 +789,13 @@ mod tests {
             &providers
         )
         .is_ok());
+
+        // Lenient runtime (`strict: false`) defers dangling rules to Meow's own
+        // warn-and-skip admission, whereas omitted/true strict still rejects.
+        let dangling_strict = prepare_profile("rules:\n  - DOMAIN,a.com,MissingGroup\n  - MATCH,DIRECT\n", true);
+        assert!(dangling_strict.contains("rule proxy MissingGroup not found"));
+        let dangling_lenient = prepare_profile("strict: false\nrules:\n  - DOMAIN,a.com,MissingGroup\n  - MATCH,DIRECT\n", true);
+        assert!(!dangling_lenient.contains("\"error\""), "lenient runtime should pass: {dangling_lenient}");
 
         let err_missing_proxy = check_static_rules(
             &["MATCH,Missing".to_string()],

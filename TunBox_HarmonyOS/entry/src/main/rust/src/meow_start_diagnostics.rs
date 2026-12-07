@@ -10,6 +10,14 @@ pub(crate) const BUILD_CONFIG: &str =
 // native error fragments, not verdicts inferred from the subscription itself.
 const REASONS: &[(&str, &str)] = &[
     ("invalid sni fragment", "encrypted DNS nameserver has an invalid SNI fragment"),
+    ("dns.respect-rules is on but 'proxy-server-nameserver' is empty", "dns.respect-rules requires proxy-server-nameserver"),
+    ("dns.respect-rules is on and", "dns.respect-rules requires IP-literal default-nameserver"),
+    ("which collides with the reserved dns.respect-rules", "proxy name collides with reserved dns.respect-rules sentinel"),
+    ("proxy tag", "DNS nameserver uses a reserved proxy tag"),
+    ("which is not defined", "DNS nameserver references an unknown proxy"),
+    ("unknown nameserver parameter", "DNS nameserver has an unsupported parameter"),
+    ("parameter section must be the last", "DNS nameserver has malformed query parameters"),
+    ("parameters are only valid on tls://", "plain DNS nameserver cannot carry query parameters"),
     ("requires a build with the 'dns-quic' feature", "DNS over HTTP/3 requires dns-quic support"),
     ("requires the 'quic-dns' cargo feature", "DNS over QUIC requires quic-dns support"),
     ("a quic upstream (quic:// or ?h3=) dialed through a proxy needs an ip-literal", "proxied QUIC DNS upstream requires an IP literal"),
@@ -94,6 +102,16 @@ const REASONS: &[(&str, &str)] = &[
     ("tun.auto-route", "invalid TUN auto-route setting"),
     ("ntp.", "invalid NTP configuration"),
     ("global-ua", "invalid global-ua header value"),
+    ("lan-allowed-ips", "invalid lan-allowed-ips CIDR"),
+    ("lan-disallowed-ips", "invalid lan-disallowed-ips CIDR"),
+    ("authentication:", "invalid authentication entry"),
+    ("skip-auth-prefixes:", "invalid skip-auth-prefixes CIDR"),
+    ("tcp-keepalive", "invalid tcp-keepalive configuration"),
+    ("keep-alive-", "invalid outbound keep-alive configuration"),
+    ("tcp-idle-timeout", "invalid tcp-idle-timeout"),
+    ("max-connections exceeds", "max-connections exceeds runtime limit"),
+    ("auto-update-interval", "invalid geodata auto-update interval"),
+    ("geo-update-interval", "invalid geodata update interval"),
     ("meow requires a verified physical network", "no verified physical network"),
     ("physical network changed during meow startup", "physical network changed during startup"),
     ("physical network changed while attaching meow", "physical network changed during TUN attachment"),
@@ -235,6 +253,18 @@ mod tests {
             (
                 "rules item 447: \"DOMAIN-SUFFIX,secret.invalid,SecretGroup\": a dead domain payload — it can never match a normalized host",
                 "rule contains a dead domain payload",
+            ),
+            (
+                "dns.respect-rules is on but 'proxy-server-nameserver' is empty; secret",
+                "dns.respect-rules requires proxy-server-nameserver",
+            ),
+            (
+                "nameserver '8.8.8.8#SecretGroup' references proxy 'SecretGroup', which is not defined",
+                "DNS nameserver references an unknown proxy",
+            ),
+            (
+                "lan-allowed-ips[0]: 'secret-bad' is not a CIDR",
+                "invalid lan-allowed-ips CIDR",
             ),
         ];
         for (raw, expected_reason) in cases {

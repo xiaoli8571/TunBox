@@ -701,23 +701,35 @@ export class RuntimeConfigBuilder {
     for (const g of groupInfos) {
       if (g.type === 'select' && g.name !== 'GLOBAL') { out.groupName = g.name; break; }
     }
-    for (const tgt of rules) {
+    for (const rule of rules) {
       if (out.groupName.length > 0) { break; }
+      const tgt: string = RuntimeConfigBuilder.ruleTargetOf(rule);
       const g: YamlGroupInfo | null = RuntimeConfigBuilder.findGroup(groupInfos, tgt);
       if (g !== null && g.type === 'select') { out.groupName = g.name; break; }
     }
     if (out.groupName.length === 0) {
-      for (const tgt of rules) {
+      for (const rule of rules) {
+        const tgt: string = RuntimeConfigBuilder.ruleTargetOf(rule);
         const g: YamlGroupInfo | null = RuntimeConfigBuilder.findGroup(groupInfos, tgt);
         if (g !== null) { out.groupName = g.name; break; }
       }
     }
     if (out.groupName.length === 0 && groupInfos.length > 0) { out.groupName = groupInfos[0].name; }
+    if (out.groupName.length === 0 && groupInfos.length === 0) {
+      for (const rule of rules) {
+        if (RuntimeConfigBuilder.ruleTargetOf(rule) === 'GLOBAL') {
+          out.groupName = 'GLOBAL';
+          break;
+        }
+      }
+    }
     // 成员 = 内核 map 里该组的直接成员（providers 动态成员此时还不在静态列表里，
     // 由 providerIntent 分支放行用户所选名——与内核目录对齐后由 PUT 校验）。
+    // 裸节点订阅走内置 GLOBAL 组时，静态成员即 proxies 列表。
     const ruleGroup: YamlGroupInfo | null = out.groupName.length > 0
       ? RuntimeConfigBuilder.findGroup(groupInfos, out.groupName) : null;
-    const members: string[] = ruleGroup !== null ? ruleGroup.members : [];
+    const members: string[] = ruleGroup !== null ? ruleGroup.members
+      : (out.groupName === 'GLOBAL' ? proxies : []);
     const preferred: string = preferredName.startsWith('__') ? '' : preferredName.trim();
     out.nodeName = RuntimeConfigBuilder.kernelLeafFor(Array.from(groupNames), preferred);
     if (out.nodeName.length === 0) {
@@ -776,9 +788,13 @@ export class RuntimeConfigBuilder {
       }
     }
     if (out.groupName.length === 0 && groups.length > 0) { out.groupName = groups[0].name; }
+    if (out.groupName.length === 0 && groups.length === 0 && rules.includes('GLOBAL')) {
+      out.groupName = 'GLOBAL';
+    }
     const ruleGroup: YamlGroupInfo | null = out.groupName.length > 0
       ? RuntimeConfigBuilder.findGroup(groups, out.groupName) : null;
-    const members: string[] = ruleGroup !== null ? ruleGroup.members : [];
+    const members: string[] = ruleGroup !== null ? ruleGroup.members
+      : (out.groupName === 'GLOBAL' ? proxies : []);
 
     // FlClash 语义（2026-11-05 收口）：精确命中（含归一化名等价）→ 找不到就如实
     // unmatched。地区关键词自愈、组内首叶子替换、任意叶子兜底、信息条目过滤
@@ -872,6 +888,23 @@ export class RuntimeConfigBuilder {
     if (cur.length >= 2) { runs.push(cur); }
     runs.sort((a: string, b: string): number => b.length - a.length);
     return runs;
+  }
+
+  private static ruleTargetOf(rawRule: string): string {
+    const trimmed: string = rawRule.trim();
+    if (trimmed.length === 0) { return ''; }
+    const parts: string[] = trimmed.split(',');
+    if (parts.length === 1) { return trimmed; }
+    let index: number = parts.length - 1;
+    while (index > 1) {
+      const field: string = parts[index].trim().toUpperCase();
+      if (field === 'SRC' || field === 'NO-RESOLVE') {
+        index -= 1;
+      } else {
+        break;
+      }
+    }
+    return parts[index].trim();
   }
 
   private static findGroup(groups: YamlGroupInfo[], name: string): YamlGroupInfo | null {

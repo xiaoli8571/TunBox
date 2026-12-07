@@ -652,7 +652,9 @@ export class TunBoxProfileBuilder {
         const first = mapOf(groups[0]);
         if (first !== null && typeof first['name'] === 'string') { target = first['name'] as string; }
       }
-      if (target.length === 0 || ['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'].includes(target)) {
+      const bareGlobal = target === 'GLOBAL'
+        || (target.length === 0 && groups.length === 0 && rules.length === 0);
+      if (!bareGlobal && (target.length === 0 || ['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'].includes(target))) {
         result.error = '本订阅没有可用于智能选择的代理出口';
         return;
       }
@@ -661,14 +663,22 @@ export class TunBoxProfileBuilder {
       parent['name'] = parentName;
       parent['type'] = 'select';
       parent['hidden'] = true;
-      parent['proxies'] = [smartName, target];
+      // Built-in GLOBAL contains all proxy-groups; placing GLOBAL inside a select
+      // group would create a cycle (`parent -> GLOBAL -> parent`). Wrap Smart and
+      // the eligible proxies directly instead.
+      parent['proxies'] = bareGlobal ? [smartName, ...candidates] : [smartName, target];
+      if (bareGlobal && providerNames.length > 0) { parent['use'] = providerNames; }
       groups.unshift(parent);
-      raw['rules'] = rules.map((rule: string): string => {
-        const parts = rule.split(',');
-        const index = TunBoxProfileBuilder.ruleTargetIndex(rule);
-        if (index > 0 && parts[index].trim() === target) { parts[index] = parentName; }
-        return parts.join(',');
-      });
+      if (bareGlobal && rules.length === 0) {
+        raw['rules'] = [`MATCH,${parentName}`];
+      } else {
+        raw['rules'] = rules.map((rule: string): string => {
+          const parts = rule.split(',');
+          const index = TunBoxProfileBuilder.ruleTargetIndex(rule);
+          if (index > 0 && parts[index].trim() === target) { parts[index] = parentName; }
+          return parts.join(',');
+        });
+      }
       result.smartParentGroupName = parentName;
     }
     groups.push(smart);
@@ -1134,13 +1144,34 @@ export class TunBoxProfileBuilder {
     // 3.10 rules（FlClash task.dart:338-373）：保留全部附加规则，不设目标白名单；
     //     仅把附加规则里 target=MATCH 的项替换为选定 matchTarget（缺省 = 最后 profile MATCH）。
     //     [...added, ...profile] 前置；no-resolve 等参数原样保留。
+    //     例外（裸节点订阅）：订阅没有任何自定义策略组且没有任何规则（仅 proxies / proxy-providers，
+    //     例如 Sub-Store 节点清单或分享链接列表），在 rule 模式下内核无规则可命中会全部落到 DIRECT，
+    //     且启动确认找不到规则出口。此时不合成伪造策略组，直接补一条尾规则 `MATCH,GLOBAL`，
+    //     让内核内置 GLOBAL 组承担出口与热切换。
     const profileRules = stringListOf(raw['rules']);
+    const rawGroupsList = Array.isArray(raw['proxy-groups']) ? raw['proxy-groups'] as Object[] : [];
+    let hasNonGlobalGroup = false;
+    for (const item of rawGroupsList) {
+      const g = mapOf(item);
+      if (g !== null && typeof g['name'] === 'string' && g['name'] !== 'GLOBAL') {
+        hasNonGlobalGroup = true;
+        break;
+      }
+    }
+    const rawProxiesCount = Array.isArray(raw['proxies']) ? (raw['proxies'] as Object[]).length : 0;
+    const rawProxyProviders = mapOf(raw['proxy-providers']);
+    const hasOutbounds = rawProxiesCount > 0
+      || (rawProxyProviders !== null && Object.keys(rawProxyProviders).length > 0);
+    const bareProxies = !hasNonGlobalGroup && profileRules.length === 0 && hasOutbounds;
     // The producer emits only intentional additions in profile mode, with MATCH
     // as the app's proxy-policy placeholder. Never silently drop user rules here.
     const addedRules = stringListOf(overlay['rules']);
     let replacementTarget = input.matchTarget.trim();
     if (replacementTarget.length === 0) {
       replacementTarget = TunBoxProfileBuilder.lastMatchTarget(profileRules);
+    }
+    if (replacementTarget.length === 0 && bareProxies) {
+      replacementTarget = 'GLOBAL';
     }
     const finalAddedRules: string[] = [];
     for (const rule of addedRules) {
@@ -1150,7 +1181,9 @@ export class TunBoxProfileBuilder {
         finalAddedRules.push(rule);
       }
     }
-    raw['rules'] = [...finalAddedRules, ...profileRules];
+    const bareFallback: string[] = bareProxies && TunBoxProfileBuilder.lastMatchTarget(finalAddedRules).length === 0
+      ? ['MATCH,GLOBAL'] : [];
+    raw['rules'] = [...finalAddedRules, ...profileRules, ...bareFallback];
     applied.push('rules');
 
     // Meow's top-level `lan-*-ips` accepts only a CIDR list. mihomo configs

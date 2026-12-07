@@ -207,11 +207,19 @@ pub(crate) fn start(path: &str, fd: Option<OwnedFd>, mtu: Option<u16>, ticket: u
             result.ok = ok;
         }
         Err(error) => {
-            // Keep the UI message separate. Only the safe native cause crosses
-            // into app-owned diagnostics, tied to this exact promise result.
+            // Keep raw YAML/secrets out of UI messages; expose only the safe
+            // redacted diagnostic reason alongside the summary.
             let summary = error.to_string();
             result.diagnostic = meow_start_diagnostics::describe(&summary, &format!("{error:#}"));
-            *last_error = summary;
+            crate::napi_sys::hilog_error(&format!(
+                "Meow start failed: {summary} | {}",
+                result.diagnostic
+            ));
+            *last_error = if summary == BUILD_CONFIG || summary == LOAD_CONFIG {
+                format!("{summary} [{}]", result.diagnostic)
+            } else {
+                summary
+            };
         }
     }
     result
@@ -309,6 +317,13 @@ impl Prepared {
         // Keep omitted `strict` lenient unless a config explicitly requests strict mode.
         if raw.strict.is_none() {
             raw.strict = Some(false);
+        }
+        let compat_notes = meow_config::compat_sanitize::sanitize_for_mihomo_compat(&mut raw);
+        if !compat_notes.is_empty() {
+            crate::napi_sys::hilog_info(&format!(
+                "Meow mihomo-compat sanitized: {}",
+                compat_notes.join(", ")
+            ));
         }
 
         if std::env::var_os("RUST_LOG").is_none() {

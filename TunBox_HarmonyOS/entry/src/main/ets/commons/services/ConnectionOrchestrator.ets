@@ -1341,6 +1341,16 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
             }
           }
           let ignored = 0;
+          const safeDecode = (rawText: string): string => {
+            try { return decodeURIComponent(rawText); } catch (_e) { return rawText; }
+          };
+          const isBenignMihomoDnsParam = (component: string): boolean => {
+            const eq = component.indexOf('=');
+            if (eq <= 0) { return false; }
+            const key = component.substring(0, eq).toLowerCase();
+            return key === 'ecs' || key === 'ecs-override' || key === 'disable-ipv4'
+              || key === 'disable-ipv6' || key === 'raw' || key === 'prefer-h3';
+          };
           const migrate = (entry: Object): Object => {
             if (entry === 'system' || entry === 'dhcp://system') { return 'system://'; }
             if (typeof entry !== 'string') { return entry; }
@@ -1349,15 +1359,16 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
               if (hash < 0) { return entry; }
               const tail = entry.substring(hash + 1);
               if (tail.includes('?') || (!tail.includes('&') && !tail.includes('='))) { return entry; }
-              const parts = decodeURIComponent(tail).split('&');
+              const parts = safeDecode(tail).split('&');
               let proxy = '';
               for (const component of parts) {
+                if (component.length === 0) { continue; }
                 if (!component.includes('=') && proxies.has(component) && proxy.length === 0) { proxy = component; continue; }
                 if (component === 'skip-cert-verify=true' || component === 'skip-cert-verify=false') {
                   if (component.endsWith('true')) { ignored++; }
                   continue;
                 }
-                if (component === 'h3=false') { continue; }
+                if (component === 'h3=false' || component === 'h3=true' || isBenignMihomoDnsParam(component)) { continue; }
                 throw new Error('DNS 上游使用了无法安全迁移的代理标签或参数；请检查配置');
               }
               const base = entry.substring(0, hash);
@@ -1370,7 +1381,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
             // Meow: an encrypted fragment is SNI; proxy and h3 use the last query section.
             // Do not touch already-canonical Meow SNI followed by its query section.
             if (tail.includes('?')) { return entry; }
-            const fragment = decodeURIComponent(tail);
+            const fragment = safeDecode(tail);
             const parts = fragment.split('&');
             const params: string[] = [];
             let proxy = '';
@@ -1387,16 +1398,18 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
               }
             }
             for (const component of parts) {
+              if (component.length === 0) { continue; }
               const eq = component.indexOf('=');
               if (eq < 0 && proxies.has(component) && proxy.length === 0) { proxy = component; continue; }
               if (component === 'skip-cert-verify=true' || component === 'skip-cert-verify=false') {
                 skipVerify = component.endsWith('true');
                 continue;
               }
-              if (entry.startsWith('https://') && (component === 'h3=true' || component === 'h3=false')) {
-                h3 = component;
+              if (component === 'h3=true' || component === 'h3=false') {
+                if (entry.startsWith('https://')) { h3 = component; }
                 continue;
               }
+              if (isBenignMihomoDnsParam(component)) { continue; }
               throw new Error('加密 DNS 使用了无法安全迁移的代理标签或参数；请使用 Meow 的 ?proxy= 或明确的 SNI');
             }
             const base = entry.substring(0, hash);
@@ -1408,7 +1421,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
             if (proxy.length > 0 && proxy !== 'DIRECT') { params.push('proxy=' + encodeURIComponent(proxy)); }
             if (h3.length > 0) { params.push(h3); }
             if (skipVerify) { ignored++; }
-            return base + (params.length > 0 ? '?' + params.join('&') : '');
+            const sep = base.includes('?') ? '&' : '?';
+            return base + (params.length > 0 ? sep + params.join('&') : '');
           };
           for (const key of ['nameserver', 'fallback', 'default-nameserver', 'proxy-server-nameserver',
             'direct-nameserver']) {

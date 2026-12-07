@@ -1601,6 +1601,61 @@ fn parse_xhttp_extra(extra: &JsonValue, opts: &mut IndexMap<String, YamlValue>) 
     }
 }
 
+fn split_ws_path_early_data(
+    raw_path: &str,
+    network: &str,
+    ws_opts: &mut IndexMap<String, YamlValue>,
+) -> String {
+    if !raw_path.contains('?') {
+        return raw_path.to_string();
+    }
+    let path_url = parse_go_url(raw_path);
+    if !path_url.ok {
+        return raw_path.to_string();
+    }
+    let mut pq = path_url.query();
+    let early_data = pq.get("ed").to_string();
+    let early_data_header = pq.get("eh").to_string();
+    let mut changed = false;
+
+    if !early_data.is_empty() {
+        if let Some(med) = atoi_go(&early_data) {
+            if network == "ws" {
+                ws_opts.insert("max-early-data".to_string(), YamlValue::num(med as f64));
+                ws_opts.insert(
+                    "early-data-header-name".to_string(),
+                    YamlValue::str("Sec-WebSocket-Protocol"),
+                );
+            } else {
+                ws_opts.insert(
+                    "v2ray-http-upgrade-fast-open".to_string(),
+                    YamlValue::bool(true),
+                );
+            }
+            pq.del("ed");
+            changed = true;
+        }
+    }
+    if !early_data_header.is_empty() {
+        ws_opts.insert(
+            "early-data-header-name".to_string(),
+            YamlValue::str(early_data_header),
+        );
+        pq.del("eh");
+        changed = true;
+    }
+
+    if !changed {
+        return raw_path.to_string();
+    }
+    let encoded = pq.encode();
+    if encoded.is_empty() {
+        path_url.path
+    } else {
+        format!("{}?{}", path_url.path, encoded)
+    }
+}
+
 fn handle_v_share_link(
     names: &mut HashMap<String, usize>,
     u: &GoUrl,
@@ -1748,8 +1803,11 @@ fn handle_v_share_link(
                 YamlValue::str(rand_user_agent(&format!("{}{}", u.raw, scheme))),
             );
             headers.insert("Host".to_string(), YamlValue::str(query.get("host")));
-            ws_opts.insert("path".to_string(), YamlValue::str(query.get("path")));
+            let raw_path = query.get("path");
+            ws_opts.insert("path".to_string(), YamlValue::str(raw_path));
             ws_opts.insert("headers".to_string(), YamlValue::map(headers));
+            let clean_path = split_ws_path_early_data(raw_path, &network, &mut ws_opts);
+            ws_opts.insert("path".to_string(), YamlValue::str(clean_path));
 
             let early_data = query.get("ed");
             if !early_data.is_empty() {
@@ -2035,8 +2093,33 @@ fn branch_trojan(
             "User-Agent".to_string(),
             YamlValue::str(rand_user_agent(&format!("{}{}", u.raw, scheme))),
         );
-        ws_opts.insert("path".to_string(), YamlValue::str(query.get("path")));
+        let ws_host = query.get("host");
+        if sni.is_empty() && !ws_host.is_empty() {
+            headers.insert("Host".to_string(), YamlValue::str(ws_host));
+        }
+        let raw_path = query.get("path");
+        ws_opts.insert("path".to_string(), YamlValue::str(raw_path));
         ws_opts.insert("headers".to_string(), YamlValue::map(headers));
+        let clean_path = split_ws_path_early_data(raw_path, "ws", &mut ws_opts);
+        ws_opts.insert("path".to_string(), YamlValue::str(clean_path));
+
+        let early_data = query.get("ed");
+        if !early_data.is_empty() {
+            if let Some(med) = atoi_go(early_data) {
+                ws_opts.insert("max-early-data".to_string(), YamlValue::num(med as f64));
+                ws_opts.insert(
+                    "early-data-header-name".to_string(),
+                    YamlValue::str("Sec-WebSocket-Protocol"),
+                );
+            }
+        }
+        let early_data_header = query.get("eh");
+        if !early_data_header.is_empty() {
+            ws_opts.insert(
+                "early-data-header-name".to_string(),
+                YamlValue::str(early_data_header),
+            );
+        }
         m.insert("ws-opts".to_string(), YamlValue::map(ws_opts));
     } else if network == "grpc" {
         let mut grpc_opts = IndexMap::new();
@@ -3121,5 +3204,48 @@ mod tests {
         );
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0]["name"], "good");
+    }
+
+    #[test]
+    fn vless_and_trojan_ws_path_embedded_early_data() {
+        let vl = parse_json_array(
+            "vless://11111111-2222-4333-8444-555555555555@edge.example.com:443?encryption=none&security=tls&sni=app.example.com&type=ws&host=app.example.com&path=%2Fvl-path%3Fed%3D2048#VL-ED",
+        );
+        assert_eq!(vl.len(), 1);
+        assert_eq!(vl[0]["ws-opts"]["path"], "/vl-path");
+        assert_eq!(vl[0]["ws-opts"]["max-early-data"], 2048);
+        assert_eq!(vl[0]["ws-opts"]["early-data-header-name"], "Sec-WebSocket-Protocol");
+        assert_eq!(vl[0]["ws-opts"]["headers"]["Host"], "app.example.com");
+
+        let vl_keep = parse_json_array(
+            "vless://11111111-2222-4333-8444-555555555555@edge.example.com:443?security=tls&type=ws&host=app.example.com&path=%2Fvl%3Ffoo%3Dbar%26ed%3D1024%26eh%3DX-ED#VL-KEEP",
+        );
+        assert_eq!(vl_keep.len(), 1);
+        assert_eq!(vl_keep[0]["ws-opts"]["path"], "/vl?foo=bar");
+        assert_eq!(vl_keep[0]["ws-opts"]["max-early-data"], 1024);
+        assert_eq!(vl_keep[0]["ws-opts"]["early-data-header-name"], "X-ED");
+
+        let tj = parse_json_array(
+            "trojan://secret@edge.example.com:443?security=tls&sni=app.example.com&type=ws&host=app.example.com&path=%2Ftr-path%3Fed%3D2048#TJ-ED",
+        );
+        assert_eq!(tj.len(), 1);
+        assert_eq!(tj[0]["ws-opts"]["path"], "/tr-path");
+        assert_eq!(tj[0]["ws-opts"]["max-early-data"], 2048);
+        assert_eq!(tj[0]["ws-opts"]["early-data-header-name"], "Sec-WebSocket-Protocol");
+
+        let tj_no_sni = parse_json_array(
+            "trojan://secret@edge.example.com:443?type=ws&host=front.example.com&path=%2Ftr%3Fed%3D2048#TJ-HOST",
+        );
+        assert_eq!(tj_no_sni.len(), 1);
+        assert_eq!(tj_no_sni[0]["ws-opts"]["path"], "/tr");
+        assert_eq!(tj_no_sni[0]["ws-opts"]["headers"]["Host"], "front.example.com");
+        assert_eq!(tj_no_sni[0]["ws-opts"]["max-early-data"], 2048);
+
+        let vl_bad_ed = parse_json_array(
+            "vless://11111111-2222-4333-8444-555555555555@edge.example.com:443?security=tls&type=ws&path=%2Fvl%3Fed%3Dabc#VL-BAD",
+        );
+        assert_eq!(vl_bad_ed.len(), 1);
+        assert_eq!(vl_bad_ed[0]["ws-opts"]["path"], "/vl?ed=abc");
+        assert!(vl_bad_ed[0]["ws-opts"].get("max-early-data").is_none());
     }
 }

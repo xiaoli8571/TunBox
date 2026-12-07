@@ -401,11 +401,69 @@ pub fn split_port_hopping(raw_port_text: &str) -> (String, String) {
     (first.to_string(), raw.to_string())
 }
 
+fn is_valid_early_data_digits(val: &str) -> bool {
+    (1..=6).contains(&val.len()) && val.bytes().all(|b| b.is_ascii_digit())
+}
+
 pub fn normalize_early_data(network: &str, params: &mut IndexMap<String, String>) {
+    if (network == "ws" || network == "httpupgrade") && params.contains_key("ws-path") {
+        let raw_path = params.get("ws-path").cloned().unwrap_or_default();
+        if let Some(qmark) = raw_path.find('?') {
+            let base = &raw_path[..qmark];
+            let query = &raw_path[qmark + 1..];
+            let mut kept: Vec<&str> = Vec::new();
+            let mut extracted_ed: Option<String> = None;
+            let mut extracted_eh: Option<String> = None;
+            let mut changed = false;
+            for part in query.split('&') {
+                if part.is_empty() {
+                    continue;
+                }
+                if let Some((k, v)) = part.split_once('=') {
+                    if k == "ed" && is_valid_early_data_digits(v) {
+                        if extracted_ed.is_none() {
+                            extracted_ed = Some(v.to_string());
+                        }
+                        changed = true;
+                        continue;
+                    }
+                    if k == "eh" && !v.is_empty() {
+                        if extracted_eh.is_none() {
+                            extracted_eh = Some(percent_decode(v));
+                        }
+                        changed = true;
+                        continue;
+                    }
+                }
+                kept.push(part);
+            }
+            if changed {
+                let clean = if kept.is_empty() {
+                    base.to_string()
+                } else {
+                    format!("{base}?{}", kept.join("&"))
+                };
+                params.insert("ws-path".to_string(), clean);
+                if let Some(ed_val) = extracted_ed {
+                    if network == "ws" {
+                        if !params.contains_key("ws-early-data") {
+                            params.insert("ws-early-data".to_string(), ed_val);
+                        }
+                    } else if !params.contains_key("ws-early-data-fast-open") {
+                        params.insert("ws-early-data-fast-open".to_string(), ed_val);
+                    }
+                }
+                if let Some(eh_val) = extracted_eh {
+                    if !params.contains_key("ws-early-data-header-name") {
+                        params.insert("ws-early-data-header-name".to_string(), eh_val);
+                    }
+                }
+            }
+        }
+    }
     if let Some(fast) = params.get("ws-early-data-fast-open").cloned() {
         if !fast.is_empty() {
-            let valid = (1..=6).contains(&fast.len()) && fast.bytes().all(|b| b.is_ascii_digit());
-            if valid {
+            if is_valid_early_data_digits(&fast) {
                 params.insert("ws-early-data-fast-open".to_string(), "true".to_string());
             } else {
                 params.shift_remove("ws-early-data-fast-open");
@@ -418,8 +476,7 @@ pub fn normalize_early_data(network: &str, params: &mut IndexMap<String, String>
     if ed.is_empty() {
         return;
     }
-    let valid_ed = (1..=6).contains(&ed.len()) && ed.bytes().all(|b| b.is_ascii_digit());
-    if !valid_ed {
+    if !is_valid_early_data_digits(&ed) {
         params.shift_remove("ws-early-data");
         return;
     }
@@ -585,6 +642,7 @@ fn parse_vmess(sub_id: &str, raw: &str, body: &str) -> UriParseOutcome {
     } else {
         "tcp"
     };
+    normalize_early_data(eff_net, &mut params);
     finish(sub_id, "vmess", raw, &name, &server, &port_raw, eff_net, tls, params, unknown)
 }
 
@@ -851,6 +909,31 @@ mod tests {
         assert_eq!(ws.params.get("ws-early-data").map(String::as_str), Some("2048"));
         assert_eq!(
             ws.params.get("ws-early-data-header-name").map(String::as_str),
+            Some("Sec-WebSocket-Protocol")
+        );
+
+        let embedded = parse(
+            "vless://11111111-1111-1111-1111-111111111111@edge.example:443?encryption=none&security=tls&type=ws&host=app.example&path=%2Fvl-path%3Ffoo%3D1%26ed%3D2048#VL-ED",
+            "",
+        );
+        assert!(embedded.ok);
+        assert_eq!(embedded.params.get("ws-path").map(String::as_str), Some("/vl-path?foo=1"));
+        assert_eq!(embedded.params.get("ws-early-data").map(String::as_str), Some("2048"));
+        assert_eq!(
+            embedded.params.get("ws-early-data-header-name").map(String::as_str),
+            Some("Sec-WebSocket-Protocol")
+        );
+
+        let tr_embedded = parse(
+            "trojan://pw@edge.example:443?security=tls&sni=app.example&type=ws&host=app.example&path=%2Ftr-path%3Fed%3D2048#TR-ED",
+            "",
+        );
+        assert!(tr_embedded.ok);
+        assert_eq!(tr_embedded.params.get("ws-path").map(String::as_str), Some("/tr-path"));
+        assert_eq!(tr_embedded.params.get("ws-host").map(String::as_str), Some("app.example"));
+        assert_eq!(tr_embedded.params.get("ws-early-data").map(String::as_str), Some("2048"));
+        assert_eq!(
+            tr_embedded.params.get("ws-early-data-header-name").map(String::as_str),
             Some("Sec-WebSocket-Protocol")
         );
     }

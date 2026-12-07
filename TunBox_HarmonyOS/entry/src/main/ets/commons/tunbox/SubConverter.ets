@@ -1880,6 +1880,45 @@ function jsonToYaml(v: JsonNode): YamlValue {
   return YamlValue.nul();
 }
 
+function splitWsPathEarlyData(rawPath: string, network: string, wsOpts: Map<string, YamlValue>): string {
+  if (!rawPath.includes('?')) {
+    return rawPath;
+  }
+  const pathUrl = parseGoUrl(rawPath);
+  if (!pathUrl.ok) {
+    return rawPath;
+  }
+  const pq = pathUrl.query();
+  const earlyData = pq.get('ed');
+  const earlyDataHeader = pq.get('eh');
+  let changed = false;
+
+  if (earlyData.length > 0) {
+    const med = atoiGo(earlyData);
+    if (med !== null) {
+      if (network === 'ws') {
+        wsOpts.set('max-early-data', YamlValue.num(med));
+        wsOpts.set('early-data-header-name', YamlValue.str('Sec-WebSocket-Protocol'));
+      } else {
+        wsOpts.set('v2ray-http-upgrade-fast-open', YamlValue.bool(true));
+      }
+      pq.del('ed');
+      changed = true;
+    }
+  }
+  if (earlyDataHeader.length > 0) {
+    wsOpts.set('early-data-header-name', YamlValue.str(earlyDataHeader));
+    pq.del('eh');
+    changed = true;
+  }
+
+  if (!changed) {
+    return rawPath;
+  }
+  const encoded = pq.encode();
+  return encoded.length === 0 ? pathUrl.path : pathUrl.path + '?' + encoded;
+}
+
 /**
  * `handleVShareLink`：vless / vmess(AEAD) 共用的字段填充。
  * 返回 false 表示「整条丢弃」（对应 Go 的 error）。
@@ -1995,8 +2034,11 @@ function handleVShareLink(names: Map<string, number>, u: GoUrl, scheme: string,
     const wsOpts = new Map<string, YamlValue>();
     headers.set('User-Agent', YamlValue.str(randUserAgent(u.raw + scheme)));
     headers.set('Host', YamlValue.str(query.get('host')));
-    wsOpts.set('path', YamlValue.str(query.get('path')));
+    const rawPath = query.get('path');
+    wsOpts.set('path', YamlValue.str(rawPath));
     wsOpts.set('headers', YamlValue.map(headers));
+    const cleanPath = splitWsPathEarlyData(rawPath, network, wsOpts);
+    wsOpts.set('path', YamlValue.str(cleanPath));
 
     const earlyData = query.get('ed');
     if (earlyData.length > 0) {
@@ -2218,8 +2260,28 @@ function branchTrojan(line: string, scheme: string, names: Map<string, number>,
     const headers = new Map<string, YamlValue>();
     const wsOpts = new Map<string, YamlValue>();
     headers.set('User-Agent', YamlValue.str(randUserAgent(u.raw + scheme)));
-    wsOpts.set('path', YamlValue.str(query.get('path')));
+    const wsHost = query.get('host');
+    if (sni.length === 0 && wsHost.length > 0) {
+      headers.set('Host', YamlValue.str(wsHost));
+    }
+    const rawPath = query.get('path');
+    wsOpts.set('path', YamlValue.str(rawPath));
     wsOpts.set('headers', YamlValue.map(headers));
+    const cleanPath = splitWsPathEarlyData(rawPath, 'ws', wsOpts);
+    wsOpts.set('path', YamlValue.str(cleanPath));
+
+    const earlyData = query.get('ed');
+    if (earlyData.length > 0) {
+      const med = atoiGo(earlyData);
+      if (med !== null) {
+        wsOpts.set('max-early-data', YamlValue.num(med));
+        wsOpts.set('early-data-header-name', YamlValue.str('Sec-WebSocket-Protocol'));
+      }
+    }
+    const earlyDataHeader = query.get('eh');
+    if (earlyDataHeader.length > 0) {
+      wsOpts.set('early-data-header-name', YamlValue.str(earlyDataHeader));
+    }
     m.set('ws-opts', YamlValue.map(wsOpts));
   } else if (network === 'grpc') {
     const grpcOpts = new Map<string, YamlValue>();
