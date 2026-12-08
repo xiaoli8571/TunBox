@@ -452,9 +452,21 @@ export class TunBoxProfileBuilder {
       if (source !== null) {
         for (const key of ['ipv6', 'enhanced-mode', 'fake-ip-range', 'fake-ip-range6',
           'fake-ip-filter', 'fake-ip-filter-mode', 'cache-algorithm', 'disable-cache',
-          'proxy-server-nameserver', 'proxy-server-nameserver-policy']) {
+          'use-hosts', 'use-system-hosts']) {
           const value = source[key];
           if (value !== undefined && value !== null) { dns[key] = value; }
+        }
+        const usableProxyNs = TunBoxProfileBuilder.filterUsableProfileDnsList(
+          stringListOf(source['proxy-server-nameserver'])
+        );
+        if (usableProxyNs.length > 0) {
+          dns['proxy-server-nameserver'] = usableProxyNs;
+        }
+        const usableProxyPolicy = TunBoxProfileBuilder.filterUsableProfileDnsPolicy(
+          mapOf(source['proxy-server-nameserver-policy'])
+        );
+        if (usableProxyPolicy !== null) {
+          dns['proxy-server-nameserver-policy'] = usableProxyPolicy;
         }
         // 只保留拒绝策略，不让订阅的业务 DNS 策略绕过受保护上游。
         const sourcePolicy = mapOf(source['nameserver-policy']);
@@ -1033,23 +1045,26 @@ export class TunBoxProfileBuilder {
     const overlayDns = mapOf(overlay['dns']);
     const useAppDns = overlayDns !== null
       && (input.dnsOverrideEnabled || input.dnsLeakProtectionEnabled || !isEnableDns);
+    const sanitizedBaseDns = baseDns !== null
+      ? TunBoxProfileBuilder.sanitizeProfileDnsUpstreams(baseDns, overlayDns, !useAppDns) : null;
     let rawDns: Record<string, Object> = {};
     if (useAppDns && overlayDns !== null) {
       TunBoxProfileBuilder.setAll(rawDns, overlayDns);
       // 机场入口解析不能被公共 DNS 抢答；专用上游替换，不拼接公共列表。
-      if (isEnableDns && baseDns !== null) {
-        if (stringListOf(baseDns['proxy-server-nameserver']).length > 0) {
-          rawDns['proxy-server-nameserver'] = baseDns['proxy-server-nameserver'];
+      if (isEnableDns && sanitizedBaseDns !== null) {
+        const usableProxyNs = stringListOf(sanitizedBaseDns['proxy-server-nameserver']);
+        if (usableProxyNs.length > 0) {
+          rawDns['proxy-server-nameserver'] = usableProxyNs;
         }
         // 默认应用策略与机场策略按域名合并，同域名由机场值覆盖。
         const policyKeys: string[] = input.dnsLeakProtectionEnabled
           ? ['proxy-server-nameserver-policy'] : ['nameserver-policy', 'proxy-server-nameserver-policy'];
         for (const key of policyKeys) {
-          const policy = mapOf(baseDns[key]);
+          const policy = mapOf(sanitizedBaseDns[key]);
           const inheritedPolicy = key === 'proxy-server-nameserver-policy'
-            && stringListOf(baseDns['proxy-server-nameserver']).length === 0
+            && usableProxyNs.length === 0
             && stringListOf(rawDns['proxy-server-nameserver']).length > 0
-            ? mapOf(baseDns['nameserver-policy']) : null;
+            ? mapOf(sanitizedBaseDns['nameserver-policy']) : null;
           if (policy !== null || inheritedPolicy !== null) {
             const merged: Record<string, Object> = {};
             const appPolicy = mapOf(rawDns[key]);
@@ -1061,8 +1076,8 @@ export class TunBoxProfileBuilder {
           }
         }
       }
-    } else if (baseDns !== null) {
-      TunBoxProfileBuilder.setAll(rawDns, baseDns);
+    } else if (sanitizedBaseDns !== null) {
+      TunBoxProfileBuilder.setAll(rawDns, sanitizedBaseDns);
       const authored = sourceDns !== null ? Object.keys(sourceDns) : [];
       // 旧 ensureFakeIpForProfileDns：只补未声明的模式/IPv4 池/最小过滤表。
       // 已声明的模式沿用 native 规范值，不能把默认填充的 redir-host 当用户选择。
@@ -1281,6 +1296,280 @@ export class TunBoxProfileBuilder {
       return String(value);
     }
     return '';
+  }
+
+  /**
+   * 判断单个 DNS 上游是否指向本机回环或未指定地址（127.0.0.0/8、0.0.0.0、::1、::、localhost）。
+   * 常见于订阅把 `proxy-server-nameserver` 指回自身 `dns.listen`（如 `udp://127.0.0.1:7874`）
+   * 或路由器 OpenClash/SmartDNS 端口；应用接管 `dns.listen` 并在移动端沙箱运行后，
+   * 这些回环地址必然不可达（ECONNREFUSED）或引发自回环/FakeIP 死锁。
+   */
+  static isLoopbackOrUnspecifiedDnsUpstream(entry: string): boolean {
+    const trimmed = entry.trim();
+    if (trimmed.length === 0) { return false; }
+    let end = trimmed.length;
+    const q = trimmed.indexOf('?');
+    if (q >= 0 && q < end) { end = q; }
+    const h = trimmed.indexOf('#');
+    if (h >= 0 && h < end) { end = h; }
+    const core = trimmed.substring(0, end).trim().toLowerCase();
+    if (core.length === 0 || core === 'system' || core.startsWith('system://')
+      || core.startsWith('dhcp://') || core.startsWith('rcode://')) {
+      return false;
+    }
+    const schemeSep = core.indexOf('://');
+    let authority = schemeSep >= 0 ? core.substring(schemeSep + 3) : core;
+    const slash = authority.indexOf('/');
+    if (slash >= 0) { authority = authority.substring(0, slash); }
+    const at = authority.lastIndexOf('@');
+    if (at >= 0) { authority = authority.substring(at + 1); }
+    authority = authority.trim();
+    if (authority.length === 0) { return false; }
+
+    let host = '';
+    if (authority.startsWith('[')) {
+      const close = authority.indexOf(']');
+      if (close < 0) { return false; }
+      host = authority.substring(1, close);
+    } else {
+      const firstColon = authority.indexOf(':');
+      const lastColon = authority.lastIndexOf(':');
+      if (firstColon >= 0 && firstColon === lastColon) {
+        const portPart = authority.substring(lastColon + 1);
+        host = /^\d+$/.test(portPart) ? authority.substring(0, lastColon) : authority;
+      } else {
+        host = authority;
+      }
+    }
+    while (host.endsWith('.')) { host = host.substring(0, host.length - 1); }
+    if (host.length === 0) { return false; }
+    if (host === 'localhost' || host.endsWith('.localhost')) { return true; }
+    if (TunBoxProfileBuilder.isLoopbackOrUnspecifiedIpv4(host)) { return true; }
+    return TunBoxProfileBuilder.isLoopbackOrUnspecifiedIpv6(host);
+  }
+
+  private static isLoopbackOrUnspecifiedIpv4(host: string): boolean {
+    const parts = host.split('.');
+    if (parts.length !== 4) { return false; }
+    const octets: number[] = [];
+    for (const part of parts) {
+      if (!/^\d{1,3}$/.test(part)) { return false; }
+      const n = Number(part);
+      if (n < 0 || n > 255) { return false; }
+      octets.push(n);
+    }
+    return octets[0] === 127 || (octets[0] === 0 && octets[1] === 0 && octets[2] === 0 && octets[3] === 0);
+  }
+
+  private static isLoopbackOrUnspecifiedIpv6(rawHost: string): boolean {
+    if (rawHost.indexOf(':') < 0) { return false; }
+    const zone = rawHost.indexOf('%');
+    let host = zone >= 0 ? rawHost.substring(0, zone) : rawHost;
+    if (host.length === 0) { return false; }
+    let trailingIpv4: number[] | null = null;
+    const lastColon = host.lastIndexOf(':');
+    if (lastColon >= 0 && host.indexOf('.', lastColon + 1) >= 0) {
+      const v4 = host.substring(lastColon + 1);
+      const parts = v4.split('.');
+      if (parts.length !== 4) { return false; }
+      const octets: number[] = [];
+      for (const part of parts) {
+        if (!/^\d{1,3}$/.test(part)) { return false; }
+        const n = Number(part);
+        if (n < 0 || n > 255) { return false; }
+        octets.push(n);
+      }
+      trailingIpv4 = octets;
+      host = host.substring(0, lastColon);
+      if (host.endsWith(':')) { host = host + ':'; }
+    }
+    const targetGroups = trailingIpv4 !== null ? 6 : 8;
+    const halves = host.split('::');
+    if (halves.length > 2) { return false; }
+    const left = halves[0].length > 0 ? halves[0].split(':') : [];
+    const right = halves.length === 2 && halves[1].length > 0 ? halves[1].split(':') : [];
+    if (halves.length === 1 && left.length !== targetGroups) { return false; }
+    if (halves.length === 2 && left.length + right.length >= targetGroups) { return false; }
+    const groups: number[] = [];
+    for (const seg of left) {
+      if (!/^[0-9a-f]{1,4}$/.test(seg)) { return false; }
+      groups.push(parseInt(seg, 16));
+    }
+    if (halves.length === 2) {
+      const zeros = targetGroups - left.length - right.length;
+      for (let i = 0; i < zeros; i++) { groups.push(0); }
+      for (const seg of right) {
+        if (!/^[0-9a-f]{1,4}$/.test(seg)) { return false; }
+        groups.push(parseInt(seg, 16));
+      }
+    }
+    if (trailingIpv4 !== null) {
+      groups.push((trailingIpv4[0] << 8) | trailingIpv4[1]);
+      groups.push((trailingIpv4[2] << 8) | trailingIpv4[3]);
+    }
+    if (groups.length !== 8) { return false; }
+    for (let i = 0; i < 5; i++) {
+      if (groups[i] !== 0) { return false; }
+    }
+    if (groups[5] === 0 && groups[6] === 0 && (groups[7] === 0 || groups[7] === 1)) { return true; }
+    if (groups[5] === 0xffff) {
+      const firstOctet = (groups[6] >> 8) & 0xff;
+      if (firstOctet === 127) { return true; }
+      if (groups[6] === 0 && groups[7] === 0) { return true; }
+    }
+    return false;
+  }
+
+  private static filterUsableProfileDnsList(entries: string[]): string[] {
+    const out: string[] = [];
+    for (const entry of entries) {
+      if (!TunBoxProfileBuilder.isLoopbackOrUnspecifiedDnsUpstream(entry)) {
+        out.push(entry);
+      }
+    }
+    return out;
+  }
+
+  private static filterUsableProfileDnsPolicy(policy: Record<string, Object> | null): Record<string, Object> | null {
+    if (policy === null) { return null; }
+    const out: Record<string, Object> = {};
+    let count = 0;
+    for (const key of Object.keys(policy)) {
+      const value = policy[key];
+      if (typeof value === 'string') {
+        if (!TunBoxProfileBuilder.isLoopbackOrUnspecifiedDnsUpstream(value)) {
+          out[key] = value;
+          count += 1;
+        }
+      } else if (Array.isArray(value)) {
+        const filtered = TunBoxProfileBuilder.filterUsableProfileDnsList(stringListOf(value));
+        if (filtered.length > 0) {
+          out[key] = filtered;
+          count += 1;
+        }
+      }
+    }
+    return count > 0 ? out : null;
+  }
+
+  private static hasNonDirectProxyTag(entry: string): boolean {
+    const s = entry.trim();
+    if (s.length === 0) { return false; }
+    const lower = s.toLowerCase();
+    if (lower === 'system' || lower.startsWith('system://') || lower.startsWith('dhcp://')
+      || lower.startsWith('rcode://')) {
+      return false;
+    }
+    const isEncrypted = lower.startsWith('https://') || lower.startsWith('tls://')
+      || lower.startsWith('quic://') || lower.startsWith('h3://');
+    if (isEncrypted) {
+      const qIdx = s.lastIndexOf('?');
+      if (qIdx >= 0) {
+        const afterQ = s.substring(qIdx + 1);
+        const hInQ = afterQ.indexOf('#');
+        const qPart = hInQ >= 0 ? afterQ.substring(0, hInQ) : afterQ;
+        for (const seg of qPart.split('&')) {
+          const eq = seg.indexOf('=');
+          if (eq > 0 && seg.substring(0, eq).trim().toLowerCase() === 'proxy') {
+            const tag = seg.substring(eq + 1).trim();
+            if (tag.length > 0 && tag.toUpperCase() !== 'DIRECT') { return true; }
+          }
+        }
+      }
+      const hIdx = s.indexOf('#');
+      if (hIdx >= 0) {
+        const afterH = s.substring(hIdx + 1);
+        const qInH = afterH.indexOf('?');
+        const frag = qInH >= 0 ? afterH.substring(0, qInH) : afterH;
+        for (const rawTok of frag.split('&')) {
+          const tok = rawTok.trim();
+          if (tok.length === 0) { continue; }
+          const eq = tok.indexOf('=');
+          if (eq > 0) {
+            if (tok.substring(0, eq).trim().toLowerCase() === 'proxy') {
+              const tag = tok.substring(eq + 1).trim();
+              if (tag.length > 0 && tag.toUpperCase() !== 'DIRECT') { return true; }
+            }
+          } else if (tok.indexOf('.') < 0 && tok.toUpperCase() !== 'DIRECT') {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    const hIdx = s.indexOf('#');
+    if (hIdx < 0) { return false; }
+    const rawTag = s.substring(hIdx + 1).split('&')[0].trim();
+    return rawTag.length > 0 && rawTag.indexOf('=') < 0 && rawTag.toUpperCase() !== 'DIRECT';
+  }
+
+  /**
+   * 清洗订阅自带的 DNS 上游（不改动原 `baseDns` 对象）：剔除在移动沙箱不可达的
+   * 本机回环/未指定上游（如 `udp://127.0.0.1:7874`），并在核心列表因此变空时兜底。
+   */
+  private static sanitizeProfileDnsUpstreams(
+    baseDns: Record<string, Object>,
+    overlayDns: Record<string, Object> | null,
+    recoverProxyNsForProfileMode: boolean
+  ): Record<string, Object> {
+    const out: Record<string, Object> = {};
+    const listKeys: string[] = ['nameserver', 'default-nameserver', 'fallback',
+      'proxy-server-nameserver', 'direct-nameserver'];
+    const policyKeys: string[] = ['nameserver-policy', 'proxy-server-nameserver-policy'];
+    let nameserverEmptied = false;
+    let defaultNsEmptied = false;
+    let proxyNsEmptied = false;
+
+    for (const key of Object.keys(baseDns)) {
+      const value = baseDns[key];
+      if (value === undefined || value === null) { continue; }
+      if (listKeys.includes(key)) {
+        const orig = stringListOf(value);
+        const filtered = TunBoxProfileBuilder.filterUsableProfileDnsList(orig);
+        if (filtered.length > 0) {
+          out[key] = filtered;
+        } else if (orig.length > 0) {
+          if (key === 'nameserver') { nameserverEmptied = true; }
+          else if (key === 'default-nameserver') { defaultNsEmptied = true; }
+          else if (key === 'proxy-server-nameserver') { proxyNsEmptied = true; }
+        }
+        continue;
+      }
+      if (policyKeys.includes(key)) {
+        const filteredPolicy = TunBoxProfileBuilder.filterUsableProfileDnsPolicy(mapOf(value));
+        if (filteredPolicy !== null) {
+          out[key] = filteredPolicy;
+        }
+        continue;
+      }
+      out[key] = value;
+    }
+
+    const fallbackBootstrap: string[] = ['tls://223.5.5.5:853', 'tls://1.12.12.12:853'];
+    const overlayNameservers = overlayDns !== null ? stringListOf(overlayDns['nameserver']) : [];
+    const overlayDefaultNs = overlayDns !== null ? stringListOf(overlayDns['default-nameserver']) : [];
+    const overlayProxyNs = overlayDns !== null ? stringListOf(overlayDns['proxy-server-nameserver']) : [];
+
+    if (nameserverEmptied) {
+      out['nameserver'] = overlayNameservers.length > 0 ? overlayNameservers : fallbackBootstrap;
+    }
+    if (defaultNsEmptied) {
+      out['default-nameserver'] = overlayDefaultNs.length > 0 ? overlayDefaultNs : ['223.5.5.5', '119.29.29.29'];
+    }
+    if (recoverProxyNsForProfileMode && proxyNsEmptied) {
+      const mainNs = stringListOf(out['nameserver']);
+      const needsDedicatedProxyNs = out['respect-rules'] === true
+        || mapOf(out['proxy-server-nameserver-policy']) !== null
+        || mainNs.length === 0
+        || mainNs.some((u: string): boolean => TunBoxProfileBuilder.hasNonDirectProxyTag(u));
+      if (needsDedicatedProxyNs) {
+        const defaultNs = stringListOf(out['default-nameserver']);
+        out['proxy-server-nameserver'] = defaultNs.length > 0
+          ? defaultNs
+          : (overlayProxyNs.length > 0 ? overlayProxyNs : fallbackBootstrap);
+      }
+    }
+    return out;
   }
 
   /**

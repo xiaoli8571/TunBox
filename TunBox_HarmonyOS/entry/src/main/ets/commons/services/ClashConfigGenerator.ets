@@ -2573,16 +2573,15 @@ export class ClashConfigGenerator {
     // 因此必须在生成前按内核必填字段丢弃,统一进「无效节点」账本提示。
     //
     // 判定口径必须与**实际写进内核的键**一致,否则会误丢可用节点:
-    //  · tuic v4 = uuid + password;tuic v5 = token(只认 token,不认 uuid/password)。
-    //    token 走 extraOpts 原样透传(不能回填到 password 槽 —— 那会让内核 v5 收到
-    //    一个它不认的 password 键),所以这里要查 extraOpts。
+    //  · tuic v5 = uuid + 可选 password（允许空密码）; tuic v4 = token（走 extraOpts 原样透传）。
+    //    因此有 uuid（v5）或有 token（v4）任一即可放行。
     //  · hysteria v1 的凭据是 auth-str/auth_str(已由 YamlMerger 回填进 password 槽);
     //    它的 `protocol` 是**传输协议**(udp/wechat-video/faketcp,默认 udp)、
     //    `up`/`down` 是带宽(mihomo 自带默认值)——都不是必填凭据,不能拿来判死节点。
     if (proxyType === 'tuic') {
       const hasToken = ClashConfigGenerator.hasExtraKey(n.extraOpts, 'token');
-      const hasV4 = n.password.length > 0 && n.uuid.length > 0;
-      if (!hasToken && !hasV4) {
+      const hasUuid = n.uuid.length > 0;
+      if (!hasToken && !hasUuid) {
         return ProxyDropReason.MISSING_CREDENTIAL;
       }
     }
@@ -3083,7 +3082,7 @@ export class ClashConfigGenerator {
     return out;
   }
 
-  /** 单个上游的校验（合法返回原值，非法返回空串） */
+  /** 单个上游的校验（合法返回原值，非法或回环/未指定地址返回空串） */
   static normalizeNameserver(raw: string): string {
     const value = raw.trim();
     if (value.length === 0 || value.length > 512) {
@@ -3095,6 +3094,9 @@ export class ClashConfigGenerator {
         || ch === '\\' || ch === ',' || ch === '[' || ch === ']' || ch === '{' || ch === '}') {
         return '';
       }
+    }
+    if (ClashConfigGenerator.isLoopbackOrUnspecifiedDnsHost(value)) {
+      return '';
     }
     const lower = value.toLowerCase();
     const schemes: string[] = ['https://', 'tls://', 'quic://', 'h3://', 'udp://', 'tcp://'];
@@ -3111,6 +3113,49 @@ export class ClashConfigGenerator {
       return value;
     }
     return '';
+  }
+
+  private static isLoopbackOrUnspecifiedDnsHost(raw: string): boolean {
+    let end = raw.length;
+    const q = raw.indexOf('?');
+    if (q >= 0 && q < end) { end = q; }
+    const h = raw.indexOf('#');
+    if (h >= 0 && h < end) { end = h; }
+    const core = raw.substring(0, end).trim().toLowerCase();
+    if (core.length === 0 || core === 'system' || core.startsWith('system://')
+      || core.startsWith('dhcp://') || core.startsWith('rcode://')) {
+      return false;
+    }
+    const sep = core.indexOf('://');
+    let authority = sep >= 0 ? core.substring(sep + 3) : core;
+    const slash = authority.indexOf('/');
+    if (slash >= 0) { authority = authority.substring(0, slash); }
+    const at = authority.lastIndexOf('@');
+    if (at >= 0) { authority = authority.substring(at + 1); }
+    let host = authority;
+    const colon = host.indexOf(':');
+    if (colon >= 0 && colon === host.lastIndexOf(':')) {
+      const portPart = host.substring(colon + 1);
+      if (/^\d+$/.test(portPart)) { host = host.substring(0, colon); }
+    }
+    while (host.endsWith('.')) { host = host.substring(0, host.length - 1); }
+    if (host === 'localhost' || host.endsWith('.localhost')) { return true; }
+    const parts = host.split('.');
+    if (parts.length === 4) {
+      let validV4 = true;
+      const octets: number[] = [];
+      for (const part of parts) {
+        if (!/^\d{1,3}$/.test(part)) { validV4 = false; break; }
+        const n = Number(part);
+        if (n < 0 || n > 255) { validV4 = false; break; }
+        octets.push(n);
+      }
+      if (validV4 && (octets[0] === 127
+        || (octets[0] === 0 && octets[1] === 0 && octets[2] === 0 && octets[3] === 0))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

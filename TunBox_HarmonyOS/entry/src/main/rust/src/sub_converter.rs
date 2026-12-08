@@ -1995,6 +1995,24 @@ fn branch_hysteria2(
     proxies.push(YamlValue::map(m));
 }
 
+fn looks_like_uuid(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.len() == 32 {
+        return trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if trimmed.len() == 36 {
+        let b = trimmed.as_bytes();
+        return b[8] == b'-'
+            && b[13] == b'-'
+            && b[18] == b'-'
+            && b[23] == b'-'
+            && b.iter()
+                .enumerate()
+                .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit());
+    }
+    false
+}
+
 fn branch_tuic(
     line: &str,
     scheme: &str,
@@ -2018,6 +2036,10 @@ fn branch_tuic(
     if u.has_password {
         m.insert("uuid".to_string(), YamlValue::str(&u.username));
         m.insert("password".to_string(), YamlValue::str(&u.password));
+    } else if looks_like_uuid(&u.username) {
+        // TUIC v5 allows an empty password (`tuic://<uuid>@host:port?...`).
+        m.insert("uuid".to_string(), YamlValue::str(&u.username));
+        m.insert("password".to_string(), YamlValue::str(""));
     } else {
         m.insert("token".to_string(), YamlValue::str(&u.username));
     }
@@ -2035,6 +2057,22 @@ fn branch_tuic(
     }
     if query.get("disable_sni") == "1" {
         m.insert("disable-sni".to_string(), YamlValue::bool(true));
+    }
+    if query.get("reduce_rtt") == "1" || parse_bool_go(query.get("reduce_rtt")) {
+        m.insert("reduce-rtt".to_string(), YamlValue::bool(true));
+    }
+    let skip_cert = parse_bool_go(query.get("allow_insecure"))
+        || parse_bool_go(query.get("allowInsecure"))
+        || parse_bool_go(query.get("insecure"))
+        || parse_bool_go(query.get("skip-cert-verify"));
+    if skip_cert {
+        m.insert("skip-cert-verify".to_string(), YamlValue::bool(true));
+    }
+    let fp = query.get("fingerprint");
+    let pcs = query.get("pcs");
+    let cert_fp = if !fp.is_empty() { fp } else { pcs };
+    if !cert_fp.is_empty() {
+        m.insert("fingerprint".to_string(), YamlValue::str(cert_fp));
     }
     let udp_relay_mode = query.get("udp_relay_mode");
     if !udp_relay_mode.is_empty() {

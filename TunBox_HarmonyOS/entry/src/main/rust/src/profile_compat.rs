@@ -17,6 +17,7 @@ const BUILTIN_RULE_TARGETS: &[&str] = &[
     "REJECT",
     "REJECT-DROP",
     "PASS",
+    "PASS-RULE",
     "COMPATIBLE",
     "GLOBAL",
 ];

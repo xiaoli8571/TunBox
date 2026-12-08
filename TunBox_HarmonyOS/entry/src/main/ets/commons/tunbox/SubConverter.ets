@@ -2179,6 +2179,12 @@ function branchHysteria2(line: string, scheme: string, names: Map<string, number
   proxies.push(YamlValue.map(m));
 }
 
+function looksLikeUuid(s: string): boolean {
+  const trimmed = s.trim();
+  return /^[0-9a-fA-F]{32}$/.test(trimmed)
+    || /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(trimmed);
+}
+
 function branchTuic(line: string, scheme: string, names: Map<string, number>,
   proxies: YamlValue[]): void {
   const u = parseGoUrl(line);
@@ -2195,6 +2201,9 @@ function branchTuic(line: string, scheme: string, names: Map<string, number>,
   if (u.hasPassword) {
     m.set('uuid', YamlValue.str(u.username));
     m.set('password', YamlValue.str(u.password));
+  } else if (looksLikeUuid(u.username)) {
+    m.set('uuid', YamlValue.str(u.username));
+    m.set('password', YamlValue.str(''));
   } else {
     m.set('token', YamlValue.str(u.username));
   }
@@ -2212,6 +2221,22 @@ function branchTuic(line: string, scheme: string, names: Map<string, number>,
   }
   if (query.get('disable_sni') === '1') {
     m.set('disable-sni', YamlValue.bool(true));
+  }
+  if (query.get('reduce_rtt') === '1' || parseBoolGo(query.get('reduce_rtt'))) {
+    m.set('reduce-rtt', YamlValue.bool(true));
+  }
+  const skipCert = parseBoolGo(query.get('allow_insecure'))
+    || parseBoolGo(query.get('allowInsecure'))
+    || parseBoolGo(query.get('insecure'))
+    || parseBoolGo(query.get('skip-cert-verify'));
+  if (skipCert) {
+    m.set('skip-cert-verify', YamlValue.bool(true));
+  }
+  const fp = query.get('fingerprint');
+  const pcs = query.get('pcs');
+  const certFp = fp.length > 0 ? fp : pcs;
+  if (certFp.length > 0) {
+    m.set('fingerprint', YamlValue.str(certFp));
   }
   const udpRelayMode = query.get('udp_relay_mode');
   if (udpRelayMode.length > 0) {
