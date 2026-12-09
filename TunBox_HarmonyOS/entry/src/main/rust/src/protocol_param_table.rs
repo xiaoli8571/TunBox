@@ -104,6 +104,8 @@ fn push_transports(specs: &mut Vec<ParamSpec>) {
     specs.push(spec("http-host", "http-opts.headers.Host", &["host"], "", "query", "http", ""));
     specs.push(spec("xhttp-path", "xhttp-opts.path", &["path"], "", "query", "xhttp", ""));
     specs.push(spec("xhttp-host", "xhttp-opts.host", &["host"], "", "query", "xhttp", ""));
+    specs.push(spec("xhttp-mode", "xhttp-opts.mode", &["mode"], "", "query", "xhttp", ""));
+    specs.push(spec("xhttp-extra", "（xhttp extra JSON）", &["extra"], "", "query", "xhttp", ""));
 }
 
 fn push_fingerprints(specs: &mut Vec<ParamSpec>, allow_utls: bool, allow_pin: bool) {
@@ -166,6 +168,10 @@ fn build_tables() -> IndexMap<&'static str, ProtocolParamTable> {
         specs.push(spec("h2-path", "h2-opts.path", &["path"], "", "body", "h2", ""));
         specs.push(spec("http-path", "http-opts.path", &["path"], "", "body", "http", ""));
         specs.push(spec("http-host", "http-opts.headers.Host", &["host"], "", "body", "http", ""));
+        specs.push(spec("xhttp-path", "xhttp-opts.path", &["path"], "", "body", "xhttp", ""));
+        specs.push(spec("xhttp-host", "xhttp-opts.host", &["host"], "", "body", "xhttp", ""));
+        specs.push(spec("xhttp-mode", "xhttp-opts.mode", &["mode"], "", "body", "xhttp", ""));
+        specs.push(spec("xhttp-extra", "（xhttp extra JSON）", &["extra"], "", "body", "xhttp", ""));
         push_fingerprints(&mut specs, false, true);
         push_extras(&mut specs, "body");
         m.insert("vmess", ProtocolParamTable { protocol: "vmess", title: "VMess", specs });

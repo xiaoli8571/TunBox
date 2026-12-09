@@ -843,6 +843,48 @@ export class ClashConfigGenerator {
         }
       }
     }
+    const synthesizedCustomGroups: Set<string> = new Set<string>();
+    if (useDefaultRouting && settings.rulesEnabled) {
+      const existingNames = new Set<string>();
+      for (const g of emittedGroups) {
+        existingNames.add(g.name);
+      }
+      for (const n of validNodes) {
+        existingNames.add(n.name);
+      }
+      const customGroupNames: string[] = [];
+      for (const ruleSet of settings.customRuleSets) {
+        const target = ClashConfigGenerator.normalizeRuleTarget(ruleSet.policy);
+        if (target.length > 0 && !ClashConfigGenerator.isReservedOrBuiltinTarget(target)
+          && !existingNames.has(target) && !customGroupNames.includes(target)) {
+          customGroupNames.push(target);
+        }
+      }
+      for (const customRule of ClashConfigGenerator.normalizeCustomRules(settings.customRules)) {
+        const target = ClashConfigGenerator.extractRuleTarget(customRule);
+        if (target.length > 0 && !ClashConfigGenerator.isReservedOrBuiltinTarget(target)
+          && !existingNames.has(target) && !customGroupNames.includes(target)) {
+          customGroupNames.push(target);
+        }
+      }
+      for (const gname of customGroupNames) {
+        synthesizedCustomGroups.add(gname);
+        lines.push(`  - name: "${ClashConfigGenerator.escapeYaml(gname)}"`);
+        lines.push('    type: select');
+        lines.push('    proxies:');
+        lines.push('      - "PROXY"');
+        for (const n of staticNodes) {
+          lines.push(`      - "${ClashConfigGenerator.escapeYaml(n.name)}"`);
+        }
+        lines.push('      - "DIRECT"');
+        if (providerPlan.entries.length > 0) {
+          lines.push('    use:');
+          for (const entry of providerPlan.entries) {
+            lines.push(`      - "${ClashConfigGenerator.escapeYaml(entry.providerName)}"`);
+          }
+        }
+      }
+    }
     // ── YAML 覆盖层的 rules/rule-providers 预解析 ─────────────────────────
     // 【2026-10-20 认知纠正】mihomo 用 go.yaml.in/yaml/v3，**uniqueKeys 默认开启**：
     // 同一层级的重复键是 **TypeError → 整份配置拒载**（全有全无），
@@ -1012,13 +1054,16 @@ export class ClashConfigGenerator {
     // 段，规则引用放在自定义单条规则之前（RULE-SET 精确度高于逐条扫描，mihomo 按序匹配）。
     if (settings.rulesEnabled) {
       for (const ruleSet of settings.customRuleSets) {
-        const policy = !useDefaultRouting && ruleSet.policy === 'PROXY' ? 'MATCH' : ruleSet.policy;
+        const normPolicy = ClashConfigGenerator.normalizeRuleTarget(ruleSet.policy);
+        const policy = !useDefaultRouting && normPolicy === 'PROXY'
+          ? 'MATCH' : (normPolicy.length > 0 ? normPolicy : 'REJECT');
         lines.push(`  - RULE-SET,rs-${ruleSet.name},${policy}`);
       }
       for (const customRule of ClashConfigGenerator.normalizeCustomRules(settings.customRules)) {
-        // 自定义 GEOIP 与订阅 GEOIP 共用资产闸门，缺库时避免启动期同步下载。
+        // 自定义 GEOIP/GEOSITE 与订阅共用 geo 资产闸门，缺库时避免启动期同步下载。
         // 只跳过本次发射，用户保存的规则保留，数据库就绪后自动恢复。
-        if (!useGeoip && customRule.toUpperCase().startsWith('GEOIP,')) {
+        const upperRule = customRule.toUpperCase();
+        if (!useGeoip && (upperRule.startsWith('GEOIP,') || upperRule.startsWith('GEOSITE,'))) {
           continue;
         }
         lines.push(`  - ${useDefaultRouting ? customRule : ClashConfigGenerator.profilePolicyRule(customRule)}`);
@@ -1039,6 +1084,9 @@ export class ClashConfigGenerator {
         'PASS', 'GLOBAL', 'COMPATIBLE']);
       for (const g of emittedGroups) {
         groupTargets.add(g.name);
+      }
+      for (const gname of synthesizedCustomGroups) {
+        groupTargets.add(gname);
       }
       // ♻️ 自动选择组已删除（R6）：不再声明、不再算合法规则目标。
       let skippedUserRules = 0;
@@ -2355,6 +2403,65 @@ export class ClashConfigGenerator {
     return parts.join(',');
   }
 
+  private static isBuiltinRuleTarget(raw: string): boolean {
+    const u = raw.trim().toUpperCase();
+    return u === 'DIRECT' || u === 'PROXY' || u === 'REJECT' || u === 'PASS' || u === 'REJECT-DROP';
+  }
+
+  private static isReservedOrBuiltinTarget(raw: string): boolean {
+    const u = raw.trim().toUpperCase();
+    return u === 'DIRECT' || u === 'PROXY' || u === 'REJECT' || u === 'PASS'
+      || u === 'PASS-RULE' || u === 'REJECT-DROP' || u === 'GLOBAL' || u === 'COMPATIBLE' || u === 'MATCH';
+  }
+
+  static isValidCustomRuleTarget(raw: string): boolean {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed.length > 64) {
+      return false;
+    }
+    for (let i = 0; i < trimmed.length; i++) {
+      const code = trimmed.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) {
+        return false;
+      }
+      const ch = trimmed.charAt(i);
+      if (ch === '#' || ch === ',' || ch === '"' || ch === '\'' || ch === '\\'
+        || ch === '[' || ch === ']' || ch === '{' || ch === '}' || ch === ':') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static normalizeRuleTarget(raw: string): string {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+      return '';
+    }
+    if (ClashConfigGenerator.isBuiltinRuleTarget(trimmed)) {
+      return trimmed.toUpperCase();
+    }
+    if (ClashConfigGenerator.isValidCustomRuleTarget(trimmed)) {
+      return trimmed;
+    }
+    return '';
+  }
+
+  private static extractRuleTarget(rule: string): string {
+    const parts = rule.split(',').map((v: string) => v.trim());
+    if (parts.length < 3) {
+      return '';
+    }
+    let index = parts.length - 1;
+    while (index > 1 && ['no-resolve', 'src'].includes(parts[index].toLowerCase())) {
+      index--;
+    }
+    if (index >= 2 && index < parts.length) {
+      return ClashConfigGenerator.normalizeRuleTarget(parts[index]);
+    }
+    return '';
+  }
+
   static normalizeCustomRules(values: string[]): string[] {
     const out: string[] = [];
     for (const raw of values) {
@@ -2367,6 +2474,10 @@ export class ClashConfigGenerator {
         continue;
       }
       const parts = rule.split(',').map((v: string) => v.trim());
+      if (parts.length >= 3) {
+        parts[0] = parts[0].toUpperCase();
+        parts[2] = ClashConfigGenerator.normalizeRuleTarget(parts[2]);
+      }
       const normalized = parts.join(',');
       if (!out.includes(normalized)) {
         out.push(normalized);
@@ -2379,11 +2490,8 @@ export class ClashConfigGenerator {
    * 自定义规则逐行校验（M8）：返回空串 = 合法；否则返回用户可读原因。
    * 与 normalizeCustomRules 共用同一套判定，保证「所见校验 = 实际落盘」。
    *
-   * 范围刻意保守（相对 mihomo 全量规则类型）：
-   *  - 不开放 GEOSITE / RULE-SET：二者会在 config.Parse 阶段触发 geosite/规则文件
-   *    联网下载（与 MMDB 90s 阻塞坑同源），没有文件就绪门控前绝不放进用户输入；
-   *  - 不开放 DOMAIN-REGEX：payload 可含逗号，与逗号切分模型冲突；
-   *  - 策略白名单：DIRECT / PROXY / REJECT / PASS / REJECT-DROP（mihomo 内建策略）。
+   * 已开放 GEOSITE（依赖随包内置 geosite.dat，由 GeoDataInstaller 解压与 useGeoip 同源门控）
+   * 与自定义策略组目标（如 AI 服务 / 流媒体 / Telegram，缺失时由配置构建器自动合成 Select 策略组）。
    */
   static validateCustomRuleDetailed(rule: string): string {
     const trimmed = rule.trim();
@@ -2404,7 +2512,7 @@ export class ClashConfigGenerator {
       return '格式应为 类型,值,策略[,no-resolve]';
     }
     const allowedTypes: string[] = ['DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD',
-      'IP-CIDR', 'IP-CIDR6', 'GEOIP'];
+      'IP-CIDR', 'IP-CIDR6', 'GEOIP', 'GEOSITE'];
     const type = parts[0].toUpperCase();
     if (!allowedTypes.includes(type)) {
       return `不支持的规则类型 ${parts[0]}（支持：${allowedTypes.join(' / ')}）`;
@@ -2442,14 +2550,18 @@ export class ClashConfigGenerator {
         return 'IPv6 前缀长度超出 0-128';
       }
     } else if (type === 'GEOIP') {
-      if (!/^[A-Za-z]{2,8}$/.test(value)) {
-        return 'GEOIP 值应为 2-8 位国家/地区代码（如 CN、US）';
+      if (!/^[A-Za-z]{2,16}$/.test(value)) {
+        return 'GEOIP 值应为国家/地区代码或内置标签（如 CN、US、private）';
+      }
+    } else if (type === 'GEOSITE') {
+      if (!/^[A-Za-z0-9_!@.-]{1,64}$/.test(value) || value.includes('..')
+        || value.startsWith('@') || value.endsWith('@')) {
+        return 'GEOSITE 值应为有效的域名库分类（如 cn、openai、netflix、private）';
       }
     }
-    const target = parts[2].toUpperCase();
-    const allowedTargets: string[] = ['DIRECT', 'PROXY', 'REJECT', 'PASS', 'REJECT-DROP'];
-    if (!allowedTargets.includes(target)) {
-      return `策略 ${parts[2]} 不支持（支持：${allowedTargets.join(' / ')}）`;
+    if (!ClashConfigGenerator.isBuiltinRuleTarget(parts[2])
+      && !ClashConfigGenerator.isValidCustomRuleTarget(parts[2])) {
+      return `策略 ${parts[2]} 无效（支持 DIRECT / PROXY / REJECT / PASS / REJECT-DROP 或合法策略组名）`;
     }
     if (parts.length === 4) {
       if (parts[3] !== 'no-resolve') {
@@ -2479,7 +2591,8 @@ export class ClashConfigGenerator {
       }
       const type = parts[0].toUpperCase();
       const value = parts[1].toLowerCase();
-      const target = parts[2].toUpperCase();
+      const normTarget = ClashConfigGenerator.normalizeRuleTarget(parts[2]);
+      const target = normTarget.length > 0 ? normTarget : parts[2];
       if (type === 'DOMAIN' && host === value) {
         return `DOMAIN,${value} → ${target}`;
       }

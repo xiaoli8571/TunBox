@@ -739,7 +739,12 @@ fn re_ipv6_cidr() -> Option<&'static Regex> {
 
 fn re_geoip_code() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| compile_re(r"^[A-Za-z]{2,8}$")).as_ref()
+    RE.get_or_init(|| compile_re(r"^[A-Za-z]{2,16}$")).as_ref()
+}
+
+fn re_geosite_tag() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| compile_re(r"^[A-Za-z0-9_!@.-]{1,64}$")).as_ref()
 }
 
 fn re_reality_public_key() -> Option<&'static Regex> {
@@ -1505,6 +1510,53 @@ pub fn generate(req: &GenerateRequestDto) -> GenerateResponseDto {
         }
     }
 
+    if use_default_routing && settings.rules_enabled {
+        let node_name_set: HashSet<String> =
+            valid_nodes.iter().map(|n| n.name.clone()).collect();
+        let mut custom_group_names: Vec<String> = Vec::new();
+        for rule_set in &settings.custom_rule_sets {
+            let target = normalize_rule_target(&rule_set.policy);
+            if !target.is_empty()
+                && !is_reserved_or_builtin_target(&target)
+                && !emitted_name_set.contains(&target)
+                && !node_name_set.contains(&target)
+                && !custom_group_names.contains(&target)
+            {
+                custom_group_names.push(target);
+            }
+        }
+        for custom_rule in normalize_custom_rules(&settings.custom_rules) {
+            let target = extract_rule_target(&custom_rule);
+            if !target.is_empty()
+                && !is_reserved_or_builtin_target(&target)
+                && !emitted_name_set.contains(&target)
+                && !node_name_set.contains(&target)
+                && !custom_group_names.contains(&target)
+            {
+                custom_group_names.push(target);
+            }
+        }
+        for gname in custom_group_names {
+            emitted_name_set.insert(gname.clone());
+            lines.push(format!("  - name: \"{}\"", escape_yaml(&gname)));
+            lines.push("    type: select".to_string());
+            lines.push("    proxies:".to_string());
+            lines.push("      - \"PROXY\"".to_string());
+            for &idx in &static_indices {
+                if let Some(n) = valid_nodes.get(idx) {
+                    lines.push(format!("      - \"{}\"", escape_yaml(&n.name)));
+                }
+            }
+            lines.push("      - \"DIRECT\"".to_string());
+            if !provider_plan.entries.is_empty() {
+                lines.push("    use:".to_string());
+                for entry in &provider_plan.entries {
+                    lines.push(format!("      - \"{}\"", escape_yaml(&entry.provider_name)));
+                }
+            }
+        }
+    }
+
     // YAML override extraction (rules / rule-providers / proxy-groups).
     let mut override_body = String::new();
     let mut override_rule_lines: Vec<String> = Vec::new();
@@ -1658,15 +1710,21 @@ pub fn generate(req: &GenerateRequestDto) -> GenerateResponseDto {
 
     if settings.rules_enabled {
         for rule_set in &settings.custom_rule_sets {
-            let policy = if !use_default_routing && rule_set.policy == "PROXY" {
+            let norm_policy = normalize_rule_target(&rule_set.policy);
+            let policy = if !use_default_routing && norm_policy == "PROXY" {
                 "MATCH"
+            } else if norm_policy.is_empty() {
+                "REJECT"
             } else {
-                rule_set.policy.as_str()
+                norm_policy.as_str()
             };
             lines.push(format!("  - RULE-SET,rs-{},{}", rule_set.name, policy));
         }
         for custom_rule in normalize_custom_rules(&settings.custom_rules) {
-            if !req.use_geoip && custom_rule.to_uppercase().starts_with("GEOIP,") {
+            let upper_rule = custom_rule.to_uppercase();
+            if !req.use_geoip
+                && (upper_rule.starts_with("GEOIP,") || upper_rule.starts_with("GEOSITE,"))
+            {
                 continue;
             }
             let emitted = if use_default_routing {
@@ -1691,6 +1749,9 @@ pub fn generate(req: &GenerateRequestDto) -> GenerateResponseDto {
         .collect();
         for g in &emitted_groups {
             group_targets.insert(g.name.clone());
+        }
+        for name in &emitted_name_set {
+            group_targets.insert(name.clone());
         }
 
         let mut skipped_user_rules: usize = 0;
@@ -2646,6 +2707,73 @@ fn profile_policy_rule(rule: &str) -> String {
     parts.join(",")
 }
 
+fn is_builtin_rule_target(raw: &str) -> bool {
+    matches!(
+        js_trim(raw).to_uppercase().as_str(),
+        "DIRECT" | "PROXY" | "REJECT" | "PASS" | "REJECT-DROP"
+    )
+}
+
+fn is_reserved_or_builtin_target(raw: &str) -> bool {
+    matches!(
+        js_trim(raw).to_uppercase().as_str(),
+        "DIRECT" | "PROXY" | "REJECT" | "PASS" | "PASS-RULE" | "REJECT-DROP" | "GLOBAL" | "COMPATIBLE" | "MATCH"
+    )
+}
+
+fn is_valid_custom_rule_target(raw: &str) -> bool {
+    let trimmed = js_trim(raw);
+    let len = utf16_len(trimmed);
+    if len == 0 || len > 64 {
+        return false;
+    }
+    for ch in trimmed.chars() {
+        let code = ch as u32;
+        if code < 0x20 || code == 0x7f {
+            return false;
+        }
+        if matches!(ch, '#' | ',' | '"' | '\'' | '\\' | '[' | ']' | '{' | '}' | ':') {
+            return false;
+        }
+    }
+    true
+}
+
+fn normalize_rule_target(raw: &str) -> String {
+    let trimmed = js_trim(raw);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if is_builtin_rule_target(trimmed) {
+        return trimmed.to_uppercase();
+    }
+    if is_valid_custom_rule_target(trimmed) {
+        return trimmed.to_string();
+    }
+    String::new()
+}
+
+fn extract_rule_target(rule: &str) -> String {
+    let parts: Vec<&str> = rule.split(',').map(js_trim).collect();
+    if parts.len() < 3 {
+        return String::new();
+    }
+    let mut index = parts.len() - 1;
+    while index > 1 {
+        let lower = parts[index].to_lowercase();
+        if lower == "no-resolve" || lower == "src" {
+            index -= 1;
+        } else {
+            break;
+        }
+    }
+    if index >= 2 && index < parts.len() {
+        normalize_rule_target(parts[index])
+    } else {
+        String::new()
+    }
+}
+
 /// Mirrors `ClashConfigGenerator.normalizeCustomRules(values)`.
 pub fn normalize_custom_rules(values: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -2657,11 +2785,12 @@ pub fn normalize_custom_rules(values: &[String]) -> Vec<String> {
         if !validate_custom_rule_detailed(rule).is_empty() {
             continue;
         }
-        let normalized = rule
-            .split(',')
-            .map(js_trim)
-            .collect::<Vec<&str>>()
-            .join(",");
+        let mut parts: Vec<String> = rule.split(',').map(|s| js_trim(s).to_string()).collect();
+        if parts.len() >= 3 {
+            parts[0] = parts[0].to_uppercase();
+            parts[2] = normalize_rule_target(&parts[2]);
+        }
+        let normalized = parts.join(",");
         if !out.contains(&normalized) {
             out.push(normalized);
         }
@@ -2698,6 +2827,7 @@ pub fn validate_custom_rule_detailed(rule: &str) -> String {
         "IP-CIDR",
         "IP-CIDR6",
         "GEOIP",
+        "GEOSITE",
     ];
     let rule_type = parts[0].to_uppercase();
     if !allowed_types.contains(&rule_type.as_str()) {
@@ -2750,16 +2880,20 @@ pub fn validate_custom_rule_detailed(rule: &str) -> String {
             return "IPv6 前缀长度超出 0-128".to_string();
         }
     } else if rule_type == "GEOIP" && !matches_re(re_geoip_code(), value) {
-        return "GEOIP 值应为 2-8 位国家/地区代码（如 CN、US）".to_string();
+        return "GEOIP 值应为国家/地区代码或内置标签（如 CN、US、private）".to_string();
+    } else if rule_type == "GEOSITE"
+        && (!matches_re(re_geosite_tag(), value)
+            || value.contains("..")
+            || value.starts_with('@')
+            || value.ends_with('@'))
+    {
+        return "GEOSITE 值应为有效的域名库分类（如 cn、openai、netflix、private）".to_string();
     }
 
-    let target = parts[2].to_uppercase();
-    let allowed_targets = ["DIRECT", "PROXY", "REJECT", "PASS", "REJECT-DROP"];
-    if !allowed_targets.contains(&target.as_str()) {
+    if !is_builtin_rule_target(parts[2]) && !is_valid_custom_rule_target(parts[2]) {
         return format!(
-            "策略 {} 不支持（支持：{}）",
-            parts[2],
-            allowed_targets.join(" / ")
+            "策略 {} 无效（支持 DIRECT / PROXY / REJECT / PASS / REJECT-DROP 或合法策略组名）",
+            parts[2]
         );
     }
     if parts.len() == 4 {
@@ -2786,7 +2920,12 @@ pub fn debug_domain_match(domain: &str, rules: &[String]) -> String {
         }
         let rule_type = parts[0].to_uppercase();
         let value = parts[1].to_lowercase();
-        let target = parts[2].to_uppercase();
+        let target = normalize_rule_target(parts[2]);
+        let target = if target.is_empty() {
+            parts[2].to_string()
+        } else {
+            target
+        };
         if rule_type == "DOMAIN" && host == value {
             return format!("DOMAIN,{} → {}", value, target);
         }
@@ -4053,14 +4192,23 @@ mod tests {
         );
         assert!(!validate_custom_rule_detailed("DOMAIN,a.com,PROXY,no-resolve").is_empty());
         assert!(!validate_custom_rule_detailed("IP-CIDR,999.0.0.1/24,DIRECT").is_empty());
-        assert!(!validate_custom_rule_detailed("GEOSITE,cn,DIRECT").is_empty());
+        assert_eq!(validate_custom_rule_detailed("GEOSITE,cn,DIRECT"), "");
+        assert_eq!(validate_custom_rule_detailed("GEOSITE,anthropic,AI 服务"), "");
+        assert_eq!(validate_custom_rule_detailed("GEOSITE,category-ai-!cn,AI 服务"), "");
+        assert_eq!(validate_custom_rule_detailed("GEOIP,private,DIRECT,no-resolve"), "");
+        assert!(!validate_custom_rule_detailed("GEOSITE,bad tag,DIRECT").is_empty());
+        assert!(!validate_custom_rule_detailed("DOMAIN,a.com,Bad:Group").is_empty());
 
         let norm = normalize_custom_rules(&[
             "  DOMAIN-SUFFIX , google.com , PROXY ".to_string(),
             "DOMAIN-SUFFIX,google.com,PROXY".to_string(),
+            "  geosite , anthropic , AI 服务 ".to_string(),
             "INVALID,x".to_string(),
         ]);
-        assert_eq!(norm, vec!["DOMAIN-SUFFIX,google.com,PROXY"]);
+        assert_eq!(
+            norm,
+            vec!["DOMAIN-SUFFIX,google.com,PROXY", "GEOSITE,anthropic,AI 服务"]
+        );
 
         assert_eq!(
             debug_domain_match("www.google.com", &norm),

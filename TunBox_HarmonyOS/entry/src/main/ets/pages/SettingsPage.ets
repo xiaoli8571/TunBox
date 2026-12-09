@@ -193,11 +193,10 @@ export struct SettingsView {
     } else if (this.settings.appRoutingMode === 'include') {
       summary = `仅所选应用 · 已选 ${this.settings.includedApps.length} 个`;
     }
-    // 规则引擎与去广告是**两个独立开关**（2026-10-23 用户口径）：分开写，
-    // 避免「去广告开、规则引擎关」被显示成「规则已关闭」。
+    // 去广告已并入统一规则集体系，摘要直接展示规则引擎开关与当前规则/规则集数量。
     const engine = this.settings.rulesEnabled ? '规则引擎开' : '规则引擎关';
-    const ad = this.settings.hyperAdRulesEnabled ? '去广告开' : '去广告关';
-    this.adRulesSummary = `${engine} · ${ad}`;
+    const totalRules = this.settings.customRules.length + this.settings.customRuleSets.length;
+    this.adRulesSummary = totalRules > 0 ? `${engine} · ${totalRules} 条规则` : engine;
     this.appRoutingSummary = this.settings.appRoutingNeedsReview
       ? summary + ' · 待确认，请进入检查' : summary;
   }

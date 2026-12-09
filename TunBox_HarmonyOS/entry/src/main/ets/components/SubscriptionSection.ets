@@ -27,6 +27,7 @@ import { AppSettings, AutoSelectModes } from '../commons/models/AppSettings';
 import { ConnectionOrchestrator, ConnState, NodeSwitchOutcome } from '../commons/services/ConnectionOrchestrator';
 import { LatencyStoreBridge } from '../commons/services/LatencyStoreBridge';
 import { BackgroundLatencyService } from '../commons/services/BackgroundLatencyService';
+import { NodeVerifyResult, NodeVerifyService, NodeVerifyStatus } from '../commons/services/NodeVerifyService';
 import { NodeProtocolPolicy } from '../commons/services/NodeSortPersistence';
 import { ProfileRepository } from '../commons/tunbox/ProfileRepository';
 import { ProfileConfigMerger } from '../commons/tunbox/ProfileConfigMerger';
@@ -533,6 +534,24 @@ export struct SubscriptionSection {
    */
   @State @Watch('syncPanelRowsSource') private deleteSheetOn: boolean = false;
   @State @Watch('syncPanelRowsSource') private deleteSheetIds: string[] = [];
+  // ── 节点页就地验真条（点选节点后立即验真 204 连通 + 真实出口 IP/地区）──
+  @StorageProp('mini_conn_connected') private proxyConnected: boolean = false;
+  @StorageProp('mini_conn_connecting') private proxyConnecting: boolean = false;
+  @State private verifyVisible: boolean = false;
+  @State private verifyState: string = NodeVerifyStatus.IDLE;
+  @State private verifyNodeName: string = '';
+  @State private verifyDelayMs: number = 0;
+  @State private verifyDirect: boolean = false;
+  @State private verifyLocationText: string = '';
+  @State private verifyReasonText: string = '';
+  @State private verifyCanRevert: boolean = false;
+  private verifyUiReady: boolean = false;
+  private verifySeq: number = 0;
+  private verifyTriedFailed: Set<string> = new Set<string>();
+  private verifyCurrentNode: ProxyNode | null = null;
+  private verifyCurrentParent: ProxyGroup | null = null;
+  private previousWorkingNode: ProxyNode | null = null;
+  private previousWorkingParent: ProxyGroup | null = null;
   /**
    * 节点集合变更计数。
    * 真删后 `service.nodes` 是内部数组变更，只调 `reload()` 拿到的是「同内容新数组」，
@@ -723,6 +742,7 @@ export struct SubscriptionSection {
   private coreCatalogSeenAt: number = 0;
 
   aboutToAppear(): void {
+    this.verifyUiReady = true;
     this.profileRevisions.clear();
     if (!this.latencyBound) {
       this.latencyBound = true;
@@ -750,6 +770,8 @@ export struct SubscriptionSection {
   }
 
   aboutToDisappear(): void {
+    this.verifyUiReady = false;
+    NodeVerifyService.cancelCurrent();
     this.finishAgeKey('');
     this.ageKeyDialog?.close();
     this.compatibilityDialog?.close();
@@ -1404,6 +1426,10 @@ export struct SubscriptionSection {
   // ────────────────────────── 动作 ──────────────────────────
 
   private onHeaderTap(sub: Subscription): void {
+    if (this.verifyUiReady) {
+      this.dismissVerifyBar();
+      this.resetVerifyHistory();
+    }
     this.panelSubId = sub.id;
     this.smartVisible = false;
     this.refreshSmartEntry();
@@ -1421,6 +1447,10 @@ export struct SubscriptionSection {
   }
 
   private closePanel(): void {
+    if (this.verifyUiReady) {
+      this.dismissVerifyBar();
+      this.resetVerifyHistory();
+    }
     this.showPanel = false;
   }
 
@@ -1513,6 +1543,9 @@ export struct SubscriptionSection {
   private async testSub(subId: string, subName: string): Promise<void> {
     if (this.isTestingSub(subId)) {
       return;
+    }
+    if (this.verifyUiReady) {
+      this.verifyTriedFailed.clear();
     }
     this.testingIds = this.testingIds.concat([subId]);
     // 测速核启动偏慢（内核在加载订阅自带规则集）时的说明由首页统一显示
@@ -1920,6 +1953,9 @@ export struct SubscriptionSection {
     if (this.selectingMember.length > 0 || !parent.members.includes(node.originalName || node.name)) { return; }
     const scope = this.panelSubId;
     if (parent.subscriptionId !== scope || node.subscriptionId !== scope) { return; }
+    if (this.verifyUiReady) {
+      this.capturePreviousBeforePick(node, parent);
+    }
     this.selectingMember = node.name;
     let savedIntent = false;
     try {
@@ -1955,6 +1991,9 @@ export struct SubscriptionSection {
       this.toast(outcome === NodeSwitchOutcome.HOT
         ? `已切换到 ${node.name}`
         : (outcome === NodeSwitchOutcome.RESTARTED ? `已选择 ${node.name}，代理已重启` : `已保存 ${node.name}`));
+      if (this.verifyUiReady) {
+        this.scheduleNodeVerify(node, parent);
+      }
     } catch (e) {
       AppLogger.warn(TAG, `select panel member failed: ${AppLogger.errText(e)}`);
       this.toast(savedIntent ? '已保存选择，但代理重启失败，请重试' : '保存策略选择失败，请重试');
@@ -1969,6 +2008,9 @@ export struct SubscriptionSection {
       if (local !== undefined) {
         node = local;
       }
+    }
+    if (this.verifyUiReady) {
+      this.capturePreviousBeforePick(node, null);
     }
     if (this.settings.autoSelectMode === AutoSelectModes.AUTO) {
       this.settings.autoSelectMode = AutoSelectModes.MANUAL;
@@ -2015,6 +2057,161 @@ export struct SubscriptionSection {
       this.toast(`已选择 ${node.name}`);
     }
     this.reload();
+    if (this.verifyUiReady) {
+      this.scheduleNodeVerify(node, null);
+    }
+  }
+
+  // ────────────────────── 节点页就地验真逻辑 ──────────────────────
+
+  private isProxyConnectedNow(): boolean {
+    return this.proxyConnected || ConnectionOrchestrator.instance().state === ConnState.CONNECTED;
+  }
+
+  private isProxyBusyOrConnected(): boolean {
+    const st: ConnState = ConnectionOrchestrator.instance().state;
+    return this.proxyConnected || this.proxyConnecting
+      || st === ConnState.CONNECTED || st === ConnState.CONNECTING || st === ConnState.RECOVERING;
+  }
+
+  private dismissVerifyBar(): void {
+    this.verifySeq++;
+    NodeVerifyService.cancelCurrent();
+    this.verifyVisible = false;
+    this.verifyState = NodeVerifyStatus.IDLE;
+  }
+
+  private resetVerifyHistory(): void {
+    this.verifyTriedFailed.clear();
+    this.previousWorkingNode = null;
+    this.previousWorkingParent = null;
+    this.verifyCurrentNode = null;
+    this.verifyCurrentParent = null;
+    this.verifyCanRevert = false;
+  }
+
+  /** 已连接切节点前记住上一个工作节点；连续「试下一个」期间保留最初的工作节点，方便随时切回。 */
+  private capturePreviousBeforePick(nextNode: ProxyNode, parent: ProxyGroup | null): void {
+    if (!this.isProxyConnectedNow()) {
+      this.previousWorkingNode = null;
+      this.previousWorkingParent = null;
+      return;
+    }
+    if (this.previousWorkingNode !== null
+      && (this.verifyState === NodeVerifyStatus.FAILED || this.verifyState === NodeVerifyStatus.VERIFYING)) {
+      return;
+    }
+    const candidates: ProxyNode[] = this.panelNodes();
+    for (const cand of candidates) {
+      if (cand.name !== nextNode.name && this.isActiveNode(cand)) {
+        this.previousWorkingNode = cand;
+        this.previousWorkingParent = parent;
+        return;
+      }
+    }
+  }
+
+  private scheduleNodeVerify(node: ProxyNode, parent: ProxyGroup | null): void {
+    if (!ProxyPanelMembers.isTestable(node)) {
+      this.dismissVerifyBar();
+      return;
+    }
+    const seq: number = ++this.verifySeq;
+    const scope: string = node.subscriptionId.length > 0 ? node.subscriptionId : this.panelSubId;
+    const groupName: string = parent !== null ? parent.name : this.selectedGroup;
+    this.verifyCurrentNode = node;
+    this.verifyCurrentParent = parent;
+    this.verifyNodeName = node.name;
+    this.verifyState = NodeVerifyStatus.VERIFYING;
+    this.verifyDelayMs = 0;
+    this.verifyDirect = false;
+    this.verifyLocationText = '';
+    this.verifyReasonText = '';
+    this.verifyCanRevert = this.isProxyConnectedNow()
+      && this.previousWorkingNode !== null && this.previousWorkingNode.name !== node.name;
+    this.verifyVisible = true;
+    const ctx: Context = getContext(this) as Context;
+    const targetName: string = node.originalName.length > 0 ? node.originalName : node.name;
+    NodeVerifyService.verifyNode(ctx, scope, targetName, groupName).then((res: NodeVerifyResult): void => {
+      if (!this.verifyUiReady || seq !== this.verifySeq || res.cancelled || !this.showPanel) {
+        return;
+      }
+      this.verifyState = res.status;
+      this.verifyDelayMs = res.delayMs;
+      this.verifyDirect = res.direct;
+      this.verifyLocationText = res.locationText;
+      this.verifyReasonText = res.reasonText;
+      this.verifyCanRevert = this.isProxyConnectedNow()
+        && this.previousWorkingNode !== null && this.previousWorkingNode.name !== node.name;
+      if (res.status === NodeVerifyStatus.OK) {
+        this.verifyTriedFailed.clear();
+        this.previousWorkingNode = node;
+        this.previousWorkingParent = parent;
+      } else if (res.status === NodeVerifyStatus.FAILED) {
+        this.verifyTriedFailed.add(node.name);
+      }
+      this.latencyRevision = this.latencyRevision + 1;
+    }).catch((e: Object): void => {
+      if (!this.verifyUiReady || seq !== this.verifySeq || !this.showPanel) {
+        return;
+      }
+      AppLogger.warn(TAG, `in-place node verify error: ${AppLogger.errText(e)}`);
+      this.verifyState = NodeVerifyStatus.CHANNEL_ERROR;
+      this.verifyReasonText = NodeVerifyService.formatReason('channel', 0);
+    });
+  }
+
+  private retryCurrentVerify(): void {
+    if (this.verifyCurrentNode !== null) {
+      this.scheduleNodeVerify(this.verifyCurrentNode, this.verifyCurrentParent);
+    }
+  }
+
+  private tryNextCandidateNode(): void {
+    if (this.verifyCurrentNode !== null) {
+      this.verifyTriedFailed.add(this.verifyCurrentNode.name);
+    }
+    const next: ProxyNode | null = NodeVerifyService.pickNextCandidate(
+      this.panelNodes(),
+      this.verifyNodeName,
+      this.verifyTriedFailed,
+      (cand: ProxyNode): LatencyRecord | null => this.pingRecord(cand)
+    );
+    if (next === null) {
+      this.toast('当前列表没有更多候选节点');
+      return;
+    }
+    const parent: ProxyGroup | null = this.activeGroupOf(this.panelSubId);
+    if (parent !== null && ProxyPanelMembers.type(parent.groupType) === 'Selector') {
+      this.selectPanelMember(parent, next);
+    } else {
+      this.selectNode(next);
+    }
+  }
+
+  private revertToPreviousNode(): void {
+    const prev: ProxyNode | null = this.previousWorkingNode;
+    const prevParent: ProxyGroup | null = this.previousWorkingParent;
+    if (prev === null) {
+      return;
+    }
+    this.previousWorkingNode = null;
+    this.previousWorkingParent = null;
+    this.verifyCanRevert = false;
+    if (prevParent !== null && ProxyPanelMembers.type(prevParent.groupType) === 'Selector') {
+      this.selectPanelMember(prevParent, prev);
+    } else {
+      this.selectNode(prev);
+    }
+  }
+
+  private connectFromVerifyBar(): void {
+    this.dismissVerifyBar();
+    this.resetVerifyHistory();
+    this.closePanel();
+    AppStorage.setOrCreate('vpn_request_mode', 'start');
+    const seq: number = AppStorage.get<number>('vpn_request_seq') ?? 0;
+    AppStorage.setOrCreate('vpn_request_seq', seq + 1);
   }
 
   private toast(message: string, duration: number = 2000): void {
@@ -2280,7 +2477,13 @@ export struct SubscriptionSection {
       .maxLines(1)
       .flexShrink(0)
       .clickEffect(TunBoxMotion.pressControl())
-      .onClick((): void => { this.selectedGroup = name; })
+      .onClick((): void => {
+        this.selectedGroup = name;
+        if (this.verifyUiReady) {
+          this.dismissVerifyBar();
+          this.verifyTriedFailed.clear();
+        }
+      })
   }
 
   /**
@@ -2506,6 +2709,9 @@ export struct SubscriptionSection {
       return;
     }
     if (!this.deleteSheetOn) {
+      if (this.verifyUiReady) {
+        this.dismissVerifyBar();
+      }
       this.deleteSheetOn = true;
       this.deleteSheetIds = [node.id];
       return;
@@ -2569,6 +2775,176 @@ export struct SubscriptionSection {
     this.toast(okCount === ids.length
       ? `已删除 ${okCount} 个节点`
       : `已删除 ${okCount}/${ids.length} 个（部分失败，可重试）`);
+  }
+
+  /** 节点页底部就地验真条：验真中 / 已验证可用(+立即连接) / 不可用(+原因+试下一个+切回上一个) */
+  @Builder
+  NodeVerifyBar() {
+    Column({ space: 8 }) {
+      Row({ space: 10 }) {
+        // 左侧状态图标
+        if (this.verifyState === NodeVerifyStatus.VERIFYING) {
+          LoadingProgress()
+            .width(18).height(18)
+            .color(TunBoxColors.primaryFor(this.themeRevision))
+            .flexShrink(0)
+        } else if (this.verifyState === NodeVerifyStatus.OK) {
+          Stack({ alignContent: Alignment.Center }) {
+            Circle({ width: 20, height: 20 }).fill(TunBoxColors.successLight)
+            Image($r('app.media.ic_check'))
+              .width(12).height(12)
+              .fillColor(TunBoxColors.success)
+          }
+          .width(20).height(20).flexShrink(0)
+        } else {
+          Stack({ alignContent: Alignment.Center }) {
+            Circle({ width: 20, height: 20 })
+              .fill(this.verifyState === NodeVerifyStatus.FAILED
+                ? TunBoxColors.dangerLight : TunBoxColors.chipBg(this.themeRevision))
+            Image($r('app.media.ic_warning'))
+              .width(12).height(12)
+              .fillColor(this.verifyState === NodeVerifyStatus.FAILED
+                ? TunBoxColors.danger : TunBoxColors.warning)
+          }
+          .width(20).height(20).flexShrink(0)
+        }
+
+        // 中间状态文案
+        Column({ space: 2 }) {
+          Row({ space: 6 }) {
+            Text(this.verifyNodeName)
+              .fontSize(13).fontWeight(FontWeight.Bold)
+              .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            if (this.verifyState === NodeVerifyStatus.OK && this.verifyDelayMs > 0) {
+              Text(`${this.verifyDelayMs}ms`)
+                .fontSize(12).fontWeight(FontWeight.Bold)
+                .fontColor(TunBoxColors.success)
+                .flexShrink(0)
+            } else if (this.verifyState === NodeVerifyStatus.FAILED) {
+              Text('不可用')
+                .fontSize(12).fontWeight(FontWeight.Bold)
+                .fontColor(TunBoxColors.danger)
+                .flexShrink(0)
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          if (this.verifyState === NodeVerifyStatus.VERIFYING) {
+            Text('正在验证外网 204 连通与出口地区…')
+              .fontSize(11).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          } else if (this.verifyState === NodeVerifyStatus.OK) {
+            Text(this.verifyDirect
+              ? '直连可用 · 连通正常'
+              : (this.verifyLocationText.length > 0
+                ? `已验证可用 · ${this.verifyLocationText}`
+                : '已验证可用 · 外网连通正常'))
+              .fontSize(11).fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          } else {
+            Text(this.verifyReasonText.length > 0 ? this.verifyReasonText : '无法访问外网')
+              .fontSize(11)
+              .fontColor(this.verifyState === NodeVerifyStatus.FAILED
+                ? TunBoxColors.danger : TunBoxTextColors.secondaryFor(this.themeRevision))
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        // 右侧主操作（可用时直接提供「立即连接」或「已生效」；通道异常提供「重试」）
+        if (this.verifyState === NodeVerifyStatus.OK && !this.isProxyBusyOrConnected()) {
+          Button('立即连接')
+            .height(30)
+            .padding({ left: 12, right: 12 })
+            .fontSize(12).fontWeight(FontWeight.Medium)
+            .fontColor(Color.White)
+            .backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
+            .borderRadius(TunBoxGeometry.pillRadius)
+            .flexShrink(0)
+            .clickEffect(TunBoxMotion.pressControl())
+            .onClick((): void => { this.connectFromVerifyBar(); })
+        } else if (this.verifyState === NodeVerifyStatus.OK && this.isProxyConnectedNow()) {
+          Text('已生效')
+            .fontSize(11).fontWeight(FontWeight.Medium)
+            .fontColor(TunBoxColors.success)
+            .padding({ left: 9, right: 9, top: 4, bottom: 4 })
+            .borderRadius(TunBoxGeometry.pillRadius)
+            .backgroundColor(TunBoxColors.successLight)
+            .flexShrink(0)
+        } else if (this.verifyState === NodeVerifyStatus.CHANNEL_ERROR) {
+          Button('重试')
+            .height(28)
+            .padding({ left: 10, right: 10 })
+            .fontSize(12).fontWeight(FontWeight.Medium)
+            .fontColor(TunBoxColors.primaryFor(this.themeRevision))
+            .backgroundColor(TunBoxColors.primaryLightFor(this.themeRevision))
+            .borderRadius(TunBoxGeometry.pillRadius)
+            .flexShrink(0)
+            .clickEffect(TunBoxMotion.pressControl())
+            .onClick((): void => { this.retryCurrentVerify(); })
+        }
+
+        // 关闭图标
+        Row() {
+          Image($r('app.media.ic_close'))
+            .width(14).height(14)
+            .fillColor(TunBoxTextColors.mutedFor(this.themeRevision))
+        }
+        .width(26).height(26)
+        .borderRadius(13)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(VerticalAlign.Center)
+        .flexShrink(0)
+        .accessibilityText('关闭验真条')
+        .onClick((): void => { this.dismissVerifyBar(); })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      // 失败态操作行：试下一个 + （已连接且存在上个工作节点时）切回上一个
+      if (this.verifyState === NodeVerifyStatus.FAILED) {
+        Row({ space: 8 }) {
+          Button('试下一个')
+            .layoutWeight(1)
+            .height(32)
+            .fontSize(12).fontWeight(FontWeight.Medium)
+            .fontColor(Color.White)
+            .backgroundColor(TunBoxColors.primaryFor(this.themeRevision))
+            .borderRadius(TunBoxGeometry.pillRadius)
+            .clickEffect(TunBoxMotion.pressControl())
+            .onClick((): void => { this.tryNextCandidateNode(); })
+          if (this.verifyCanRevert) {
+            Button('切回上一个')
+              .layoutWeight(1)
+              .height(32)
+              .fontSize(12).fontWeight(FontWeight.Medium)
+              .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+              .backgroundColor(TunBoxColors.chipBg(this.themeRevision))
+              .borderRadius(TunBoxGeometry.pillRadius)
+              .clickEffect(TunBoxMotion.pressControl())
+              .onClick((): void => { this.revertToPreviousNode(); })
+          }
+        }
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .padding({ left: 14, right: 12, top: 10, bottom: 10 })
+    .borderRadius(18)
+    .backgroundColor(TunBoxColors.surfaceCard(this.themeRevision))
+    .border({
+      width: 1,
+      color: this.verifyState === NodeVerifyStatus.OK
+        ? TunBoxColors.successBorder
+        : (this.verifyState === NodeVerifyStatus.FAILED
+          ? TunBoxColors.danger : TunBoxColors.cardSubtleBorder(this.themeRevision))
+    })
+    .shadow({ radius: 14, color: '#22000000', offsetX: 0, offsetY: 4 })
+    .transition(TunBoxMotion.sheetRise())
   }
 
   /** 底部删除操作条（只有取消/删除，选择在节点页完成；2026-10-29 用户要求） */
@@ -2952,12 +3328,22 @@ export struct SubscriptionSection {
             .cachedCount(6)
             .width('100%')
             .layoutWeight(1)
-            .padding({ left: 20, right: 20, bottom: this.wideNodePanel ? 24 : 92 })
+            .padding({
+              left: 20, right: 20,
+              bottom: this.wideNodePanel ? 16 : (this.verifyVisible && !this.deleteSheetOn ? 196 : 92)
+            })
             // 选择态下给底部操作条让位（操作条高约 100vp）
             .margin({ bottom: this.deleteSheetOn ? 108 : 0 })
             .scrollBar(BarState.Off)
             .edgeEffect(EdgeEffect.Spring)
             .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(TunBoxGeometry.scrollFadeEdge) })
+          }
+          if (this.wideNodePanel && this.verifyVisible && !this.deleteSheetOn) {
+            Column() {
+              this.NodeVerifyBar()
+            }
+            .width('100%')
+            .padding({ left: 20, right: 20, top: 6, bottom: 14 })
           }
         }
         .width(this.wideNodePanel ? '67%' : '100%')
@@ -2975,7 +3361,14 @@ export struct SubscriptionSection {
       .constraintSize({ maxWidth: TunBoxGeometry.tabContentMaxWidth(this.wideNodePanel) })
 
       if (!this.wideNodePanel && !this.deleteSheetOn) {
-        Column() {
+        Column({ space: 10 }) {
+          if (this.verifyVisible) {
+            Column() {
+              this.NodeVerifyBar()
+            }
+            .width('100%')
+            .padding({ left: 16, right: 16 })
+          }
           this.NodePanelBackButton()
         }
         .width('100%')
@@ -3067,6 +3460,8 @@ export struct SubscriptionSection {
       backgroundColor: TunBoxColors.bgGradientStart(this.themeRevision),
       onDisappear: (): void => {
         this.showPanel = false;
+        this.dismissVerifyBar();
+        this.resetVerifyHistory();
         // 面板关闭时清掉删除选择态，否则下次进来还挂着上次的勾选
         this.closeDeleteSheet();
       }

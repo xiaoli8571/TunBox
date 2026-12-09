@@ -259,7 +259,7 @@ export class YamlNodeAdapter {
       YamlNodeAdapter.putIfPresent(fields, 'http-opts.headers.Host', host);
       return;
     }
-    if (n === 'xhttp') {
+    if (n === 'xhttp' || n === 'splithttp') {
       YamlNodeAdapter.putIfPresent(fields, 'xhttp-opts.path', path);
       YamlNodeAdapter.putIfPresent(fields, 'xhttp-opts.host', host);
       return;

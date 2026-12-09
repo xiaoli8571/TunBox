@@ -357,6 +357,10 @@ export class ProtocolParamTableRegistry {
       'XHTTP 路径'));
     t.specs.push(ProtocolParamTableRegistry.p('xhttp-host', 'xhttp-opts.host', ['host'], '', 'query', 'xhttp', '',
       'XHTTP host'));
+    t.specs.push(ProtocolParamTableRegistry.p('xhttp-mode', 'xhttp-opts.mode', ['mode'], '', 'query', 'xhttp', '',
+      'XHTTP 模式（auto / packet-up / stream-up / stream-one）'));
+    t.specs.push(ProtocolParamTableRegistry.p('xhttp-extra', '（xhttp extra JSON）', ['extra'], '', 'query', 'xhttp', '',
+      'XHTTP extra JSON（padding / xmux / downloadSettings 等）'));
   }
 
   /** uTLS / 证书指纹 */
@@ -454,6 +458,14 @@ export class ProtocolParamTableRegistry {
       'HTTP 路径'));
     t.specs.push(ProtocolParamTableRegistry.p('http-host', 'http-opts.headers.Host', ['host'], '', 'body', 'http',
       '', 'HTTP Host 头'));
+    t.specs.push(ProtocolParamTableRegistry.p('xhttp-path', 'xhttp-opts.path', ['path'], '', 'body', 'xhttp', '',
+      'XHTTP 路径'));
+    t.specs.push(ProtocolParamTableRegistry.p('xhttp-host', 'xhttp-opts.host', ['host'], '', 'body', 'xhttp', '',
+      'XHTTP host'));
+    t.specs.push(ProtocolParamTableRegistry.p('xhttp-mode', 'xhttp-opts.mode', ['mode'], '', 'body', 'xhttp', '',
+      'XHTTP 模式'));
+    t.specs.push(ProtocolParamTableRegistry.p('xhttp-extra', '（xhttp extra JSON）', ['extra'], '', 'body', 'xhttp', '',
+      'XHTTP extra JSON'));
     ProtocolParamTableRegistry.fingerprints(t, false, true);
     ProtocolParamTableRegistry.extras(t, 'body');
     return t;

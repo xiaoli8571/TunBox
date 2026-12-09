@@ -75,4 +75,29 @@ export class LatencyTestUrl {
     }
     return v;
   }
+
+  /**
+   * 探测期望状态码（唯一真源）。
+   *
+   * 对 `/generate_204` 端点强制要求 HTTP 204，避免机场过期页/劫持页返回 HTTP 200
+   * 被内核默认 200-299 放行成「绿色假延迟」；用户自填的其他地址（如 google.com）
+   * 返回空串，沿用默认 2xx 校验。
+   */
+  static expectedStatus(testUrl: string): string {
+    const raw: string = testUrl === undefined || testUrl === null ? '' : testUrl.trim();
+    if (raw.length === 0) {
+      return '';
+    }
+    const qIdx: number = raw.indexOf('?');
+    const hIdx: number = raw.indexOf('#');
+    let cut: number = raw.length;
+    if (qIdx >= 0 && qIdx < cut) {
+      cut = qIdx;
+    }
+    if (hIdx >= 0 && hIdx < cut) {
+      cut = hIdx;
+    }
+    const pathPart: string = raw.substring(0, cut).toLowerCase();
+    return pathPart.endsWith('/generate_204') ? '204' : '';
+  }
 }

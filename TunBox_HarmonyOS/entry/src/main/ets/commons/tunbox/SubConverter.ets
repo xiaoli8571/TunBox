@@ -1678,6 +1678,8 @@ function parseXHTTPExtra(extra: JsonNode, opts: Map<string, YamlValue>): void {
   const xPaddingBytes = extra.field('xPaddingBytes');
   if (xPaddingBytes.isStr() && xPaddingBytes.s.length > 0) {
     opts.set('x-padding-bytes', YamlValue.str(xPaddingBytes.s));
+  } else if (xPaddingBytes.isNum()) {
+    opts.set('x-padding-bytes', YamlValue.str(String(Math.floor(xPaddingBytes.n))));
   }
 
   const xPaddingObfs = extra.field('xPaddingObfsMode');
@@ -1722,26 +1724,44 @@ function parseXHTTPExtra(extra: JsonNode, opts: Map<string, YamlValue>): void {
     }
   }
 
+  const sessionTableA = extra.field('sessionIDTable');
+  if (!sessionTableA.isStr() || sessionTableA.s.length === 0) {
+    const sessionTableB = extra.field('sessionTable');
+    if (sessionTableB.isStr() && sessionTableB.s.length > 0) {
+      opts.set('session-table', YamlValue.str(sessionTableB.s));
+    }
+  }
+
   const sessionLengthA = extra.field('sessionIDLength');
-  if (sessionLengthA.isStr() && sessionLengthA.s.length > 0) {
-    opts.set('session-length', YamlValue.str(sessionLengthA.s));
-  } else if (sessionLengthA.isNum()) {
-    opts.set('session-length', YamlValue.str(String(Math.floor(sessionLengthA.n))));
+  const sessionLengthB = extra.field('sessionLength');
+  const sessionLength = (sessionLengthA.isStr() && sessionLengthA.s.length > 0) || sessionLengthA.isNum()
+    ? sessionLengthA
+    : sessionLengthB;
+  if (sessionLength.isStr() && sessionLength.s.length > 0) {
+    opts.set('session-length', YamlValue.str(sessionLength.s));
+  } else if (sessionLength.isNum()) {
+    opts.set('session-length', YamlValue.str(String(Math.floor(sessionLength.n))));
   }
 
   const chunkSize = extra.field('uplinkChunkSize');
   if (chunkSize.isNum()) {
     opts.set('uplink-chunk-size', YamlValue.num(Math.floor(chunkSize.n)));
+  } else if (chunkSize.isStr() && chunkSize.s.length > 0) {
+    opts.set('uplink-chunk-size', YamlValue.str(chunkSize.s));
   }
 
   const scMaxPost = extra.field('scMaxEachPostBytes');
   if (scMaxPost.isNum()) {
     opts.set('sc-max-each-post-bytes', YamlValue.num(Math.floor(scMaxPost.n)));
+  } else if (scMaxPost.isStr() && scMaxPost.s.length > 0) {
+    opts.set('sc-max-each-post-bytes', YamlValue.str(scMaxPost.s));
   }
 
   const scMinInterval = extra.field('scMinPostsIntervalMs');
   if (scMinInterval.isNum()) {
     opts.set('sc-min-posts-interval-ms', YamlValue.num(Math.floor(scMinInterval.n)));
+  } else if (scMinInterval.isStr() && scMinInterval.s.length > 0) {
+    opts.set('sc-min-posts-interval-ms', YamlValue.str(scMinInterval.s));
   }
 
   const xmux = extra.field('xmux');
@@ -1800,6 +1820,14 @@ function parseXHTTPExtra(extra: JsonNode, opts: Map<string, YamlValue>): void {
       if (sec === 'reality') {
         const realityAny = dsAny.field('realitySettings');
         if (realityAny.isObj()) {
+          const rsn = realityAny.field('serverName');
+          if (!ds.has('servername') && rsn.isStr() && rsn.s.length > 0) {
+            ds.set('servername', YamlValue.str(rsn.s));
+          }
+          const rfp = realityAny.field('fingerprint');
+          if (!ds.has('client-fingerprint') && rfp.isStr() && rfp.s.length > 0) {
+            ds.set('client-fingerprint', YamlValue.str(rfp.s));
+          }
           const realityOpts = new Map<string, YamlValue>();
           const pk = realityAny.field('publicKey');
           if (pk.isStr() && pk.s.length > 0) {
@@ -2063,7 +2091,7 @@ function handleVShareLink(names: Map<string, number>, u: GoUrl, scheme: string,
     const grpcOpts = new Map<string, YamlValue>();
     grpcOpts.set('grpc-service-name', YamlValue.str(query.get('serviceName')));
     proxy.set('grpc-opts', YamlValue.map(grpcOpts));
-  } else if (network === 'xhttp') {
+  } else if (network === 'xhttp' || network === 'splithttp') {
     proxy.set('network', YamlValue.str('xhttp'));
     const xhttpOpts = new Map<string, YamlValue>();
     const path = query.get('path');
@@ -2412,7 +2440,9 @@ function branchVmess(line: string, body: string, scheme: string, names: Map<stri
   if (net.isStr()) {
     network = net.s.toLowerCase();
     const typeField = values.field('type');
-    if (typeField.isStr() && typeField.s === 'http') {
+    if (network === 'splithttp') {
+      network = 'xhttp';
+    } else if (typeField.isStr() && typeField.s === 'http') {
       network = 'http';
     } else if (network === 'http') {
       network = 'h2';
@@ -2498,6 +2528,38 @@ function branchVmess(line: string, body: string, scheme: string, names: Map<stri
     const grpcOpts = new Map<string, YamlValue>();
     grpcOpts.set('grpc-service-name', jsonToYaml(values.field('path')));
     m.set('grpc-opts', YamlValue.map(grpcOpts));
+  } else if (network === 'xhttp') {
+    const xhttpOpts = new Map<string, YamlValue>();
+    const path = values.field('path');
+    if (path.isStr() && path.s.length > 0) {
+      xhttpOpts.set('path', YamlValue.str(path.s));
+    }
+    const host = values.field('host');
+    if (host.isStr() && host.s.length > 0) {
+      xhttpOpts.set('host', YamlValue.str(host.s));
+    }
+    const modeField = values.field('mode');
+    if (modeField.isStr() && modeField.s.length > 0) {
+      xhttpOpts.set('mode', YamlValue.str(modeField.s));
+    } else {
+      const typeField = values.field('type');
+      if (typeField.isStr()) {
+        const lowerType = typeField.s.toLowerCase();
+        if (lowerType === 'auto' || lowerType === 'packet-up' || lowerType === 'stream-up' || lowerType === 'stream-one') {
+          xhttpOpts.set('mode', YamlValue.str(lowerType));
+        }
+      }
+    }
+    const extraNode = values.field('extra');
+    if (extraNode.isObj()) {
+      parseXHTTPExtra(extraNode, xhttpOpts);
+    } else if (extraNode.isStr() && extraNode.s.length > 0) {
+      const parsed = parseJson(extraNode.s);
+      if (parsed !== null && parsed.isObj()) {
+        parseXHTTPExtra(parsed, xhttpOpts);
+      }
+    }
+    m.set('xhttp-opts', YamlValue.map(xhttpOpts));
   }
 
   proxies.push(YamlValue.map(m));

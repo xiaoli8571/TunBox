@@ -136,6 +136,8 @@ export class DelayResult {
   value: number = TUNBOX_DELAY_FAILED;
   /** 内核返回的 HTTP 状态码（200 / 503 / 504 / 404 …） */
   httpCode: number = 0;
+  /** 可选诊断头 X-Meow-Probe-Error（如 unexpected_status:200 / dns / tls / dial） */
+  probeError: string = '';
   /** 客户端侧观测到的往返耗时（从请求发出到响应抵达，ms） */
   elapsedMs: number = 0;
 }
@@ -190,10 +192,13 @@ export class DelayHttpReply {
   responseCode: number = 0;
   /** 响应体原文 */
   body: string = '';
+  /** 可选诊断头 X-Meow-Probe-Error */
+  probeError: string = '';
 
-  constructor(responseCode: number = 0, body: string = '') {
+  constructor(responseCode: number = 0, body: string = '', probeError: string = '') {
     this.responseCode = responseCode;
     this.body = body;
+    this.probeError = probeError;
   }
 }
 
@@ -247,7 +252,15 @@ export class ArkDelayHttpTransport implements DelayHttpTransport {
       // 状态码原样交给 classifyDelayReply；响应体只处理字符串形态（mihomo 返回 JSON 文本）
       const raw = resp.result;
       const body: string = typeof raw === 'string' ? raw as string : '';
-      return new DelayHttpReply(resp.responseCode, body);
+      let probeError: string = '';
+      if (resp.header !== undefined && resp.header !== null) {
+        const hdr = resp.header as Record<string, Object>;
+        const rawErr = hdr['x-meow-probe-error'] ?? hdr['X-Meow-Probe-Error'];
+        if (typeof rawErr === 'string') {
+          probeError = (rawErr as string).trim();
+        }
+      }
+      return new DelayHttpReply(resp.responseCode, body, probeError);
     }).finally((): void => {
       // settle（成功或失败）后必须释放原生 http 句柄：不 destroy 的话每个请求泄一个，
       // 600 节点一批就漏 600 个，反复测速直接耗尽网络栈资源。abort 自带 destroyed 防重入。
@@ -462,7 +475,9 @@ export class ArkTcpDelayHttpTransport implements DelayHttpTransport {
     const status = /^HTTP\/1\.[01] (\d{3})(?: |$)/.exec(statusLine);
     if (status === null) { throw new Error('invalid delay HTTP status'); }
     const code = parseInt(status[1], 10);
-    if (code === 204 || code === 304) { return new DelayHttpReply(code, ''); }
+    const probeErrMatch = /(?:^|\r\n)x-meow-probe-error:[ \t]*([^\r\n]+)/i.exec(head);
+    const probeError: string = probeErrMatch !== null ? probeErrMatch[1].trim() : '';
+    if (code === 204 || code === 304) { return new DelayHttpReply(code, '', probeError); }
     const length = /(?:^|\r\n)content-length:[ \t]*(\d+)[ \t]*(?:\r\n|$)/i.exec(head);
     const transfer = /(?:^|\r\n)transfer-encoding:[ \t]*([^\r\n]+)/i.exec(head);
     if (transfer !== null) {
@@ -504,7 +519,7 @@ export class ArkTcpDelayHttpTransport implements DelayHttpTransport {
     }
     const bytes = new Uint8Array(body.length);
     for (let i = 0; i < body.length; i++) { bytes[i] = body.charCodeAt(i); }
-    return new DelayHttpReply(code, util.TextDecoder.create('utf-8').decodeWithStream(bytes));
+    return new DelayHttpReply(code, util.TextDecoder.create('utf-8').decodeWithStream(bytes), probeError);
   }
 }
 
@@ -821,6 +836,7 @@ export class TunBoxDelayRun {
     result.proxyName = target.proxyName;
     result.testUrl = target.testUrl;
     result.httpCode = reply.responseCode;
+    result.probeError = reply.probeError;
     result.elapsedMs = elapsedMs;
     if (reply.responseCode === 200) {
       const delay: number = TunBoxDelayRun.parseDelay(reply.body);
@@ -851,9 +867,9 @@ export class TunBoxDelayRun {
   }
 
   /**
-   * 请求形态（FlClash core/delay.go:99）：直测 `/proxies/{name}/delay`，
-   * 空 expected-status 范围（不传 expected 参数），provider 成员同此路由。
-   * timeout 生产固定 5000；测试策略可显式缩短。
+   * 请求形态：直测 `/proxies/{name}/delay`，对 `/generate_204` 端点自动追加
+   * `&expected=204` 拦截 HTTP 200 假延迟，其余自定义地址不传 expected（沿用默认 2xx）；
+   * provider 成员同此路由；timeout 生产固定 5000，测试策略可显式缩短。
    */
   private delayUrl(proxyName: string, testUrl: string): string {
     let base: string = this.baseUrl;
@@ -862,7 +878,9 @@ export class TunBoxDelayRun {
     }
     const name: string = encodeURIComponent(proxyName);
     const url: string = encodeURIComponent(testUrl);
-    return `${base}/proxies/${name}/delay?url=${url}&timeout=${this.policy.effectiveTimeoutMs()}`;
+    const expected: string = LatencyTestUrl.expectedStatus(testUrl);
+    const expectedPart: string = expected.length > 0 ? `&expected=${encodeURIComponent(expected)}` : '';
+    return `${base}/proxies/${name}/delay?url=${url}&timeout=${this.policy.effectiveTimeoutMs()}${expectedPart}`;
   }
 
   private authHeaders(): Record<string, string> {

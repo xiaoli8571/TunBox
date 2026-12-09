@@ -45,6 +45,8 @@ export class LatencyProbeKind {
   static readonly CORE_NOT_READY: string = 'core_not_ready';
   /** 节点走不通（内核 503，体内有 dial 类错误） */
   static readonly NETWORK_UNREACHABLE: string = 'network_unreachable';
+  /** 节点返回非期望状态码（如 generate_204 返回 HTTP 200 拦截/过期页）→ 判定类「不可用」 */
+  static readonly UNEXPECTED_STATUS: string = 'unexpected_status';
   /**
    * 域名无法解析（**我们自己的 DNS 预检**判定，优先于内核的 503）。
    *

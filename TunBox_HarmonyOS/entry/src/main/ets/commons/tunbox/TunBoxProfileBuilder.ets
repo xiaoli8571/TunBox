@@ -1207,6 +1207,9 @@ export class TunBoxProfileBuilder {
     // null"). A null value means unset, so drop the key instead of guessing
     // a range and silently widening inbound access.
     TunBoxProfileBuilder.addSmart(raw, input, out);
+    // 3.11 为用户自定义规则 / 规则集引用的「自定义策略组」（如 AI 服务、流媒体、Telegram）
+    //      按需自动合成 select 策略组，保证跨订阅导入规则不会触发内核 "proxy not found"。
+    TunBoxProfileBuilder.synthesizeMissingRuleGroups(raw, finalAddedRules, replacementTarget);
     out.applied = applied.join(',');
     return TunBoxProfileBuilder.finish(raw, out);
   }
@@ -1687,6 +1690,102 @@ export class TunBoxProfileBuilder {
       parts[index] = replacement;
     }
     return parts.join(',');
+  }
+
+  /**
+   * 当用户附加规则/规则集引用了当前订阅不存在的自定义策略组（如 `AI 服务`、`流媒体`、`Telegram`）时，
+   * 自动合成一个 `type: select` 策略组挂到 `proxy-groups` 尾部：
+   * - 首个成员为订阅的主出口组（`fallbackTarget`），使导入规则后开箱即用；
+   * - 其余成员包含订阅的真实节点（以及 `proxy-providers` 对应的 `use:`），便于用户在节点面板里为每个分流场景独立选点；
+   * - 若订阅原本已有同名策略组，则直接复用，绝不重复覆盖。
+   */
+  private static synthesizeMissingRuleGroups(
+    raw: Record<string, Object>,
+    addedRules: string[],
+    fallbackTarget: string
+  ): void {
+    if (addedRules.length === 0) {
+      return;
+    }
+    const reserved = new Set<string>([
+      'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'PASS-RULE', 'COMPATIBLE', 'GLOBAL', 'MATCH'
+    ]);
+    const existingNames = new Set<string>();
+    const rawGroups: Object[] = Array.isArray(raw['proxy-groups']) ? (raw['proxy-groups'] as Object[]).slice() : [];
+    for (const item of rawGroups) {
+      const g = mapOf(item);
+      if (g !== null && typeof g['name'] === 'string' && g['name'].length > 0) {
+        existingNames.add(g['name']);
+      }
+    }
+    const staticProxyNames: string[] = [];
+    if (Array.isArray(raw['proxies'])) {
+      for (const item of raw['proxies'] as Object[]) {
+        const p = mapOf(item);
+        const name = p !== null ? p['name'] : undefined;
+        if (typeof name === 'string' && name.length > 0) {
+          existingNames.add(name);
+          const pType = typeof p?.['type'] === 'string' ? (p['type'] as string).toLowerCase() : '';
+          if (!reserved.has(name.toUpperCase())
+            && !['direct', 'reject', 'reject-drop', 'pass', 'compatible'].includes(pType)
+            && !staticProxyNames.includes(name)) {
+            staticProxyNames.push(name);
+          }
+        }
+      }
+    }
+    const providers = mapOf(raw['proxy-providers']);
+    const providerNames = providers !== null ? Object.keys(providers) : [];
+
+    const missingTargets: string[] = [];
+    for (const rule of addedRules) {
+      const parts = rule.split(',').map((p: string): string => p.trim());
+      if (parts.length < 2) {
+        continue;
+      }
+      const targetIdx = TunBoxProfileBuilder.ruleTargetIndex(rule);
+      if (targetIdx < 1 || targetIdx >= parts.length) {
+        continue;
+      }
+      const target = parts[targetIdx];
+      if (target.length === 0 || reserved.has(target.toUpperCase())
+        || existingNames.has(target) || missingTargets.includes(target)) {
+        continue;
+      }
+      missingTargets.push(target);
+    }
+    if (missingTargets.length === 0) {
+      return;
+    }
+    const cleanFallback = fallbackTarget.trim();
+    const fallbackValid = cleanFallback.length > 0
+      && cleanFallback.toUpperCase() !== 'MATCH'
+      && (existingNames.has(cleanFallback) || cleanFallback === 'GLOBAL');
+
+    for (const target of missingTargets) {
+      const members: string[] = [];
+      if (fallbackValid && cleanFallback !== target) {
+        members.push(cleanFallback);
+      }
+      for (const name of staticProxyNames) {
+        if (name !== target && !members.includes(name)) {
+          members.push(name);
+        }
+      }
+      if (!members.includes('DIRECT')) {
+        members.push('DIRECT');
+      }
+      const group: Record<string, Object> = {};
+      group['name'] = target;
+      group['type'] = 'select';
+      group['proxies'] = members;
+      if (providerNames.length > 0) {
+        group['use'] = providerNames.slice();
+      }
+      rawGroups.push(group);
+      existingNames.add(target);
+    }
+    raw['proxy-groups'] = rawGroups;
   }
 
 }

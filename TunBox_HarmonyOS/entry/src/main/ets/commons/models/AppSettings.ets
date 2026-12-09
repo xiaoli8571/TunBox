@@ -708,9 +708,37 @@ export class AppSettings {
   }
 
   /**
+   * 规范化规则/规则集策略目标：内置策略（DIRECT/PROXY/REJECT/PASS/REJECT-DROP）转大写，
+   * 自定义策略组名（如 AI 服务、流媒体、Telegram）保留原样并拦截控制符与 YAML/CSV 危险符号。
+   */
+  static normalizeRulePolicy(raw: string): string {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || trimmed.length > 64) {
+      return '';
+    }
+    const upper = trimmed.toUpperCase();
+    if (upper === 'DIRECT' || upper === 'PROXY' || upper === 'REJECT'
+      || upper === 'PASS' || upper === 'REJECT-DROP') {
+      return upper;
+    }
+    for (let i = 0; i < trimmed.length; i++) {
+      const code = trimmed.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) {
+        return '';
+      }
+      const ch = trimmed.charAt(i);
+      if (ch === '#' || ch === ',' || ch === '"' || ch === '\'' || ch === '\\'
+        || ch === '[' || ch === ']' || ch === '{' || ch === '}' || ch === ':') {
+        return '';
+      }
+    }
+    return trimmed;
+  }
+
+  /**
    * 自定义规则集规范化（P1-2）：名称限 [a-zA-Z0-9_-]（≤48 字符）、URL 必须 https 且 ≤512、
-   * behavior/format/policy 白名单、interval 夹取 [3600, 604800]；重名保留首条。
-   * 无效条目跳过（加载不炸、保存幂等）。上限 20 条（对标 Surge External Resources 限额思路）。
+   * behavior/format 白名单、policy 允许内置策略或合法自定义策略组名、interval 夹取 [3600, 604800]；
+   * 重名保留首条。无效条目跳过（加载不炸、保存幂等）。上限 40 条。
    */
   static normalizeRuleSets(values: CustomRuleSet[]): CustomRuleSet[] {
     const out: CustomRuleSet[] = [];
@@ -726,8 +754,8 @@ export class AppSettings {
         ? behavior : 'domain';
       const format = typeof raw.format === 'string' ? raw.format.trim().toLowerCase() : '';
       entry.format = (format === 'yaml' || format === 'text' || format === 'mrs') ? format : 'yaml';
-      const policy = typeof raw.policy === 'string' ? raw.policy.trim().toUpperCase() : '';
-      entry.policy = (policy === 'DIRECT' || policy === 'PROXY' || policy === 'REJECT') ? policy : 'REJECT';
+      const rawPolicy = typeof raw.policy === 'string' ? AppSettings.normalizeRulePolicy(raw.policy) : '';
+      entry.policy = rawPolicy.length > 0 ? rawPolicy : 'REJECT';
       let interval = typeof raw.interval === 'number' && Number.isFinite(raw.interval) ? raw.interval : 86400;
       if (interval < 3600) {
         interval = 3600;
@@ -753,7 +781,7 @@ export class AppSettings {
         continue;
       }
       out.push(entry);
-      if (out.length >= 20) {
+      if (out.length >= 40) {
         break;
       }
     }

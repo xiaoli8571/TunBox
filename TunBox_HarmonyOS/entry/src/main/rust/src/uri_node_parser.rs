@@ -597,7 +597,10 @@ fn parse_vmess(sub_id: &str, raw: &str, body: &str) -> UriParseOutcome {
     };
     let mut params = IndexMap::new();
     let mut unknown = IndexMap::new();
-    let network = json_field(obj, "net");
+    let mut network = json_field(obj, "net").to_ascii_lowercase();
+    if network == "splithttp" {
+        network = "xhttp".to_string();
+    }
     let body_keys = [
         "ps",
         "add",
@@ -613,13 +616,18 @@ fn parse_vmess(sub_id: &str, raw: &str, body: &str) -> UriParseOutcome {
         "host",
         "serviceName",
         "type",
+        "mode",
+        "extra",
         "fp",
         "pcs",
     ];
     for key in body_keys {
-        let value = json_field(obj, key);
+        let mut value = json_field(obj, key);
         if value.is_empty() {
             continue;
+        }
+        if key == "net" && value.eq_ignore_ascii_case("splithttp") {
+            value = "xhttp".to_string();
         }
         let canonical = resolve_alias("vmess", &network, key);
         if canonical.is_empty() {
@@ -779,15 +787,24 @@ fn parse_authority_form(sub_id: &str, raw: &str, protocol: &str, body: &str, sch
         .or_else(|| raw_query.get("net"))
         .map(|s| s.as_str())
         .unwrap_or("");
-    let network = if !type_raw.is_empty() {
+    let mut network = if !type_raw.is_empty() {
         type_raw.to_ascii_lowercase()
     } else {
         "tcp".to_string()
     };
+    if network == "splithttp" {
+        network = "xhttp".to_string();
+    }
 
     let mut params = IndexMap::new();
     let mut unknown = IndexMap::new();
     map_query_params(protocol, &network, &raw_query, &mut params, &mut unknown);
+    if params
+        .get("network")
+        .is_some_and(|v| v.eq_ignore_ascii_case("splithttp"))
+    {
+        params.insert("network".to_string(), "xhttp".to_string());
+    }
 
     let mut effective_port_raw = port_raw.clone();
     if protocol == "hysteria2" {

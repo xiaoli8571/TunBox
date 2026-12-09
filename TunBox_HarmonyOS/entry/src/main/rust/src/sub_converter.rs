@@ -1370,10 +1370,19 @@ fn parse_xhttp_extra(extra: &JsonValue, opts: &mut IndexMap<String, YamlValue>) 
         opts.insert("no-grpc-header".to_string(), YamlValue::bool(true));
     }
 
-    if let Some(JsonValue::String(s)) = extra.get("xPaddingBytes") {
-        if !s.is_empty() {
+    match extra.get("xPaddingBytes") {
+        Some(JsonValue::String(s)) if !s.is_empty() => {
             opts.insert("x-padding-bytes".to_string(), YamlValue::str(s.clone()));
         }
+        Some(JsonValue::Number(n)) => {
+            if let Some(f) = n.as_f64() {
+                opts.insert(
+                    "x-padding-bytes".to_string(),
+                    YamlValue::str(format_num(f.floor())),
+                );
+            }
+        }
+        _ => {}
     }
 
     if let Some(JsonValue::Bool(b)) = extra.get("xPaddingObfsMode") {
@@ -1426,7 +1435,20 @@ fn parse_xhttp_extra(extra: &JsonValue, opts: &mut IndexMap<String, YamlValue>) 
         }
     }
 
-    match extra.get("sessionIDLength") {
+    if !opts.contains_key("session-table") {
+        if let Some(JsonValue::String(s)) = extra.get("sessionTable") {
+            if !s.is_empty() {
+                opts.insert("session-table".to_string(), YamlValue::str(s.clone()));
+            }
+        }
+    }
+
+    let session_length = match extra.get("sessionIDLength") {
+        Some(JsonValue::String(s)) if !s.is_empty() => extra.get("sessionIDLength"),
+        Some(JsonValue::Number(_)) => extra.get("sessionIDLength"),
+        _ => extra.get("sessionLength"),
+    };
+    match session_length {
         Some(JsonValue::String(s)) if !s.is_empty() => {
             opts.insert("session-length".to_string(), YamlValue::str(s.clone()));
         }
@@ -1441,28 +1463,52 @@ fn parse_xhttp_extra(extra: &JsonValue, opts: &mut IndexMap<String, YamlValue>) 
         _ => {}
     }
 
-    if let Some(JsonValue::Number(n)) = extra.get("uplinkChunkSize") {
-        if let Some(f) = n.as_f64() {
-            opts.insert("uplink-chunk-size".to_string(), YamlValue::num(f.floor()));
+    match extra.get("uplinkChunkSize") {
+        Some(JsonValue::Number(n)) => {
+            if let Some(f) = n.as_f64() {
+                opts.insert("uplink-chunk-size".to_string(), YamlValue::num(f.floor()));
+            }
         }
+        Some(JsonValue::String(s)) if !s.is_empty() => {
+            opts.insert("uplink-chunk-size".to_string(), YamlValue::str(s.clone()));
+        }
+        _ => {}
     }
 
-    if let Some(JsonValue::Number(n)) = extra.get("scMaxEachPostBytes") {
-        if let Some(f) = n.as_f64() {
+    match extra.get("scMaxEachPostBytes") {
+        Some(JsonValue::Number(n)) => {
+            if let Some(f) = n.as_f64() {
+                opts.insert(
+                    "sc-max-each-post-bytes".to_string(),
+                    YamlValue::num(f.floor()),
+                );
+            }
+        }
+        Some(JsonValue::String(s)) if !s.is_empty() => {
             opts.insert(
                 "sc-max-each-post-bytes".to_string(),
-                YamlValue::num(f.floor()),
+                YamlValue::str(s.clone()),
             );
         }
+        _ => {}
     }
 
-    if let Some(JsonValue::Number(n)) = extra.get("scMinPostsIntervalMs") {
-        if let Some(f) = n.as_f64() {
+    match extra.get("scMinPostsIntervalMs") {
+        Some(JsonValue::Number(n)) => {
+            if let Some(f) = n.as_f64() {
+                opts.insert(
+                    "sc-min-posts-interval-ms".to_string(),
+                    YamlValue::num(f.floor()),
+                );
+            }
+        }
+        Some(JsonValue::String(s)) if !s.is_empty() => {
             opts.insert(
                 "sc-min-posts-interval-ms".to_string(),
-                YamlValue::num(f.floor()),
+                YamlValue::str(s.clone()),
             );
         }
+        _ => {}
     }
 
     if let Some(xmux) = extra.get("xmux") {
@@ -1529,6 +1575,26 @@ fn parse_xhttp_extra(extra: &JsonValue, opts: &mut IndexMap<String, YamlValue>) 
                 if sec == "reality" {
                     if let Some(reality_any) = ds_any.get("realitySettings") {
                         if reality_any.is_object() {
+                            if !ds.contains_key("servername") {
+                                if let Some(JsonValue::String(rsn)) = reality_any.get("serverName") {
+                                    if !rsn.is_empty() {
+                                        ds.insert(
+                                            "servername".to_string(),
+                                            YamlValue::str(rsn.clone()),
+                                        );
+                                    }
+                                }
+                            }
+                            if !ds.contains_key("client-fingerprint") {
+                                if let Some(JsonValue::String(rfp)) = reality_any.get("fingerprint") {
+                                    if !rfp.is_empty() {
+                                        ds.insert(
+                                            "client-fingerprint".to_string(),
+                                            YamlValue::str(rfp.clone()),
+                                        );
+                                    }
+                                }
+                            }
                             let mut reality_opts = IndexMap::new();
                             if let Some(JsonValue::String(pk)) = reality_any.get("publicKey") {
                                 if !pk.is_empty() {
@@ -1844,7 +1910,7 @@ fn handle_v_share_link(
             );
             proxy.insert("grpc-opts".to_string(), YamlValue::map(grpc_opts));
         }
-        "xhttp" => {
+        "xhttp" | "splithttp" => {
             proxy.insert("network".to_string(), YamlValue::str("xhttp"));
             let mut xhttp_opts = IndexMap::new();
             let path = query.get("path");
@@ -2284,7 +2350,9 @@ fn branch_vmess(
     let mut network = String::new();
     if let Some(JsonValue::String(net)) = values.get("net") {
         network = net.to_lowercase();
-        if let Some(JsonValue::String(type_field)) = values.get("type") {
+        if network == "splithttp" {
+            network = "xhttp".to_string();
+        } else if let Some(JsonValue::String(type_field)) = values.get("type") {
             if type_field == "http" {
                 network = "http".to_string();
             } else if network == "http" {
@@ -2409,6 +2477,43 @@ fn branch_vmess(
                 json_to_yaml_opt(values.get("path")),
             );
             m.insert("grpc-opts".to_string(), YamlValue::map(grpc_opts));
+        }
+        "xhttp" => {
+            let mut xhttp_opts = IndexMap::new();
+            if let Some(JsonValue::String(path)) = values.get("path") {
+                if !path.is_empty() {
+                    xhttp_opts.insert("path".to_string(), YamlValue::str(path.clone()));
+                }
+            }
+            if let Some(JsonValue::String(host)) = values.get("host") {
+                if !host.is_empty() {
+                    xhttp_opts.insert("host".to_string(), YamlValue::str(host.clone()));
+                }
+            }
+            if let Some(JsonValue::String(mode)) = values.get("mode") {
+                if !mode.is_empty() {
+                    xhttp_opts.insert("mode".to_string(), YamlValue::str(mode.clone()));
+                }
+            } else if let Some(JsonValue::String(type_field)) = values.get("type") {
+                let lower = type_field.to_lowercase();
+                if matches!(lower.as_str(), "auto" | "packet-up" | "stream-up" | "stream-one") {
+                    xhttp_opts.insert("mode".to_string(), YamlValue::str(lower));
+                }
+            }
+            if let Some(extra_val) = values.get("extra") {
+                if extra_val.is_object() {
+                    parse_xhttp_extra(extra_val, &mut xhttp_opts);
+                } else if let Some(extra_str) = extra_val.as_str() {
+                    if !extra_str.is_empty() {
+                        if let Ok(parsed) = serde_json::from_str::<JsonValue>(extra_str) {
+                            if parsed.is_object() {
+                                parse_xhttp_extra(&parsed, &mut xhttp_opts);
+                            }
+                        }
+                    }
+                }
+            }
+            m.insert("xhttp-opts".to_string(), YamlValue::map(xhttp_opts));
         }
         _ => {}
     }
@@ -3059,6 +3164,33 @@ mod tests {
         assert_eq!(ds["path"], "/dl");
         assert_eq!(ds["host"], "dl.host");
         assert_eq!(ds["reuse-settings"]["max-concurrency"], "8");
+
+        // splithttp alias + string ranges + realitySettings.serverName/fingerprint
+        let extra2 = r#"{"xPaddingBytes":256,"sessionTable":"Base62","sessionLength":"16-24","uplinkChunkSize":"2048-4096","scMaxEachPostBytes":"100000-1000000","scMinPostsIntervalMs":"20-50","downloadSettings":{"address":"dl2.example.com","port":8443,"security":"reality","realitySettings":{"serverName":"dl2.sni","fingerprint":"safari","publicKey":"dlpk2","shortId":"abcd"}}}"#;
+        let line2 = format!(
+            "vless://11111111-2222-4333-8444-555555555555@x.example.com:443?security=tls&type=splithttp&path=%2Fsh&host=sh.example.com&mode=stream-up&extra={}#VL-SH",
+            query_escape(extra2)
+        );
+        let vl_sh = parse_json_array(&line2);
+        assert_eq!(vl_sh[0]["network"], "xhttp");
+        let sh_opts = &vl_sh[0]["xhttp-opts"];
+        assert_eq!(sh_opts["x-padding-bytes"], "256");
+        assert_eq!(sh_opts["session-table"], "Base62");
+        assert_eq!(sh_opts["session-length"], "16-24");
+        assert_eq!(sh_opts["uplink-chunk-size"], "2048-4096");
+        assert_eq!(sh_opts["sc-max-each-post-bytes"], "100000-1000000");
+        assert_eq!(sh_opts["sc-min-posts-interval-ms"], "20-50");
+        assert_eq!(sh_opts["download-settings"]["servername"], "dl2.sni");
+        assert_eq!(sh_opts["download-settings"]["client-fingerprint"], "safari");
+
+        // VMess JSON with net=splithttp -> network=xhttp + xhttp-opts
+        let vm_json = r#"{"v":"2","ps":"VM-SH","add":"vm.example.com","port":"443","id":"11111111-2222-4333-8444-555555555555","aid":"0","scy":"auto","net":"splithttp","type":"packet-up","host":"cdn.example.com","path":"/vmxh","tls":"tls","sni":"cdn.example.com"}"#;
+        let vm_b64 = base64::engine::general_purpose::STANDARD.encode(vm_json.as_bytes());
+        let vm_sh = parse_json_array(&format!("vmess://{vm_b64}"));
+        assert_eq!(vm_sh[0]["network"], "xhttp");
+        assert_eq!(vm_sh[0]["xhttp-opts"]["path"], "/vmxh");
+        assert_eq!(vm_sh[0]["xhttp-opts"]["host"], "cdn.example.com");
+        assert_eq!(vm_sh[0]["xhttp-opts"]["mode"], "packet-up");
 
         // grpc + flow lowercasing + packetEncoding=packet
         let vl_g = parse_json_array(

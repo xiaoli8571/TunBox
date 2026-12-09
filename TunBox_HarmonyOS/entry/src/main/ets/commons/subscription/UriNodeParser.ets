@@ -698,13 +698,19 @@ function parseVmess(raw: string, body: string): ParsedNode | ParseError {
   }
   const params: Map<string, string> = new Map<string, string>();
   const unknown: Map<string, string> = new Map<string, string>();
-  const network = jsonField(obj, 'net');
+  let network = jsonField(obj, 'net').toLowerCase();
+  if (network === 'splithttp') {
+    network = 'xhttp';
+  }
   const bodyKeys: string[] = ['ps', 'add', 'port', 'id', 'aid', 'scy', 'tls', 'sni', 'net', 'alpn',
-    'path', 'host', 'serviceName', 'type', 'fp', 'pcs'];
+    'path', 'host', 'serviceName', 'type', 'mode', 'extra', 'fp', 'pcs'];
   for (const key of bodyKeys) {
-    const value = jsonField(obj, key);
+    let value = jsonField(obj, key);
     if (value.length === 0) {
       continue;
+    }
+    if (key === 'net' && value.toLowerCase() === 'splithttp') {
+      value = 'xhttp';
     }
     const canonical = ProtocolParamTableRegistry.resolveAlias('vmess', network, key);
     if (canonical.length === 0) {
@@ -852,6 +858,9 @@ function parseAuthorityForm(raw: string, protocol: string, body: string, scheme:
   const typeRaw = rawQuery.get('type') ?? rawQuery.get('network') ?? rawQuery.get('net') ?? '';
   if (typeRaw.length > 0) {
     network = typeRaw.toLowerCase();
+    if (network === 'splithttp') {
+      network = 'xhttp';
+    }
   }
   if (protocol === 'vless' || protocol === 'trojan') {
     network = network.length > 0 ? network : 'tcp';
@@ -860,6 +869,9 @@ function parseAuthorityForm(raw: string, protocol: string, body: string, scheme:
   const params: Map<string, string> = new Map<string, string>();
   const unknown: Map<string, string> = new Map<string, string>();
   UriNodeParser.mapQueryParams(protocol, network, rawQuery, params, unknown);
+  if (params.get('network')?.toLowerCase() === 'splithttp') {
+    params.set('network', 'xhttp');
+  }
 
   // hysteria2 的端口段可能是跳跃区间/列表：`host:1000-2000` / `host:1000,2000`
   // （尾部常带一个路径斜杠）。取**首端口**做 port，原始串另存 ports

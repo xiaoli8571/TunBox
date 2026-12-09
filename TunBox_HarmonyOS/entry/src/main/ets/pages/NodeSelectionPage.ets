@@ -22,6 +22,7 @@ import { ArrayDataSource } from '../commons/utils/ArrayDataSource';
 import { ConnectionOrchestrator, ConnState, NodeSwitchOutcome } from '../commons/services/ConnectionOrchestrator';
 import { LatencyChannel, LatencyContext, LatencyPolicy, LatencyProgress, LatencyRecord, LatencyState } from '../commons/services/LatencyState';
 import { BackgroundLatencyService } from '../commons/services/BackgroundLatencyService';
+import { NodeVerifyResult, NodeVerifyService, NodeVerifyStatus } from '../commons/services/NodeVerifyService';
 import { TunBoxLatencyService } from '../commons/tunbox/TunBoxLatencyService';
 import { effectiveTestUrl } from '../commons/latency/LatencyProbe';
 // 失败分类常量**唯一真源** = 测速内核（LatencyKinds.LatencyProbeKind）——
@@ -206,6 +207,19 @@ struct NodeSelectionPage {
   @State refreshOk: number = 0;
   @State refreshFail: number = 0;
   @State isConnected: boolean = false;
+  // ── 节点页就地验真条 ──
+  @State verifyVisible: boolean = false;
+  @State verifyState: string = NodeVerifyStatus.IDLE;
+  @State verifyNodeName: string = '';
+  @State verifyDelayMs: number = 0;
+  @State verifyDirect: boolean = false;
+  @State verifyLocationText: string = '';
+  @State verifyReasonText: string = '';
+  @State verifyCanRevert: boolean = false;
+  private verifySeq: number = 0;
+  private verifyTriedFailed: Set<string> = new Set<string>();
+  private verifyCurrentNode: ProxyNode | null = null;
+  private previousWorkingNode: ProxyNode | null = null;
 
   @State @Watch('syncListSources') latencyTick: number = 0;
   private nodesSource: ArrayDataSource<NodeRow> = new ArrayDataSource<NodeRow>();
@@ -251,6 +265,7 @@ struct NodeSelectionPage {
    */
   onPageHide(): void {
     this.pageActive = false;
+    this.dismissVerifyBar();
     this.batchCancelled = true;
     if (this.latencyRunActive) { BackgroundLatencyService.cancelCurrent(); }
     this.batchTesting = false;
@@ -1078,6 +1093,7 @@ struct NodeSelectionPage {
 
   /** 长按进入选择态，并把被长按的那个节点先勾上（符合「我长按谁就先选谁」的直觉） */
   private enterSelectMode(nodeId: string): void {
+    this.dismissVerifyBar();
     this.selectMode = true;
     this.selectedNodeIds = [nodeId];
   }
@@ -1322,6 +1338,7 @@ struct NodeSelectionPage {
   }
 
   private async selectNode(node: ProxyNode): Promise<void> {
+    this.capturePreviousBeforePick(node);
     // 用户显式选节点时退出旧版 App 自动选点模式；订阅策略组选择另走 selectStrategy。
     if (this.settings.autoSelectMode === AutoSelectModes.AUTO) {
       this.settings.autoSelectMode = AutoSelectModes.MANUAL;
@@ -1366,6 +1383,122 @@ struct NodeSelectionPage {
         ? `已切换到 ${node.name}`
         : (outcome === NodeSwitchOutcome.RESTARTED ? `已选择 ${node.name}，代理已重启` : `已选择 ${node.name}，下次连接生效`)
     });
+    this.scheduleNodeVerify(node);
+  }
+
+  private dismissVerifyBar(): void {
+    this.verifySeq++;
+    NodeVerifyService.cancelCurrent();
+    this.verifyVisible = false;
+    this.verifyState = NodeVerifyStatus.IDLE;
+  }
+
+  private capturePreviousBeforePick(nextNode: ProxyNode): void {
+    const connected: boolean = this.orchestrator.state === ConnState.CONNECTED;
+    this.isConnected = connected;
+    if (!connected) {
+      this.previousWorkingNode = null;
+      return;
+    }
+    if (this.previousWorkingNode !== null
+      && (this.verifyState === NodeVerifyStatus.FAILED || this.verifyState === NodeVerifyStatus.VERIFYING)) {
+      return;
+    }
+    for (const row of this.nodes) {
+      if (row.node.name === this.selectedName && row.node.name !== nextNode.name) {
+        this.previousWorkingNode = row.node;
+        return;
+      }
+    }
+  }
+
+  private scheduleNodeVerify(node: ProxyNode): void {
+    if (!ProxyPanelMembers.isTestable(node)) {
+      this.dismissVerifyBar();
+      return;
+    }
+    const seq: number = ++this.verifySeq;
+    const scope: string = node.subscriptionId.length > 0 ? node.subscriptionId : this.latencyProfileId;
+    this.verifyCurrentNode = node;
+    this.verifyNodeName = node.name;
+    this.verifyState = NodeVerifyStatus.VERIFYING;
+    this.verifyDelayMs = 0;
+    this.verifyDirect = false;
+    this.verifyLocationText = '';
+    this.verifyReasonText = '';
+    this.isConnected = this.orchestrator.state === ConnState.CONNECTED;
+    this.verifyCanRevert = this.isConnected
+      && this.previousWorkingNode !== null && this.previousWorkingNode.name !== node.name;
+    this.verifyVisible = true;
+    const ctx: Context = getContext(this) as Context;
+    const targetName: string = node.originalName.length > 0 ? node.originalName : node.name;
+    NodeVerifyService.verifyNode(ctx, scope, targetName, '').then((res: NodeVerifyResult): void => {
+      if (!this.pageActive || seq !== this.verifySeq || res.cancelled) {
+        return;
+      }
+      this.verifyState = res.status;
+      this.verifyDelayMs = res.delayMs;
+      this.verifyDirect = res.direct;
+      this.verifyLocationText = res.locationText;
+      this.verifyReasonText = res.reasonText;
+      this.isConnected = this.orchestrator.state === ConnState.CONNECTED;
+      this.verifyCanRevert = this.isConnected
+        && this.previousWorkingNode !== null && this.previousWorkingNode.name !== node.name;
+      if (res.status === NodeVerifyStatus.OK) {
+        this.verifyTriedFailed.clear();
+        this.previousWorkingNode = node;
+      } else if (res.status === NodeVerifyStatus.FAILED) {
+        this.verifyTriedFailed.add(node.name);
+      }
+      this.latencyTick = this.latencyTick + 1;
+    }).catch((e: Object): void => {
+      if (!this.pageActive || seq !== this.verifySeq) {
+        return;
+      }
+      AppLogger.warn(TAG, `node page verify error: ${AppLogger.errText(e)}`);
+      this.verifyState = NodeVerifyStatus.CHANNEL_ERROR;
+      this.verifyReasonText = NodeVerifyService.formatReason('channel', 0);
+    });
+  }
+
+  private tryNextCandidateNode(): void {
+    if (this.verifyCurrentNode !== null) {
+      this.verifyTriedFailed.add(this.verifyCurrentNode.name);
+    }
+    const visible: NodeRow[] = this.searchFiltered(this.nodes);
+    const candidates: ProxyNode[] = [];
+    for (const row of visible) {
+      candidates.push(row.node);
+    }
+    const next: ProxyNode | null = NodeVerifyService.pickNextCandidate(
+      candidates,
+      this.verifyNodeName,
+      this.verifyTriedFailed,
+      (cand: ProxyNode): LatencyRecord | null => LatencyStoreBridge.recordFor(cand.name, this.latencyContext(cand))
+    );
+    if (next === null) {
+      promptAction.showToast({ message: '当前列表没有更多候选节点' });
+      return;
+    }
+    this.selectNode(next);
+  }
+
+  private revertToPreviousNode(): void {
+    const prev: ProxyNode | null = this.previousWorkingNode;
+    if (prev === null) {
+      return;
+    }
+    this.previousWorkingNode = null;
+    this.verifyCanRevert = false;
+    this.selectNode(prev);
+  }
+
+  private connectFromVerifyBar(): void {
+    this.dismissVerifyBar();
+    AppStorage.setOrCreate('vpn_request_mode', 'start');
+    const seq: number = AppStorage.get<number>('vpn_request_seq') ?? 0;
+    AppStorage.setOrCreate('vpn_request_seq', seq + 1);
+    router.back();
   }
 
   /** 路由推入式子页统一转场：水平滑动 + 淡入淡出（与页签切换同规格，见 TunBoxMotion） */
@@ -1765,6 +1898,13 @@ struct NodeSelectionPage {
           .padding({ left: 18, right: 18, top: 8, bottom: 20 })
           .scrollBar(BarState.Off)
         }
+        if (this.verifyVisible && !this.selectMode) {
+          Column() {
+            this.PageVerifyBar()
+          }
+          .width('100%')
+          .padding({ left: 18, right: 18, top: 6, bottom: SafeArea.avoidActive() ? 14 : Math.max(14, SafeArea.insetBottom()) })
+        }
       }
       .width('100%').height('100%')
       // 2026-10-30：窗口沉浸式后布局不再避让状态栏，自绘顶栏要自己让出这一条
@@ -1772,6 +1912,130 @@ struct NodeSelectionPage {
       .padding({ top: SafeArea.topPad() })
     }
     .width('100%').height('100%')
+  }
+
+  @Builder
+  PageVerifyBar() {
+    Column({ space: 8 }) {
+      Row({ space: 10 }) {
+        if (this.verifyState === NodeVerifyStatus.VERIFYING) {
+          LoadingProgress()
+            .width(18).height(18)
+            .color(Ui.primaryFor(this.themeRevision))
+            .flexShrink(0)
+        } else if (this.verifyState === NodeVerifyStatus.OK) {
+          Image($r('app.media.ic_check'))
+            .width(16).height(16)
+            .fillColor(Ui.success)
+            .flexShrink(0)
+        } else {
+          Image($r('app.media.ic_warning'))
+            .width(16).height(16)
+            .fillColor(this.verifyState === NodeVerifyStatus.FAILED ? Ui.error : Ui.warning)
+            .flexShrink(0)
+        }
+        Column({ space: 2 }) {
+          Row({ space: 6 }) {
+            Text(NodeDisplay.withoutLeadingFlag(this.verifyNodeName))
+              .fontSize(13).fontWeight(FontWeight.Bold)
+              .fontColor(Ui.textPrimaryFor(this.themeRevision))
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            if (this.verifyState === NodeVerifyStatus.OK && this.verifyDelayMs > 0) {
+              Text(`${this.verifyDelayMs}ms`)
+                .fontSize(12).fontWeight(FontWeight.Bold)
+                .fontColor(Ui.success).flexShrink(0)
+            } else if (this.verifyState === NodeVerifyStatus.FAILED) {
+              Text('不可用')
+                .fontSize(12).fontWeight(FontWeight.Bold)
+                .fontColor(Ui.error).flexShrink(0)
+            }
+          }
+          .width('100%')
+          if (this.verifyState === NodeVerifyStatus.VERIFYING) {
+            Text('正在验证外网 204 连通与出口地区…')
+              .fontSize(11).fontColor(Ui.textSecondaryFor(this.themeRevision))
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          } else if (this.verifyState === NodeVerifyStatus.OK) {
+            Text(this.verifyDirect
+              ? '直连可用 · 连通正常'
+              : (this.verifyLocationText.length > 0
+                ? `已验证可用 · ${this.verifyLocationText}`
+                : '已验证可用 · 外网连通正常'))
+              .fontSize(11).fontColor(Ui.textSecondaryFor(this.themeRevision))
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          } else {
+            Text(this.verifyReasonText.length > 0 ? this.verifyReasonText : '无法访问外网')
+              .fontSize(11)
+              .fontColor(this.verifyState === NodeVerifyStatus.FAILED ? Ui.error : Ui.textSecondaryFor(this.themeRevision))
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        if (this.verifyState === NodeVerifyStatus.OK && !this.isConnected) {
+          Button('立即连接')
+            .height(30).padding({ left: 12, right: 12 })
+            .fontSize(12).fontWeight(FontWeight.Medium)
+            .fontColor(Color.White)
+            .backgroundColor(Ui.primaryFor(this.themeRevision))
+            .borderRadius(15).flexShrink(0)
+            .onClick((): void => { this.connectFromVerifyBar(); })
+        } else if (this.verifyState === NodeVerifyStatus.CHANNEL_ERROR && this.verifyCurrentNode !== null) {
+          Button('重试')
+            .height(28).padding({ left: 10, right: 10 })
+            .fontSize(12).fontWeight(FontWeight.Medium)
+            .fontColor(Ui.primaryFor(this.themeRevision))
+            .backgroundColor(Ui.surfaceMuted(this.themeRevision))
+            .borderRadius(14).flexShrink(0)
+            .onClick((): void => {
+              if (this.verifyCurrentNode !== null) {
+                this.scheduleNodeVerify(this.verifyCurrentNode);
+              }
+            })
+        }
+        Row() {
+          Image($r('app.media.ic_close'))
+            .width(14).height(14)
+            .fillColor(Ui.textSecondaryFor(this.themeRevision))
+        }
+        .width(26).height(26).borderRadius(13)
+        .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
+        .flexShrink(0)
+        .onClick((): void => { this.dismissVerifyBar(); })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      if (this.verifyState === NodeVerifyStatus.FAILED) {
+        Row({ space: 8 }) {
+          Button('试下一个')
+            .layoutWeight(1).height(32)
+            .fontSize(12).fontWeight(FontWeight.Medium)
+            .fontColor(Color.White)
+            .backgroundColor(Ui.primaryFor(this.themeRevision))
+            .borderRadius(16)
+            .onClick((): void => { this.tryNextCandidateNode(); })
+          if (this.verifyCanRevert) {
+            Button('切回上一个')
+              .layoutWeight(1).height(32)
+              .fontSize(12).fontWeight(FontWeight.Medium)
+              .fontColor(Ui.textPrimaryFor(this.themeRevision))
+              .backgroundColor(Ui.surfaceMuted(this.themeRevision))
+              .borderRadius(16)
+              .onClick((): void => { this.revertToPreviousNode(); })
+          }
+        }
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .padding({ left: 14, right: 12, top: 10, bottom: 10 })
+    .borderRadius(16)
+    .backgroundColor(Ui.surface(this.themeRevision))
+    .borderWidth(1)
+    .borderColor(this.verifyState === NodeVerifyStatus.FAILED ? Ui.error : Ui.glassEdge(this.themeRevision))
   }
 
   /**

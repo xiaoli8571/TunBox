@@ -515,6 +515,10 @@ export class LatencyStore {
       // UI 统一为超时；保留内部原因用于诊断与重试。
       view.text = '超时';
       view.level = LatencyViewLevel.BAD;
+    } else if (kind === LatencyProbeKind.UNEXPECTED_STATUS) {
+      // generate_204 返回非 204（如劫持/过期/认证页返回 HTTP 200）→ 明确标「不可用」，拒绝假绿延迟。
+      view.text = '不可用';
+      view.level = LatencyViewLevel.BAD;
     } else if (failKind === LatencyProbeKind.DNS_UNRESOLVED) {
       // 域名解析不出来（2026-10-20 真机：四解析器全 NXDOMAIN）——
       // 与「网络不可达」**严格分开**：这多半是机场域名已下线，不是出口不通。
@@ -669,6 +673,9 @@ export class LatencyStore {
     if (kind === LatencyProbeKind.DNS_UNRESOLVED) {
       return `${head} 节点域名无法解析，疑似机场域名下线，请联系机场换线路或更换订阅`;
     }
+    if (kind === LatencyProbeKind.UNEXPECTED_STATUS) {
+      return `${head} 节点返回异常状态（疑似拦截页/失效）`;
+    }
     if (kind === LatencyProbeKind.NETWORK_UNREACHABLE) {
       return `${head} 节点拨号失败（出口或节点本身不可达）`;
     }
@@ -685,6 +692,9 @@ export class LatencyStore {
   private static kindPriority(kind: string): number {
     if (kind === LatencyProbeKind.DNS_UNRESOLVED) {
       return 0;
+    }
+    if (kind === LatencyProbeKind.UNEXPECTED_STATUS) {
+      return 1;
     }
     if (kind === LatencyProbeKind.NETWORK_UNREACHABLE) {
       return 1;
