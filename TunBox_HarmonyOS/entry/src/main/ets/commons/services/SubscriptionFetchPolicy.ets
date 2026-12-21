@@ -2,54 +2,21 @@
  * 订阅取回：单一 User-Agent、一次请求、原始响应交给内核校验。
  * 流程参考 FlClash v0.9.3 request.dart；TLS 栈与其 Dart HttpClient 不同。
  */
-import { connection } from '@kit.NetworkKit';
 import { AppProxyRoute } from './AppProxyRoute';
 import { physicalNetworkHandle } from './NetworkStateWatcher';
 import { url, util } from '@kit.ArkTS';
 import { AppLogger } from '../utils/AppLogger';
 import { AppInfo } from '../utils/AppInfo';
 import { LocalSubConverter } from './LocalSubConverter';
-import { HttpBodyCodec } from '../subscription/HttpBodyCodec';
 import lazy { coreBridge } from '../../core/CoreBridge';
 import { SettingsService } from './SettingsService';
 
 const TAG = 'SubscriptionFetchPolicy';
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_FIELD_LENGTH = 4096;
-const MAX_REDIRECTS = 5;
-// FlClash 的取回层没有传输层重试（`lib/common/request.dart`：一次请求，失败即抛）。
-// 随 UA 链一并删除，避免再出现"我方自造行为"。
 
-/**
- * UA 顺序：优先 Clash 系 UA 让面板直接返回 Clash YAML（vmess/vless/trojan 字段最完整），
- * 其余 UA 依次兜底；解析层同时支持 vless/vmess/trojan 链接格式。
- * TunBox 自家 UA 携带实时版本（AppInfo 单一来源, 不再硬编码）。
- *
- * 【2026-10-20 版本上调：1.7.7 → 2.4.2】面板普遍按 UA **版本号**做内容协商，
- * 且 fetch() 命中第一个 200+非空 body 就返回（见本文件 fetch），后面的兜底 UA
- * 永远不会被用到 —— 所以**第一个 UA 的版本号就是实际生效的客户端版本**。
- * 实测（同一订阅 URL、同一时刻，仅换 UA）：
- *   clash-verge/v1.7.7  → 20 条（0 anytls，另塞 4 条「客户端太老」假 ss 广告）
- *   clash-verge/v2.4.2  → 36 条（20 anytls + 13 hy2 + 3 tuic）
- *   clash.meta/v1.19.32 → 36 条；  mihomo/1.19.32 → 36 条
- *   TunBox/<version>    → HTTP 400（面板不认）
- * 用户报「FlClash 解析 36 个、TunBox 只剩 20 个」的根因就在这里（不是解析层丢节点：
- * 解析层 36 进 36 出、mihomo -t 通过）。
- *
- * 选 v2.4.2 而不是 `mihomo/*`：两者都返回 36 条，但 mihomo UA 会让**部分**机场
- * 改成返回 base64 链接列表（多一条解析分支的差异），而 clash-verge 语义与解析层
- * 的 YAML 主路径完全一致。
- */
-/**
- * User-Agent —— 照抄 FlClash `lib/common/package.dart` 的 `packageInfo.ua`：
- *   `<AppName>/v<version> clash-verge Platform/<os>`
- *
- * FlClash 只有**一个** UA（配置里可被 globalUa 覆盖），源码里没有 UA 链。
- * 真机取证（2026-11-04，dp3.config-sync.com，同一 URL / 同一 IP）：
- *   PC: curl -A clash-verge/v2.4.2 直连 → 200（34,727 字节真实配置）
- *   设备: app.log 五连 `HTTP 403`，把 UA 换成链里任意一个结果相同
- * 即 UA 轮换对这类拦截无效，它是自造行为，已按 FlClash 删除。
- */
+// 保留首位产品和版本。部分面板只按首个产品标识决定下发协议。
+// 只请求一次，切换 UA 无法解决同一地址在设备上返回 403 的情况。
 export function tunboxUserAgent(): string {
   // Lead with the mature Clash-Verge token: some panels parse the first product/version pair.
   // Keeping TunBox metadata after it avoids being classified as an obsolete client.
@@ -183,12 +150,8 @@ export class SubscriptionFetchError extends Error {
 
 export class SubscriptionFetchPolicy {
   /**
-   * 依次尝试 UA 链，返回第一个非空响应体。HTTP 与 HTTPS 同样允许（应用明确支持
-   * http 订阅链接；SSRF 防护仍由公网地址校验保证）。
-   *
-   * @param etag 上次成功拉取拿到的 ETag（可空）。非空时带 `If-None-Match`：
-   *   面板内容未变会回 304，省掉整份订阅的下载与解析（对齐 FlClash/Clash Verge
-   *   的增量刷新语义）。
+   * 本地转换直接渲染，公网 HTTP/HTTPS 使用内核单次拉取。
+   * headerName、headerValue 和 etag 保留原签名，实际只传 URL 派生的 Basic 凭据。
    */
   static async fetch(urlStr: string, headerName: string, headerValue: string,
     etag: string = ''): Promise<SubscriptionFetchResult> {
@@ -218,20 +181,8 @@ export class SubscriptionFetchPolicy {
       throw new SubscriptionFetchError(SubscriptionFetchErrorKind.HTTP,
         'invalid subscription URL: only public http/https addresses allowed');
     }
-    const attempts: string[] = [];
-    // 一次请求的失败归类（FlClash 取回层没有重试，因此只保留首个失败原因）
-    let rateLimitStatus = 0;
-    let lastHttpStatus = 0;
-    let transportMessage = '';
-    let transportAttempts = 0;
-    // ── FlClash 同构：单次请求 ─────────────────────────────────────
-    // FlClash 的 `Request` 只用**一个** UA（`package.dart` 的 `packageInfo.ua`，
-    // 可被配置里的 globalUa 覆盖），失败即失败（`lib/common/request.dart`），
-    // 没有 UA 链，也没有传输层重试。我方此前自造的 UA 链已被真机证伪：
-    // 同一 URL、同一 IP、同一 UA，PC 得 200 而设备得 403，换 UA 对结果没有任何影响。
     const ua = await resolveUserAgent();
-    // 上游在启动时显式走 mixed-port。Go 不读取 setAppHttpProxy，必须跨 NAPI 接线。
-    // 本项目使用 uTLS；不能把其 ClientHello 称为 Dart HttpClient 的相同指纹。
+    // 代理就绪时显式传 mixed-port，直连时才读取物理网络句柄。
     try {
       const proxyPort = AppProxyRoute.isReady() ? AppProxyRoute.activePort() : 0;
       let physicalNetId = 0;
@@ -256,50 +207,23 @@ export class SubscriptionFetchPolicy {
     } catch (e) {
       const msg = AppLogger.errText(e);
       AppLogger.warn(TAG, `subscription fetch failed: ${msg}`);
-      attempts.push(msg);
       if (msg.includes('内核未返回内容') || msg.includes('empty')) {
         throw new SubscriptionFetchError(SubscriptionFetchErrorKind.EMPTY_RESPONSE,
           `empty response (${SubscriptionFetchPolicy.redactUrl(urlStr)})`);
       }
       const status = SubscriptionFetchPolicy.extractHttpStatus(e, msg);
+      // 429 单独表示限流，403 等其他拒绝保留服务端状态码。
       if (status === 429) {
-        rateLimitStatus = status;
-      } else if (status > 0) {
-        // 403 等明确拒绝走这里：如实报 HTTP 状态，不再冒充「限流」。
-        lastHttpStatus = status;
-      } else {
-        transportAttempts = 1;
-        transportMessage = msg;
+        throw new SubscriptionFetchError(SubscriptionFetchErrorKind.HTTP, msg, 429);
       }
+      if (status > 0) {
+        throw new SubscriptionFetchError(SubscriptionFetchErrorKind.HTTP, msg, status);
+      }
+      const err = new SubscriptionFetchError(SubscriptionFetchErrorKind.NETWORK, msg);
+      err.transportFailure = true;
+      err.advice = SubscriptionFetchPolicy.transportAdvice(msg, urlStr);
+      throw err;
     }
-    // FlClash 同构：错误原文透出（rethrow 语义），中文只在 UI 层映射。
-    // kind/httpStatus 保留供调用方分类；message 保留原生原始文本（日志用）。
-    const rawMessage = transportMessage.length > 0 ? transportMessage
-      : (attempts.length > 0 ? attempts[0] : 'fetch failed');
-    if (rateLimitStatus > 0) {
-      throw new SubscriptionFetchError(SubscriptionFetchErrorKind.HTTP,
-        rawMessage, rateLimitStatus);
-    }
-    if (lastHttpStatus > 0) {
-      throw new SubscriptionFetchError(SubscriptionFetchErrorKind.HTTP,
-        rawMessage, lastHttpStatus);
-    }
-    if (attempts.length > 0 && attempts.every((item: string) => item === 'empty response')) {
-      throw new SubscriptionFetchError(SubscriptionFetchErrorKind.EMPTY_RESPONSE,
-        rawMessage);
-    }
-    const err = new SubscriptionFetchError(SubscriptionFetchErrorKind.NETWORK,
-      rawMessage);
-    err.transportFailure = transportAttempts > 0;
-    err.advice = SubscriptionFetchPolicy.transportAdvice(transportMessage, urlStr);
-    throw err;
-  }
-
-  /** 退避等待（与 ClashApiService.sleep 同款写法，ArkTS 下可直接 await） */
-  private static delay(ms: number): Promise<void> {
-    return new Promise<void>((resolve) => {
-      setTimeout(() => resolve(), ms);
-    });
   }
 
   /**
@@ -309,49 +233,30 @@ export class SubscriptionFetchPolicy {
    */
   static transportAdvice(rawMessage: string, urlStr: string): string {
     const msg = rawMessage.toLowerCase();
-    // 分类只用于选「下一步建议」，所以这里保留 cause 键；
-    // 展示句单独成句（不能用 `该订阅地址${cause}` 拼，会出现
-    // 「该订阅地址TLS 握手失败」「该订阅地址地址被判定为…」这类病句）。
-    let cause = '';
     if (msg.includes('未解析到地址') || msg.includes('enotfound')
       || msg.includes('nodename') || msg.includes('name not resolved')
       || msg.includes('getaddressesbyname')) {
-      cause = 'dns';
-    } else if (msg.includes('timeout') || msg.includes('超时') || msg.includes('2300028')
+      return 'Cannot resolve the subscription hostname. Check the URL or change DNS/network.';
+    }
+    if (msg.includes('timeout') || msg.includes('超时') || msg.includes('2300028')
       || msg.includes('2300034') || msg.includes('timed out')) {
-      cause = 'timeout';
-    } else if (msg.includes('reset') || msg.includes('errno=104') || msg.includes('econnreset')
+      return 'Connection to the subscription host timed out. If it needs a proxy to open, connect VPN first.';
+    }
+    if (msg.includes('reset') || msg.includes('errno=104') || msg.includes('econnreset')
       || msg.includes('broken pipe') || msg.includes('aborted')) {
-      cause = 'reset';
-    } else if (msg.includes('ssl') || msg.includes('tls') || msg.includes('certificate')
+      return 'Connection was reset by the peer (common for blocked domains). Connect VPN first if needed.';
+    }
+    if (msg.includes('ssl') || msg.includes('tls') || msg.includes('certificate')
       || msg.includes('handshake')) {
-      cause = 'tls';
-    } else if (msg.includes('私网') || msg.includes('保留地址')) {
-      cause = 'reserved';
-    } else if (msg.includes('超过') && msg.includes('限制')) {
-      cause = 'toolarge';
-    } else {
-      cause = 'unreachable';
+      return 'TLS handshake failed (certificate check or a middlebox). Retry later or via VPN.';
     }
-
-    // FlClash 同构：本层只给英文底层建议（日志/诊断用），中文在 UI 映射层产生（§5.6）。
-    let advice = '';
-    if (cause === 'dns') {
-      advice = 'Cannot resolve the subscription hostname. Check the URL or change DNS/network.';
-    } else if (cause === 'timeout') {
-      advice = 'Connection to the subscription host timed out. If it needs a proxy to open, connect VPN first.';
-    } else if (cause === 'reset') {
-      advice = 'Connection was reset by the peer (common for blocked domains). Connect VPN first if needed.';
-    } else if (cause === 'tls') {
-      advice = 'TLS handshake failed (certificate check or a middlebox). Retry later or via VPN.';
-    } else if (cause === 'reserved') {
-      advice = 'Target is a private/reserved address and was rejected. Confirm it is a public hostname.';
-    } else if (cause === 'toolarge') {
-      advice = 'Subscription body exceeded the size limit (8 MiB). Confirm the URL is a subscription, not a page.';
-    } else {
-      advice = 'Cannot reach the subscription host. If it needs a proxy, connect VPN first.';
+    if (msg.includes('私网') || msg.includes('保留地址')) {
+      return 'Target is a private/reserved address and was rejected. Confirm it is a public hostname.';
     }
-    return advice;
+    if (msg.includes('超过') && msg.includes('限制')) {
+      return 'Subscription body exceeded the size limit (8 MiB). Confirm the URL is a subscription, not a page.';
+    }
+    return 'Cannot reach the subscription host. If it needs a proxy, connect VPN first.';
   }
 
   /** 从错误对象或消息文本中提取 HTTP 状态码（0 = 无） */
@@ -365,47 +270,6 @@ export class SubscriptionFetchPolicy {
     }
     const code = Number(m[1]);
     return Number.isInteger(code) ? code : 0;
-  }
-
-  /**
-   * 取响应的 ETag 作为条件请求凭据；服务端只给 Last-Modified 时退而用后者
-   * （两者都是合法的 If-None-Match 值来源）。
-   */
-  private static async validateResolvedTarget(urlStr: string): Promise<void> {
-    if (LocalSubConverter.isLocalUrl(urlStr)) {
-      // 本地转换订阅不会走到这里（fetch() 已提前分流），保留分支只为防御未来新入口
-      return;
-    }
-    if (!SubscriptionFetchPolicy.isValidSubscriptionUrl(urlStr)) {
-      throw new Error('subscription target is not an allowed public address');
-    }
-    const parsed = url.URL.parseURL(urlStr);
-    const host = SubscriptionFetchPolicy.extractHost(parsed.host);
-    if (host.includes(':') || /^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
-      if (!SubscriptionFetchPolicy.isPublicIpAddress(host)) {
-        throw new Error('订阅目标命中私网或保留地址');
-      }
-      return;
-    }
-    const addresses = await connection.getAddressesByName(host);
-    if (addresses.length === 0) {
-      throw new Error('订阅域名未解析到地址');
-    }
-    for (const address of addresses) {
-      if (SubscriptionFetchPolicy.isPublicIpAddress(address.address)) {
-        continue;
-      }
-      // 兼容路径：mihomo 的 fake-ip 把域名解析到 198.18.0.0/15（IPv6 fc00::/18）。
-      // 本应用默认已改 redir-host（2026-10-21，见 ClashConfigGenerator.pushDnsSection），
-      // 正常不会出现这些地址；但用户可以在 YAML 覆盖层里自己写回 fake-ip，所以这条
-      // 放行必须保留。该网段不可能承载真实服务：无隧道时连它必然失败（无 SSRF 风险），
-      // 有隧道时连接会被本应用 TUN 截获并按域名回源 —— 属预期路径。此前该场景被误判为
-      // 「私网/保留地址」拦截，导致「VPN 开启后刷新订阅」必然失败，这里无条件放行。
-      if (SubscriptionFetchPolicy.isFakeIp(address.address)) {
-        continue;
-      }
-      throw new Error('订阅域名解析到私网或保留地址');
-    }
   }
 
   static parseUserInfo(value: string): SubscriptionUserInfo {
@@ -641,25 +505,6 @@ export class SubscriptionFetchPolicy {
     }
   }
 
-  /** 取 URL 的 host（解析失败返回空串，用于判断重定向是否跨主机） */
-  private static hostOf(value: string): string {
-    try {
-      return url.URL.parseURL(value).host;
-    } catch (e) {
-      return '';
-    }
-  }
-
-  private static extractHost(authority: string): string {
-    const lower = authority.toLowerCase();
-    if (lower.startsWith('[')) {
-      const close = lower.indexOf(']');
-      return close > 0 ? lower.substring(1, close) : '';
-    }
-    const colon = lower.lastIndexOf(':');
-    return colon >= 0 && lower.indexOf(':') === colon ? lower.substring(0, colon) : lower;
-  }
-
   private static parseIpv4(value: string): number[] | null {
     const match = value.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
     if (match === null) {
@@ -804,7 +649,7 @@ export class SubscriptionFetchPolicy {
   }
 
   /**
-   * 订阅 URL 合法性：仅公开 HTTPS 地址。
+   * 订阅 URL 合法性：检查协议、主机名和 IP 字面量。域名解析后的公网地址校验由原生取回层执行。
    * FlClash 取回层无 http 放行开关（allowInsecureHttp 自创策略已删）：http/https
    * 都按原样放行；私网/回环/保留地址守卫保留（本仓既有安全闸）。
    */

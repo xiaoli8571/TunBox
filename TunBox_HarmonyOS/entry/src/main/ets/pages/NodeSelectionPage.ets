@@ -19,10 +19,9 @@ import { ProxyNode, ProxyNodeType } from '../commons/models/ProxyNode';
 import { ProxyGroup } from '../commons/models/ProxyGroup';
 import { ClashApiService } from '../commons/services/ClashApiService';
 import { ArrayDataSource } from '../commons/utils/ArrayDataSource';
-import { ConnectionOrchestrator, ConnState, NodeSwitchOutcome } from '../commons/services/ConnectionOrchestrator';
+import { ConnectionOrchestrator, NodeSwitchOutcome } from '../commons/services/ConnectionOrchestrator';
 import { LatencyChannel, LatencyContext, LatencyPolicy, LatencyProgress, LatencyRecord, LatencyState } from '../commons/services/LatencyState';
 import { BackgroundLatencyService } from '../commons/services/BackgroundLatencyService';
-import { NodeVerifyResult, NodeVerifyService, NodeVerifyStatus } from '../commons/services/NodeVerifyService';
 import { TunBoxLatencyService } from '../commons/tunbox/TunBoxLatencyService';
 import { effectiveTestUrl } from '../commons/latency/LatencyProbe';
 // 失败分类常量**唯一真源** = 测速内核（LatencyKinds.LatencyProbeKind）——
@@ -64,6 +63,21 @@ interface ProxyGroupRow {
   memberNodes: NodeRow[];
   /** 直接引用的 url-test、fallback、load-balance 等可选策略组。 */
   strategyGroups: ProxyGroup[];
+}
+
+enum GroupListItemKind {
+  HEADER = 0,
+  STRATEGY = 1,
+  MEMBER = 2
+}
+
+/** 分组列表拍平后的单行项：展开分组时所有成员直接进入 LazyForEach，按需懒加载。 */
+interface FlatGroupListItem {
+  kind: GroupListItemKind;
+  key: string;
+  groupRow: ProxyGroupRow;
+  strategy: ProxyGroup | null;
+  memberRow: NodeRow | null;
 }
 
 /**
@@ -137,21 +151,23 @@ struct NodeBatchDeleteDialog {
 @Entry
 @Component
 struct NodeSelectionPage {
-  @StorageLink('theme_revision') @Watch('syncListSources') themeRevision: number = 0;
+  @StorageLink('theme_revision') themeRevision: number = 0;
   @State smartVisible: boolean = false;
   @State smartSelected: boolean = false;
   @State smartSelecting: boolean = false;
   private smartRefreshRevision: number = 0;
-  @State @Watch('syncListSources') nodes: NodeRow[] = [];
-  @State @Watch('syncListSources') groupRows: ProxyGroupRow[] = [];
-  @State @Watch('syncListSources') expandedGroupKeys: string[] = [];
+  @State @Watch('syncNodesSource') nodes: NodeRow[] = [];
+  @State @Watch('syncGroupSource') groupRows: ProxyGroupRow[] = [];
+  @State @Watch('syncGroupSource') expandedGroupKeys: string[] = [];
   @State filterSubId: string = ''; // '' = 全部
   /** 节点搜索（P1-4）：输入即过滤本页 flat 列表，大小写不敏感 */
-  @State @Watch('syncListSources') searchText: string = '';
+  @State @Watch('syncNodesSource') searchText: string = '';
   private listScroller: Scroller = new Scroller();
   @State subChips: SubChip[] = [];
-  @State @Watch('syncListSources') selectedName: string = '';
-  @State @Watch('syncListSources') testingName: string = '';
+  @State selectedName: string = '';
+  @State testingName: string = '';
+  /** 分组选点/策略修订号：驱动组头摘要、策略勾选与组内节点高亮原地刷新，不重建 LazyForEach 列表项。 */
+  @State groupSelectionRevision: number = 0;
   @State batchTesting: boolean = false;
   /**
    * 本轮测速进度（顶栏进度条直接绑定）。
@@ -187,8 +203,8 @@ struct NodeSelectionPage {
    * 长按任一节点进入选择态 —— 顶栏切成「取消 · 已选 N · 全选 · 删除」，行前出现勾选圆点；
    * 删除走一次确认后逐个 removeNode（复用「刷新后不再出现」的本地屏蔽台账）。
    */
-  @State @Watch('syncListSources') selectMode: boolean = false;
-  @State @Watch('syncListSources') selectedNodeIds: string[] = [];
+  @State selectMode: boolean = false;
+  @State selectedNodeIds: string[] = [];
   /** 确认框正文：把选中节点名摘要成一句（>3 个折叠为「A、B、C 等 N 个节点」） */
   @State batchDeleteSummary: string = '';
   private batchDeleteDialog: CustomDialogController = new CustomDialogController({
@@ -206,32 +222,84 @@ struct NodeSelectionPage {
   @State refreshDone: number = 0;
   @State refreshOk: number = 0;
   @State refreshFail: number = 0;
-  @State isConnected: boolean = false;
-  // ── 节点页就地验真条 ──
-  @State verifyVisible: boolean = false;
-  @State verifyState: string = NodeVerifyStatus.IDLE;
-  @State verifyNodeName: string = '';
-  @State verifyDelayMs: number = 0;
-  @State verifyDirect: boolean = false;
-  @State verifyLocationText: string = '';
-  @State verifyReasonText: string = '';
-  @State verifyCanRevert: boolean = false;
-  private verifySeq: number = 0;
-  private verifyTriedFailed: Set<string> = new Set<string>();
-  private verifyCurrentNode: ProxyNode | null = null;
-  private previousWorkingNode: ProxyNode | null = null;
 
-  @State @Watch('syncListSources') latencyTick: number = 0;
+  @State latencyTick: number = 0;
   private nodesSource: ArrayDataSource<NodeRow> = new ArrayDataSource<NodeRow>();
-  private groupRowsSource: ArrayDataSource<ProxyGroupRow> = new ArrayDataSource<ProxyGroupRow>();
+  private flatGroupItems: FlatGroupListItem[] = [];
+  private flatGroupSource: ArrayDataSource<FlatGroupListItem> = new ArrayDataSource<FlatGroupListItem>();
 
-  private syncListSources(): void {
-    this.groupRowsSource.replaceAll(this.groupRows);
+  private syncNodesSource(): void {
     this.nodesSource.replaceAll(this.searchFiltered(this.nodes));
+  }
+
+  private syncGroupSource(): void {
+    const expanded: Set<string> = new Set<string>(this.expandedGroupKeys);
+    const items: FlatGroupListItem[] = [];
+    for (const groupRow of this.groupRows) {
+      const gKey: string = this.groupKey(groupRow.group);
+      items.push({
+        kind: GroupListItemKind.HEADER,
+        key: `h#${gKey}#${groupRow.nodes.length}`,
+        groupRow: groupRow,
+        strategy: null,
+        memberRow: null
+      });
+      if (expanded.has(gKey)) {
+        for (const strategy of groupRow.strategyGroups) {
+          items.push({
+            kind: GroupListItemKind.STRATEGY,
+            key: `s#${gKey}#${this.groupKey(strategy)}#${strategy.members.length}`,
+            groupRow: groupRow,
+            strategy: strategy,
+            memberRow: null
+          });
+        }
+        for (const row of groupRow.memberNodes) {
+          items.push({
+            kind: GroupListItemKind.MEMBER,
+            key: `m#${gKey}#${row.node.id}#${this.statusKey(row.status)}`,
+            groupRow: groupRow,
+            strategy: null,
+            memberRow: row
+          });
+        }
+      }
+    }
+    this.flatGroupItems = items;
+    this.flatGroupSource.replaceAll(items);
+  }
+  /**
+   * 延迟刷新限频（2026-12-10）：节点行 key 不再携带 latencyTick / testingName，
+   * 延迟徽标改为原地响应式刷新，不再整表销毁重建 LazyForEach 列表项；
+   * 批量测速期间仍将高频回调按 250ms 合并，首次变化立即生效，窗口内合并为一次 UI 属性更新。
+   */
+  private latencySyncTimer: number = -1;
+  private latencySyncPending: boolean = false;
+  private readonly latencySyncWindowMs: number = 250;
+  private scheduleLatencyTick(): void {
+    if (this.latencySyncTimer >= 0) {
+      this.latencySyncPending = true;
+      return;
+    }
+    this.latencyTick = this.latencyTick + 1;
+    this.latencySyncTimer = setTimeout((): void => {
+      this.latencySyncTimer = -1;
+      if (this.latencySyncPending) {
+        this.latencySyncPending = false;
+        this.scheduleLatencyTick();
+      }
+    }, this.latencySyncWindowMs);
+  }
+  private cancelLatencySync(): void {
+    if (this.latencySyncTimer >= 0) {
+      clearTimeout(this.latencySyncTimer);
+      this.latencySyncTimer = -1;
+    }
+    this.latencySyncPending = false;
   }
   /** 固定监听器实例，避免每次返回节点页都追加匿名监听，造成重复刷新和页面卡顿。 */
   private readonly latencyListener: () => void = (): void => {
-    this.latencyTick = this.latencyTick + 1;
+    this.scheduleLatencyTick();
     // 批量测速期间只刷新延迟显示，不再边测边重排列表。
     // 大订阅下频繁替换 this.nodes 会导致 List 在滚动期间持续重建/位移，造成明显掉帧；
     // 整批结束后由 commitLatencySnapshot + rebuildRows 一次性按最终测速结果排序。
@@ -265,7 +333,7 @@ struct NodeSelectionPage {
    */
   onPageHide(): void {
     this.pageActive = false;
-    this.dismissVerifyBar();
+    this.cancelLatencySync();
     this.batchCancelled = true;
     if (this.latencyRunActive) { BackgroundLatencyService.cancelCurrent(); }
     this.batchTesting = false;
@@ -305,7 +373,6 @@ struct NodeSelectionPage {
     this.settings = await SettingsService.load();
     this.refreshLatencyScopes();
     this.restoreSortState();
-    this.isConnected = this.orchestrator.state === ConnState.CONNECTED;
     // 作用域化展示：跨订阅旧偏好不再当「已选」。
     // 2026-10-27：name+id 双锚解析 —— 连接自愈可能只保留 name，
     // 只按 id 找会让「实际连接中」的节点复选框变空（真机复现）。
@@ -327,8 +394,8 @@ struct NodeSelectionPage {
       }
     }
     this.rebuildRows();
-    // 定位到当前选中节点行（等 nodes 状态驱动的 List 完成构建再滚动）
-    const selectedIndex = this.nodes.findIndex((r) => r.node.name === this.selectedName);
+    // 定位到当前选中节点行（等列表数据源就绪后滚动）
+    const selectedIndex = this.scrollIndexForNode(this.selectedName);
     if (selectedIndex > 0) {
       setTimeout(() => {
         this.listScroller.scrollToIndex(selectedIndex, true);
@@ -534,6 +601,18 @@ struct NodeSelectionPage {
       });
     }
     this.nodes = ordered;
+    this.groupSelectionRevision = this.groupSelectionRevision + 1;
+  }
+
+  private scrollIndexForNode(nodeName: string): number {
+    if (nodeName.length === 0) {
+      return -1;
+    }
+    if (this.groupRows.length > 0) {
+      return this.flatGroupItems.findIndex((item: FlatGroupListItem): boolean =>
+        item.kind === GroupListItemKind.MEMBER && item.memberRow !== null && item.memberRow.node.name === nodeName);
+    }
+    return this.searchFiltered(this.nodes).findIndex((r: NodeRow): boolean => r.node.name === nodeName);
   }
 
   /** 节点搜索过滤（P1-4）：空串返回原列表；命中 node.name 小写包含 */
@@ -586,7 +665,7 @@ struct NodeSelectionPage {
         }
       }
     }
-    const idx = this.nodes.findIndex((r: NodeRow) => r.node.name === nodeName);
+    const idx = this.scrollIndexForNode(nodeName);
     if (idx > 0) {
       setTimeout(() => {
         this.listScroller.scrollToIndex(idx, true);
@@ -601,7 +680,7 @@ struct NodeSelectionPage {
 
   /** 当前持久化的父组策略选择名（无选择或 JSON 损坏时返回空串）。 */
   private selectedStrategyName(parent: ProxyGroup): string {
-    if (this.settings.proxyGroupSelections.length === 0) {
+    if (this.groupSelectionRevision < 0 || this.settings.proxyGroupSelections.length === 0) {
       return '';
     }
     try {
@@ -1093,7 +1172,6 @@ struct NodeSelectionPage {
 
   /** 长按进入选择态，并把被长按的那个节点先勾上（符合「我长按谁就先选谁」的直觉） */
   private enterSelectMode(nodeId: string): void {
-    this.dismissVerifyBar();
     this.selectMode = true;
     this.selectedNodeIds = [nodeId];
   }
@@ -1319,6 +1397,7 @@ struct NodeSelectionPage {
       this.settings = await SettingsService.load();
       this.selectedName = strategy.name;
       this.refreshSmartEntry();
+      this.groupSelectionRevision = this.groupSelectionRevision + 1;
       this.latencyTick++;
       const revision = AppStorage.get<number>('node_switch_revision') ?? 0;
       AppStorage.setOrCreate('node_switch_revision', revision + 1);
@@ -1338,7 +1417,6 @@ struct NodeSelectionPage {
   }
 
   private async selectNode(node: ProxyNode): Promise<void> {
-    this.capturePreviousBeforePick(node);
     // 用户显式选节点时退出旧版 App 自动选点模式；订阅策略组选择另走 selectStrategy。
     if (this.settings.autoSelectMode === AutoSelectModes.AUTO) {
       this.settings.autoSelectMode = AutoSelectModes.MANUAL;
@@ -1377,128 +1455,12 @@ struct NodeSelectionPage {
     if (outcome === NodeSwitchOutcome.HOT || outcome === NodeSwitchOutcome.RESTARTED) {
       const revision = AppStorage.get<number>('public_ip_revision') ?? 0;
       AppStorage.setOrCreate('public_ip_revision', revision + 1);
+      promptAction.showToast({
+        message: outcome === NodeSwitchOutcome.HOT
+          ? `已切换到 ${node.name}`
+          : `已选择 ${node.name}，代理已重启`
+      });
     }
-    promptAction.showToast({
-      message: outcome === NodeSwitchOutcome.HOT
-        ? `已切换到 ${node.name}`
-        : (outcome === NodeSwitchOutcome.RESTARTED ? `已选择 ${node.name}，代理已重启` : `已选择 ${node.name}，下次连接生效`)
-    });
-    this.scheduleNodeVerify(node);
-  }
-
-  private dismissVerifyBar(): void {
-    this.verifySeq++;
-    NodeVerifyService.cancelCurrent();
-    this.verifyVisible = false;
-    this.verifyState = NodeVerifyStatus.IDLE;
-  }
-
-  private capturePreviousBeforePick(nextNode: ProxyNode): void {
-    const connected: boolean = this.orchestrator.state === ConnState.CONNECTED;
-    this.isConnected = connected;
-    if (!connected) {
-      this.previousWorkingNode = null;
-      return;
-    }
-    if (this.previousWorkingNode !== null
-      && (this.verifyState === NodeVerifyStatus.FAILED || this.verifyState === NodeVerifyStatus.VERIFYING)) {
-      return;
-    }
-    for (const row of this.nodes) {
-      if (row.node.name === this.selectedName && row.node.name !== nextNode.name) {
-        this.previousWorkingNode = row.node;
-        return;
-      }
-    }
-  }
-
-  private scheduleNodeVerify(node: ProxyNode): void {
-    if (!ProxyPanelMembers.isTestable(node)) {
-      this.dismissVerifyBar();
-      return;
-    }
-    const seq: number = ++this.verifySeq;
-    const scope: string = node.subscriptionId.length > 0 ? node.subscriptionId : this.latencyProfileId;
-    this.verifyCurrentNode = node;
-    this.verifyNodeName = node.name;
-    this.verifyState = NodeVerifyStatus.VERIFYING;
-    this.verifyDelayMs = 0;
-    this.verifyDirect = false;
-    this.verifyLocationText = '';
-    this.verifyReasonText = '';
-    this.isConnected = this.orchestrator.state === ConnState.CONNECTED;
-    this.verifyCanRevert = this.isConnected
-      && this.previousWorkingNode !== null && this.previousWorkingNode.name !== node.name;
-    this.verifyVisible = true;
-    const ctx: Context = getContext(this) as Context;
-    const targetName: string = node.originalName.length > 0 ? node.originalName : node.name;
-    NodeVerifyService.verifyNode(ctx, scope, targetName, '').then((res: NodeVerifyResult): void => {
-      if (!this.pageActive || seq !== this.verifySeq || res.cancelled) {
-        return;
-      }
-      this.verifyState = res.status;
-      this.verifyDelayMs = res.delayMs;
-      this.verifyDirect = res.direct;
-      this.verifyLocationText = res.locationText;
-      this.verifyReasonText = res.reasonText;
-      this.isConnected = this.orchestrator.state === ConnState.CONNECTED;
-      this.verifyCanRevert = this.isConnected
-        && this.previousWorkingNode !== null && this.previousWorkingNode.name !== node.name;
-      if (res.status === NodeVerifyStatus.OK) {
-        this.verifyTriedFailed.clear();
-        this.previousWorkingNode = node;
-      } else if (res.status === NodeVerifyStatus.FAILED) {
-        this.verifyTriedFailed.add(node.name);
-      }
-      this.latencyTick = this.latencyTick + 1;
-    }).catch((e: Object): void => {
-      if (!this.pageActive || seq !== this.verifySeq) {
-        return;
-      }
-      AppLogger.warn(TAG, `node page verify error: ${AppLogger.errText(e)}`);
-      this.verifyState = NodeVerifyStatus.CHANNEL_ERROR;
-      this.verifyReasonText = NodeVerifyService.formatReason('channel', 0);
-    });
-  }
-
-  private tryNextCandidateNode(): void {
-    if (this.verifyCurrentNode !== null) {
-      this.verifyTriedFailed.add(this.verifyCurrentNode.name);
-    }
-    const visible: NodeRow[] = this.searchFiltered(this.nodes);
-    const candidates: ProxyNode[] = [];
-    for (const row of visible) {
-      candidates.push(row.node);
-    }
-    const next: ProxyNode | null = NodeVerifyService.pickNextCandidate(
-      candidates,
-      this.verifyNodeName,
-      this.verifyTriedFailed,
-      (cand: ProxyNode): LatencyRecord | null => LatencyStoreBridge.recordFor(cand.name, this.latencyContext(cand))
-    );
-    if (next === null) {
-      promptAction.showToast({ message: '当前列表没有更多候选节点' });
-      return;
-    }
-    this.selectNode(next);
-  }
-
-  private revertToPreviousNode(): void {
-    const prev: ProxyNode | null = this.previousWorkingNode;
-    if (prev === null) {
-      return;
-    }
-    this.previousWorkingNode = null;
-    this.verifyCanRevert = false;
-    this.selectNode(prev);
-  }
-
-  private connectFromVerifyBar(): void {
-    this.dismissVerifyBar();
-    AppStorage.setOrCreate('vpn_request_mode', 'start');
-    const seq: number = AppStorage.get<number>('vpn_request_seq') ?? 0;
-    AppStorage.setOrCreate('vpn_request_seq', seq + 1);
-    router.back();
   }
 
   /** 路由推入式子页统一转场：水平滑动 + 淡入淡出（与页签切换同规格，见 TunBoxMotion） */
@@ -1774,94 +1736,18 @@ struct NodeSelectionPage {
           .width('100%')
           .margin({ top: 120 })
         } else if (this.groupRows.length > 0) {
-          List({ space: 9, scroller: this.listScroller }) {
-            LazyForEach(this.groupRowsSource, (groupRow: ProxyGroupRow) => {
+          List({ space: 7, scroller: this.listScroller }) {
+            LazyForEach(this.flatGroupSource, (item: FlatGroupListItem) => {
               ListItem() {
-                Column({ space: 7 }) {
-                  Row({ space: 10 }) {
-                    Image(this.isGroupExpanded(groupRow.group)
-                      ? $r('app.media.ic_chevron_down') : $r('app.media.ic_arrow_right'))
-                      .width(18).height(18)
-                      .fillColor(Ui.primaryFor(this.themeRevision))
-                    Column({ space: 2 }) {
-                      Text(groupRow.group.name)
-                        .fontSize(16)
-                        .fontWeight(FontWeight.Bold)
-                        .fontColor(Ui.textPrimaryFor(this.themeRevision))
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      Text(this.groupSubtitle(groupRow))
-                        .fontSize(11)
-                        .fontColor(Ui.textSecondaryFor(this.themeRevision))
-                    }
-                    .layoutWeight(1)
-                    .alignItems(HorizontalAlign.Start)
-                  }
-                  .width('100%')
-                  .padding({ left: 14, right: 14, top: 12, bottom: 12 })
-                  .borderRadius(18)
-                  .backgroundColor(Ui.surface(this.themeRevision))
-                  .borderWidth(1)
-                  .borderColor(Ui.glassEdge(this.themeRevision))
-                  .onClick(() => this.toggleGroup(groupRow.group))
-
-                  if (this.isGroupExpanded(groupRow.group)) {
-                    // 自动选择、故障转移、负载均衡等策略作为 selector 的同级可选项。
-                    ForEach(groupRow.strategyGroups, (strategy: ProxyGroup) => {
-                      Row({ space: 10 }) {
-                        Image($r('app.media.ic_tune'))
-                          .width(18).height(18)
-                          .fillColor(Ui.primaryFor(this.themeRevision))
-                        Column({ space: 2 }) {
-                          Text(strategy.name)
-                            .fontSize(14)
-                            .fontWeight(FontWeight.Medium)
-                            .fontColor(Ui.textPrimaryFor(this.themeRevision))
-                            .maxLines(1)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          Text(`${strategy.groupType} · ${strategy.members.length} 个节点`)
-                            .fontSize(10)
-                            .fontColor(Ui.textSecondaryFor(this.themeRevision))
-                        }
-                        .layoutWeight(1)
-                        .alignItems(HorizontalAlign.Start)
-                        Image(this.selectedStrategyName(groupRow.group) === strategy.name
-                          ? $r('app.media.ic_check') : $r('app.media.ic_arrow_right'))
-                          .width(18).height(18)
-                          .fillColor(this.selectedStrategyName(groupRow.group) === strategy.name
-                            ? Ui.primaryFor(this.themeRevision) : Ui.textTertiaryFor(this.themeRevision))
-                      }
-                      .width('100%')
-                      .padding({ left: 14, right: 14, top: 11, bottom: 11 })
-                      .borderRadius(14)
-                      .backgroundColor(Ui.surfaceMuted(this.themeRevision))
-                      .borderWidth(1)
-                      .borderColor(Ui.glassEdge(this.themeRevision))
-                      .onClick(() => this.selectStrategy(groupRow.group, strategy))
-                    }, (strategy: ProxyGroup) => this.groupKey(groupRow.group) + '#strategy#'
-                      + this.groupKey(strategy))
-
-                    // 直接挂在本组下的普通节点成员
-                    ForEach(groupRow.memberNodes, (row: NodeRow) => {
-                      Row() {
-                        this.NodeCard(row, this.groupChosenName(groupRow.group) === row.node.name,
-                          groupRow.group)
-                      }
-                      .gesture(LongPressGesture().onAction(() => {
-                        // 长按进入批量多选（2026-10-20）：先勾上被长按的这个节点
-                        this.enterSelectMode(row.node.id);
-                      }))
-                    }, (row: NodeRow) => this.groupKey(groupRow.group) + '#m#' + row.node.id + '#' + this.testingName
-                      + '#' + this.statusKey(row.status))
-                  }
+                if (item.kind === GroupListItemKind.HEADER) {
+                  this.GroupHeaderCard(item.groupRow)
+                } else if (item.kind === GroupListItemKind.STRATEGY && item.strategy !== null) {
+                  this.GroupStrategyCard(item.groupRow, item.strategy)
+                } else if (item.memberRow !== null) {
+                  this.GroupedMemberItem(item.groupRow, item.memberRow)
                 }
-                .width('100%')
               }
-            }, (groupRow: ProxyGroupRow): string => this.groupKey(groupRow.group) + '#'
-              + this.expandedGroupKeys.join('|') + '#' + this.selectedStrategyName(groupRow.group)
-              + '#' + this.testingName + '#' + this.selectedName + '#'
-              + (this.selectMode ? this.selectedNodeIds.join(',') : '') + '#'
-              + this.latencyTick + '#' + this.themeRevision)
+            }, (item: FlatGroupListItem): string => item.key)
           }.cachedCount(6).edgeEffect(EdgeEffect.Spring)
         .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(TunBoxGeometry.scrollFadeEdge) })
           .layoutWeight(1)
@@ -1888,22 +1774,12 @@ struct NodeSelectionPage {
                 // 长按进入批量多选（2026-10-20）
                 this.enterSelectMode(row.node.id);
               }))
-            }, (row: NodeRow): string => row.node.id + '#' + this.testingName + '#' + this.statusKey(row.status)
-              + '#' + (this.selectedName === row.node.name ? '1' : '0')
-              + '#' + (this.selectMode ? (this.selectedNodeIds.indexOf(row.node.id) >= 0 ? 's1' : 's0') : 'n')
-              + '#' + this.latencyTick + '#' + this.themeRevision)
+            }, (row: NodeRow): string => row.node.id + '#' + this.statusKey(row.status))
           }.cachedCount(6).edgeEffect(EdgeEffect.Spring)
         .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(TunBoxGeometry.scrollFadeEdge) })
           .layoutWeight(1)
           .padding({ left: 18, right: 18, top: 8, bottom: 20 })
           .scrollBar(BarState.Off)
-        }
-        if (this.verifyVisible && !this.selectMode) {
-          Column() {
-            this.PageVerifyBar()
-          }
-          .width('100%')
-          .padding({ left: 18, right: 18, top: 6, bottom: SafeArea.avoidActive() ? 14 : Math.max(14, SafeArea.insetBottom()) })
         }
       }
       .width('100%').height('100%')
@@ -1912,130 +1788,6 @@ struct NodeSelectionPage {
       .padding({ top: SafeArea.topPad() })
     }
     .width('100%').height('100%')
-  }
-
-  @Builder
-  PageVerifyBar() {
-    Column({ space: 8 }) {
-      Row({ space: 10 }) {
-        if (this.verifyState === NodeVerifyStatus.VERIFYING) {
-          LoadingProgress()
-            .width(18).height(18)
-            .color(Ui.primaryFor(this.themeRevision))
-            .flexShrink(0)
-        } else if (this.verifyState === NodeVerifyStatus.OK) {
-          Image($r('app.media.ic_check'))
-            .width(16).height(16)
-            .fillColor(Ui.success)
-            .flexShrink(0)
-        } else {
-          Image($r('app.media.ic_warning'))
-            .width(16).height(16)
-            .fillColor(this.verifyState === NodeVerifyStatus.FAILED ? Ui.error : Ui.warning)
-            .flexShrink(0)
-        }
-        Column({ space: 2 }) {
-          Row({ space: 6 }) {
-            Text(NodeDisplay.withoutLeadingFlag(this.verifyNodeName))
-              .fontSize(13).fontWeight(FontWeight.Bold)
-              .fontColor(Ui.textPrimaryFor(this.themeRevision))
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-            if (this.verifyState === NodeVerifyStatus.OK && this.verifyDelayMs > 0) {
-              Text(`${this.verifyDelayMs}ms`)
-                .fontSize(12).fontWeight(FontWeight.Bold)
-                .fontColor(Ui.success).flexShrink(0)
-            } else if (this.verifyState === NodeVerifyStatus.FAILED) {
-              Text('不可用')
-                .fontSize(12).fontWeight(FontWeight.Bold)
-                .fontColor(Ui.error).flexShrink(0)
-            }
-          }
-          .width('100%')
-          if (this.verifyState === NodeVerifyStatus.VERIFYING) {
-            Text('正在验证外网 204 连通与出口地区…')
-              .fontSize(11).fontColor(Ui.textSecondaryFor(this.themeRevision))
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          } else if (this.verifyState === NodeVerifyStatus.OK) {
-            Text(this.verifyDirect
-              ? '直连可用 · 连通正常'
-              : (this.verifyLocationText.length > 0
-                ? `已验证可用 · ${this.verifyLocationText}`
-                : '已验证可用 · 外网连通正常'))
-              .fontSize(11).fontColor(Ui.textSecondaryFor(this.themeRevision))
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          } else {
-            Text(this.verifyReasonText.length > 0 ? this.verifyReasonText : '无法访问外网')
-              .fontSize(11)
-              .fontColor(this.verifyState === NodeVerifyStatus.FAILED ? Ui.error : Ui.textSecondaryFor(this.themeRevision))
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-
-        if (this.verifyState === NodeVerifyStatus.OK && !this.isConnected) {
-          Button('立即连接')
-            .height(30).padding({ left: 12, right: 12 })
-            .fontSize(12).fontWeight(FontWeight.Medium)
-            .fontColor(Color.White)
-            .backgroundColor(Ui.primaryFor(this.themeRevision))
-            .borderRadius(15).flexShrink(0)
-            .onClick((): void => { this.connectFromVerifyBar(); })
-        } else if (this.verifyState === NodeVerifyStatus.CHANNEL_ERROR && this.verifyCurrentNode !== null) {
-          Button('重试')
-            .height(28).padding({ left: 10, right: 10 })
-            .fontSize(12).fontWeight(FontWeight.Medium)
-            .fontColor(Ui.primaryFor(this.themeRevision))
-            .backgroundColor(Ui.surfaceMuted(this.themeRevision))
-            .borderRadius(14).flexShrink(0)
-            .onClick((): void => {
-              if (this.verifyCurrentNode !== null) {
-                this.scheduleNodeVerify(this.verifyCurrentNode);
-              }
-            })
-        }
-        Row() {
-          Image($r('app.media.ic_close'))
-            .width(14).height(14)
-            .fillColor(Ui.textSecondaryFor(this.themeRevision))
-        }
-        .width(26).height(26).borderRadius(13)
-        .justifyContent(FlexAlign.Center).alignItems(VerticalAlign.Center)
-        .flexShrink(0)
-        .onClick((): void => { this.dismissVerifyBar(); })
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      if (this.verifyState === NodeVerifyStatus.FAILED) {
-        Row({ space: 8 }) {
-          Button('试下一个')
-            .layoutWeight(1).height(32)
-            .fontSize(12).fontWeight(FontWeight.Medium)
-            .fontColor(Color.White)
-            .backgroundColor(Ui.primaryFor(this.themeRevision))
-            .borderRadius(16)
-            .onClick((): void => { this.tryNextCandidateNode(); })
-          if (this.verifyCanRevert) {
-            Button('切回上一个')
-              .layoutWeight(1).height(32)
-              .fontSize(12).fontWeight(FontWeight.Medium)
-              .fontColor(Ui.textPrimaryFor(this.themeRevision))
-              .backgroundColor(Ui.surfaceMuted(this.themeRevision))
-              .borderRadius(16)
-              .onClick((): void => { this.revertToPreviousNode(); })
-          }
-        }
-        .width('100%')
-      }
-    }
-    .width('100%')
-    .padding({ left: 14, right: 12, top: 10, bottom: 10 })
-    .borderRadius(16)
-    .backgroundColor(Ui.surface(this.themeRevision))
-    .borderWidth(1)
-    .borderColor(this.verifyState === NodeVerifyStatus.FAILED ? Ui.error : Ui.glassEdge(this.themeRevision))
   }
 
   /**
@@ -2110,6 +1862,91 @@ struct NodeSelectionPage {
     .alignItems(VerticalAlign.Center)
   }
 
+  private isNodeChosen(row: NodeRow, group: ProxyGroup | null): boolean {
+    if (this.groupSelectionRevision < 0) {
+      return false;
+    }
+    if (group !== null) {
+      return this.groupChosenName(group) === row.node.name;
+    }
+    return row.node.name === this.selectedName;
+  }
+
+  @Builder
+  GroupHeaderCard(groupRow: ProxyGroupRow) {
+    Row({ space: 10 }) {
+      Image(this.isGroupExpanded(groupRow.group)
+        ? $r('app.media.ic_chevron_down') : $r('app.media.ic_arrow_right'))
+        .width(18).height(18)
+        .fillColor(Ui.primaryFor(this.themeRevision))
+      Column({ space: 2 }) {
+        Text(groupRow.group.name)
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Ui.textPrimaryFor(this.themeRevision))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.groupSubtitle(groupRow))
+          .fontSize(11)
+          .fontColor(Ui.textSecondaryFor(this.themeRevision))
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+    .borderRadius(18)
+    .backgroundColor(Ui.surface(this.themeRevision))
+    .borderWidth(1)
+    .borderColor(Ui.glassEdge(this.themeRevision))
+    .onClick(() => this.toggleGroup(groupRow.group))
+  }
+
+  @Builder
+  GroupStrategyCard(groupRow: ProxyGroupRow, strategy: ProxyGroup) {
+    Row({ space: 10 }) {
+      Image($r('app.media.ic_tune'))
+        .width(18).height(18)
+        .fillColor(Ui.primaryFor(this.themeRevision))
+      Column({ space: 2 }) {
+        Text(strategy.name)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Ui.textPrimaryFor(this.themeRevision))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(`${strategy.groupType} · ${strategy.members.length} 个节点`)
+          .fontSize(10)
+          .fontColor(Ui.textSecondaryFor(this.themeRevision))
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+      Image(this.selectedStrategyName(groupRow.group) === strategy.name
+        ? $r('app.media.ic_check') : $r('app.media.ic_arrow_right'))
+        .width(18).height(18)
+        .fillColor(this.selectedStrategyName(groupRow.group) === strategy.name
+          ? Ui.primaryFor(this.themeRevision) : Ui.textTertiaryFor(this.themeRevision))
+    }
+    .width('100%')
+    .padding({ left: 14, right: 14, top: 11, bottom: 11 })
+    .borderRadius(14)
+    .backgroundColor(Ui.surfaceMuted(this.themeRevision))
+    .borderWidth(1)
+    .borderColor(Ui.glassEdge(this.themeRevision))
+    .onClick(() => this.selectStrategy(groupRow.group, strategy))
+  }
+
+  @Builder
+  GroupedMemberItem(groupRow: ProxyGroupRow, row: NodeRow) {
+    Row() {
+      this.NodeCard(row, this.groupChosenName(groupRow.group) === row.node.name, groupRow.group)
+    }
+    .gesture(LongPressGesture().onAction(() => {
+      // 长按进入批量多选（2026-10-20）：先勾上被长按的这个节点
+      this.enterSelectMode(row.node.id);
+    }))
+  }
+
   @Builder
   NodeCard(row: NodeRow, chosen: boolean = false, group: ProxyGroup | null = null) {
     this.RealNodeCard(row, chosen, group)
@@ -2132,23 +1969,28 @@ struct NodeSelectionPage {
             Text(NodeDisplay.withoutLeadingFlag(row.node.name))
               .fontSize(16)
               .fontWeight(FontWeight.Bold)
-              .fontColor(chosen ? Ui.primaryFor(this.themeRevision) : Ui.textPrimaryFor(this.themeRevision))
+              .fontColor(this.isNodeChosen(row, group) ? Ui.primaryFor(this.themeRevision) : Ui.textPrimaryFor(this.themeRevision))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
             // 延迟徽标：五态可区分（未测 `--` / 测试中转圈 / 实测 ms / 离线粗略 ≈ms / 超时·失败）。
-            // 旧实现把「没测过」「失败」「超时」一律画成「超时」，这是本页最大的可信度问题。
+            // 通过 @State latencyTick / testingName 建立细粒度依赖，测速时只原地刷新延迟节点，不重建列表项。
             Row({ space: 2 }) {
-              if (LatencyStoreBridge.stateFor(row.node.name, this.latencyContext(row.node)) === LatencyState.TESTING) {
+              if (this.latencyTick >= 0 && this.testingName.length >= 0
+                && LatencyStoreBridge.stateFor(row.node.name, this.latencyContext(row.node)) === LatencyState.TESTING) {
                 LoadingProgress()
                   .width(16)
                   .height(16)
                   .color(Ui.primaryFor(this.themeRevision))
               } else {
-                Text(LatencyStyle.recordText(LatencyStoreBridge.recordFor(row.node.name, this.latencyContext(row.node)), Date.now()))
+                Text(this.latencyTick >= 0
+                  ? LatencyStyle.recordText(LatencyStoreBridge.recordFor(row.node.name, this.latencyContext(row.node)), Date.now())
+                  : '')
                   .fontSize(14)
                   .fontWeight(FontWeight.Bold)
-                  .fontColor(LatencyStyle.recordColor(LatencyStoreBridge.recordFor(row.node.name, this.latencyContext(row.node)), Date.now(), this.themeRevision))
+                  .fontColor(this.latencyTick >= 0
+                    ? LatencyStyle.recordColor(LatencyStoreBridge.recordFor(row.node.name, this.latencyContext(row.node)), Date.now(), this.themeRevision)
+                    : Ui.textTertiaryFor(this.themeRevision))
               }
               Image($r('app.media.ic_refresh'))
                 .width(14).height(14)
@@ -2176,14 +2018,14 @@ struct NodeSelectionPage {
         .width(18).height(18)
         .fillColor(Ui.primaryFor(this.themeRevision))
         .width(24)
-        .opacity(chosen ? 1 : 0)
+        .opacity(this.isNodeChosen(row, group) ? 1 : 0)
     }
     .width('100%')
     .padding({ left: 14, right: 6, top: 10, bottom: 10 })
     .borderRadius(16)
-    .backgroundColor(chosen ? Ui.primaryBlueFillFor(this.themeRevision) : Ui.surface(this.themeRevision))
-    .borderWidth(chosen ? 1.5 : 1)
-    .borderColor(chosen ? Ui.primaryFor(this.themeRevision) : Ui.glassEdge(this.themeRevision))
+    .backgroundColor(this.isNodeChosen(row, group) ? Ui.primaryBlueFillFor(this.themeRevision) : Ui.surface(this.themeRevision))
+    .borderWidth(this.isNodeChosen(row, group) ? 1.5 : 1)
+    .borderColor(this.isNodeChosen(row, group) ? Ui.primaryFor(this.themeRevision) : Ui.glassEdge(this.themeRevision))
   }
 
 }

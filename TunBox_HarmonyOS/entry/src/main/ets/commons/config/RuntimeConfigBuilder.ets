@@ -536,7 +536,7 @@ export class RuntimeConfigBuilder {
     // 默认关）；缺失/脏值按「关」处理，与 AppSettings.fromJson 的口径一致。
     // 生成器只收这一个布尔，不再自己读设置 —— 隧道与测速核共用同一决策结果。
 
-    const yaml = ClashConfigGenerator.generate(
+    const yaml = await ClashConfigGenerator.generateAsync(
       profileBacked ? overlayNode : node, profileBacked ? [overlayNode] : profile.nodes, profile.settings,
       profile.mixedPort, profile.apiPort, profile.dnsPort, profile.apiSecret,
       options.useGeoip, ipv6Enabled, hosts, tunEnabled, profile.proxyGroups,

@@ -1,36 +1,37 @@
-/**
- * HomePage —— TunBox 主页（严格对齐《TunBox-UI重构笔记》§3.1 首页）
- * 布局：TopNavBar(TunBox + 主题按钮；备份入口已迁到设置页) → 天体轨域启动按钮(CelestialPowerOrb 320/280/200，
- *      2026-10-17 用户按 stitch 设计稿重构，原 StatusRing 三层同心环下架；按钮内含当前节点名)
- *      → 公网 IP(启动按钮正下方) → 代理模式三段按钮(规则/全局/直连) → 订阅区块 → 错误条
- * 2026-10-17：规则模式卡片下架，三项迁入 SettingsPage（用户 batch-2）。
- * 后端：复用 ConnectionOrchestrator / SubscriptionService / SettingsService / LatencyController 全量逻辑（未改动）。
- */
-import { router, promptAction, LengthMetrics } from '@kit.ArkUI';
+/** 首页。节点与延迟、地图与电源、实时速率、模式切换和订阅列表。 */
+import { router, promptAction } from '@kit.ArkUI';
 import { UnifiedScheduler } from '../commons/services/UnifiedScheduler';
 import { ConnEvent, ConnEventKind, ConnListener } from '../commons/services/ConnectionEvents';
 import { window } from '@kit.ArkUI';
-import { TunBoxColors, TunBoxGeometry, TunBoxMotion } from '../theme/TunBoxTokens';
+import { TunBoxColors, TunBoxGeometry, TunBoxMotion, TunBoxPing } from '../theme/TunBoxTokens';
 import { TunBoxTextColors } from '../theme/TextColors';
 import { TopNavBar } from '../components/TopNavBar';
 import { CelestialPowerOrb } from '../components/CelestialPowerOrb';
+import { HeroWorldBackdrop } from '../components/HeroWorldBackdrop';
+import { WorldMapData } from '../components/WorldMapData';
 import { SubscriptionSection } from '../components/SubscriptionSection';
 import lazy { TrafficStatsStore } from '../commons/services/TrafficStatsStore';
 import { TabLifecycleBridge } from '../commons/utils/TabLifecycleBridge';
 import { ConnectionOrchestrator, ConnState, ProxyModeApply } from '../commons/services/ConnectionOrchestrator';
 import { SubscriptionService } from '../commons/services/SubscriptionService';
 import { SettingsService } from '../commons/services/SettingsService';
-import { PublicIpService } from '../commons/services/PublicIpService';
+import { NodeCountryPolicy, PublicIpService } from '../commons/services/PublicIpService';
 import { PublicIpInfo, AppDiagnostics } from '../commons/models/PublicIpInfo';
 import { AppSettings } from '../commons/models/AppSettings';
 import { LatencyStoreBridge } from '../commons/services/LatencyStoreBridge';
+import { LatencyContext, LatencyPolicy, LatencyRecord } from '../commons/services/LatencyState';
+import { BackgroundLatencyService } from '../commons/services/BackgroundLatencyService';
+import { ProfileRepository } from '../commons/tunbox/ProfileRepository';
+import { CoreCatalogService } from '../commons/tunbox/CoreCatalogService';
+import { ProxyPanelMembers } from '../commons/tunbox/ProxyPanelMembers';
+import { NodeVerifyService } from '../commons/services/NodeVerifyService';
 import { FormStateSync } from '../commons/services/FormStateSync';
 import { UiGuardian } from '../commons/services/UiGuardian';
 import { DiagnosticsSheet } from '../widgets/DiagnosticsSheet';
 import { AppLogger } from '../commons/utils/AppLogger';
 import { ThemeService } from '../theme/ThemeService';
 import { ProxyNode } from '../commons/models/ProxyNode';
-import { NodeSortSnapshot } from '../commons/services/NodeSortPersistence';
+import { NodeProtocolPolicy, NodeSortSnapshot } from '../commons/services/NodeSortPersistence';
 
 const TAG = 'HomePage';
 
@@ -38,10 +39,12 @@ const TAG = 'HomePage';
 export struct HomePage {
   @Prop wideLayout: boolean = false;
   /**
-   * 节点切换版本号：主页订阅区块选完节点后自增，用来**立刻**刷新启动按钮内的节点名
+   * 节点切换版本号：主页订阅区块选完节点后自增，用来**立刻**刷新顶部卡片的节点名
    * （2026-10-28 用户报障：选完节点要等启动后才更新）。
    */
   @StorageLink('node_switch_revision') @Watch('onNodeSwitched') nodeSwitchRevision: number = 0;
+
+  @StorageProp('subscription_revision') @Watch('onSubscriptionChanged') subscriptionRevision: number = 0;
 
   @State isConnected: boolean = false;
   @State isConnecting: boolean = false;
@@ -67,8 +70,24 @@ export struct HomePage {
    */
   @State startHint: string = '';
   @State publicIp: string = '';
+  @State publicIpCountryCode: string = '';
+  @State publicIpLocation: string = '';
   @State publicIpRefreshing: boolean = false;
   @State publicIpError: string = '';
+  /** 驾驶舱实时轻遥测（完全由 ConnEvent / LatencyStoreBridge 推送，零额外定时器） */
+  @State upSpeed: number = 0;
+  @State downSpeed: number = 0;
+  @State uptimeText: string = '';
+  @State nodeLatency: LatencyRecord | null = null;
+  @State latencyKey: string = '';
+  @State pendingLatencyKey: string = '';
+  private latencyProfile: string = '';
+  private latencyRevision: string = '';
+  private latencyGroup: string = '';
+  private latencyConfig: number = -1;
+  private sessionStartedAt: number = 0;
+  /** 卡片内侧可用宽度，横竖屏按同一比例给地图和电源分配空间。 */
+  @State heroWidth: number = 316;
   /**
    * 公网 IP 查询代次（2026-10-19 稳定性）。
    * 每次 refreshPublicIp 自增；回调只在「自己仍是最新一次」时写 UI。
@@ -106,20 +125,34 @@ export struct HomePage {
   private readonly onConnEvent: ConnListener = (e: ConnEvent): void => {
     if (!this.pageMounted) { return; }
     if (e.kind === ConnEventKind.TRAFFIC) {
-      // 速率/流量展示已全部迁到「数据」页（2026-10-28 用户要求：主页不再放信息卡）。
-      // 这里只保留服务卡片（miniBar）消费的两个 AppStorage 速率信号。
       AppStorage.setOrCreate('mini_conn_up', e.upSpeed);
       AppStorage.setOrCreate('mini_conn_down', e.downSpeed);
+      this.upSpeed = e.upSpeed;
+      this.downSpeed = e.downSpeed;
+      if (this.sessionStartedAt <= 0 && this.orchestrator.startedAt > 0) {
+        this.sessionStartedAt = this.orchestrator.startedAt;
+      }
+      if (this.sessionStartedAt > 0) {
+        this.uptimeText = this.formatUptime(this.sessionStartedAt);
+      }
       return;
     }
     if (e.kind === ConnEventKind.EXIT) {
       this.refreshDisplayNode();
       return;
     }
-    // STATE：对齐整屏状态（含守护注册、miniBar、按钮态）
+    // STATE：对齐整屏状态（含守护注册、miniBar、按钮态、会话起始时间）
+    this.sessionStartedAt = e.startedAt > 0 ? e.startedAt : (this.orchestrator.startedAt > 0 ? this.orchestrator.startedAt : 0);
+    this.uptimeText = this.sessionStartedAt > 0 ? this.formatUptime(this.sessionStartedAt) : '';
     this.applyOrchestratorState();
   };
   private listenerBound: boolean = false;
+  private latencyBound: boolean = false;
+  private readonly latencyListener: () => void = (): void => {
+    if (this.pageMounted) {
+      this.syncNodeLatency();
+    }
+  };
   /** 节点集变化监听（稳定引用，便于 aboutToDisappear 退订）。 */
   private readonly nodeSetListener: (reason: string) => void = (reason: string): void => {
     if (this.pageMounted && this.hasUsableNodes()) {
@@ -135,6 +168,10 @@ export struct HomePage {
       this.orchestrator.addListener(this.connectionListener);
       this.connEventsToken = this.orchestrator.subscribeConnEvents(this.onConnEvent);
     }
+    if (!this.latencyBound) {
+      this.latencyBound = true;
+      LatencyStoreBridge.addListener(this.latencyListener);
+    }
     if (this.shownBridge !== undefined) {
       this.shownBridge.setShowHandler((): void => { this.refreshForShown(); });
     }
@@ -147,12 +184,15 @@ export struct HomePage {
       this.bootstrap();
       return;
     }
+    this.latencyProfile = '';
     this.applyOrchestratorState();
   }
 
   aboutToDisappear(): void {
     this.invalidatePublicIpQueries();
     this.pageMounted = false;
+    this.pendingLatencyKey = '';
+    this.latencyProfile = '';
     this.pageReady = false;
     this.stopNodeReadinessWatch();
     if (this.pendingConnectAfterNodes) {
@@ -173,6 +213,10 @@ export struct HomePage {
     if (this.listenerBound) {
       this.orchestrator.removeListener(this.connectionListener);
       this.listenerBound = false;
+    }
+    if (this.latencyBound) {
+      this.latencyBound = false;
+      LatencyStoreBridge.removeListener(this.latencyListener);
     }
   }
 
@@ -201,13 +245,31 @@ export struct HomePage {
     if (wasConnected !== this.isConnected) {
       this.invalidatePublicIpQueries();
       this.publicIp = '';
+      this.publicIpCountryCode = '';
+      this.publicIpLocation = '';
       this.publicIpError = '';
       this.stopPublicIpRecover();
+      if (!this.isConnected) {
+        this.upSpeed = 0;
+        this.downSpeed = 0;
+        this.uptimeText = '';
+        this.sessionStartedAt = 0;
+      }
     }
     // 自动重连（切订阅/切节点）落到 CONNECTED 后补查一次出口 IP：
     // 重连窗口内发起的那次查询必然打在未就绪的隧道上，不补查就一直空着。
     if (!wasConnected && this.isConnected) {
       this.schedulePublicIpRecover();
+    }
+    if (this.isConnected) {
+      if (this.orchestrator.traffic !== undefined) {
+        this.upSpeed = this.orchestrator.traffic.uploadSpeed;
+        this.downSpeed = this.orchestrator.traffic.downloadSpeed;
+      }
+      if (this.orchestrator.startedAt > 0) {
+        this.sessionStartedAt = this.orchestrator.startedAt;
+        this.uptimeText = this.formatUptime(this.sessionStartedAt);
+      }
     }
     // App 内手动连接路径的会话守护：连接成功注册 dataTransfer 连续任务（防杀），
     // 断开/失败释放。幂等，状态重复同步不会重复注册/释放。
@@ -218,13 +280,13 @@ export struct HomePage {
     if (this.isConnected && !UiGuardian.isRegistered()) {
       UiGuardian.engage(getContext(this) as Context, async (): Promise<boolean> => {
         const authority = await this.orchestrator.authorityState();
-        return authority.connected && authority.desiredConnected;
+        return (authority.connected || authority.recovering) && authority.desiredConnected;
       }).catch((): void => {});
-    } else if (!this.isConnected && (UiGuardian.isRegistered() || UiGuardian.isWatching())
+    } else if (!this.isConnected && (UiGuardian.isRegistered() || UiGuardian.isWatching() || UiGuardian.hasTask())
       && this.orchestrator.state !== ConnState.CONNECTING
       && this.orchestrator.state !== ConnState.DISCONNECTING
       && this.orchestrator.state !== ConnState.RECOVERING) {
-      UiGuardian.release(getContext(this) as Context).catch((): void => {});
+      UiGuardian.release().catch((): void => {});
     }
     this.isConnecting = this.orchestrator.state === ConnState.CONNECTING
       || this.orchestrator.state === ConnState.DISCONNECTING
@@ -241,12 +303,18 @@ export struct HomePage {
     AppStorage.setOrCreate('mini_conn_node', this.orchestrator.currentNodeName());
   }
 
-  /** 订阅区块切换节点后刷新按钮内节点名（无需等连接） */
+  /** 订阅区块切换节点后刷新卡片节点名（无需等连接） */
   onNodeSwitched(): void {
     if (this.nodeSwitchRevision <= 0) {
       return;
     }
     this.refreshDisplayNode();
+  }
+
+  // 即使只改了分组或测速地址、节点名未变，也不能沿用旧订阅的结论。
+  onSubscriptionChanged(): void {
+    this.latencyProfile = '';
+    if (this.pageReady && this.pageMounted) { this.refreshDisplayNode(); }
   }
 
   private async toggleTheme(): Promise<void> {
@@ -351,12 +419,16 @@ export struct HomePage {
     if (!this.pageReady) {
       return;
     }
+    // 切换订阅时即使新旧节点同名，也要重新绑定该订阅的延迟。
+    this.refreshDisplayNode();
     // 2026-10-28 用户报障：自动重连后启动按钮上不再显示公网 IP，必须手动断开重连才恢复。
     // 旧实现在 publicIpRefreshing 为真时直接 return，把这次刷新意图**丢掉**；
     // 而自动重连时正好有一次查询在飞是常态 → revision 被吞，IP 区从此空白。
     // 现在照常发起（代次自增会作废在飞那次），失败/空结果由 schedulePublicIpRecover 兜底。
     this.stopPublicIpRecover();
     this.publicIp = '';
+    this.publicIpCountryCode = '';
+    this.publicIpLocation = '';
     this.refreshPublicIp('node-switched', true).catch((): void => {});
     this.schedulePublicIpRecover();
   }
@@ -469,7 +541,6 @@ export struct HomePage {
     }
     this.nodesLoading = true;
     const deadline: number = Date.now() + 20000;
-    // 事件优先：节点集一变就放行（不再等下一次 tick）。
     SubscriptionService.onNodeSetChanged(this.nodeSetListener);
     this.nodeWatchTimer = UnifiedScheduler.every((): void => {
       if (this.hasUsableNodes()) {
@@ -523,6 +594,8 @@ export struct HomePage {
     this.errorMessage = '';
     this.invalidatePublicIpQueries();
     this.publicIp = '';
+    this.publicIpCountryCode = '';
+    this.publicIpLocation = '';
     this.publicIpError = '';
     this.stopPublicIpRecover();
     AppLogger.info(TAG, `start feedback: connected request=${request}`);
@@ -592,6 +665,7 @@ export struct HomePage {
     // 未连接时显示「未选择」，与主页按钮不一致（2026-10-25 用户实锤）。
     // 统一读取口（2026-10-27）：不再传偏好参数，真源在内核侧。
     this.currentNodeName = this.orchestrator.getCurrentNodeName();
+    if (this.pageMounted) { this.syncNodeLatency(); }
   }
 
 
@@ -634,6 +708,8 @@ export struct HomePage {
     const seq = ++this.ipQuerySeq;
     if (clearBefore) {
       this.publicIp = '';
+      this.publicIpCountryCode = '';
+      this.publicIpLocation = '';
     }
     const state = this.orchestrator.state;
     if (state !== ConnState.CONNECTED && state !== ConnState.DISCONNECTED && state !== ConnState.ERROR) {
@@ -661,6 +737,8 @@ export struct HomePage {
       if (!this.pageMounted || this.orchestrator.state !== state) { return; }
       if (info.ip.length > 0) {
         this.publicIp = info.ip;
+        this.publicIpCountryCode = info.countryCode;
+        this.publicIpLocation = NodeVerifyService.formatLocation(info.country, info.city, '', info.countryCode);
         this.publicIpError = '';
       } else {
         // 保留上一次成功的值；只有从来没有成功过才显示失败文案。
@@ -725,6 +803,8 @@ export struct HomePage {
     this.stopNodeReadinessWatch();
     this.invalidatePublicIpQueries();
     this.publicIp = '';
+    this.publicIpCountryCode = '';
+    this.publicIpLocation = '';
     this.publicIpError = '';
     this.stopPublicIpRecover();
     const context = getContext(this) as Context;
@@ -782,7 +862,7 @@ export struct HomePage {
   ProxyModeButton(mode: string, label: string) {
     Row() {
       Text(label)
-        .fontSize(13)
+        .fontSize(12.5)
         .fontWeight(this.proxyMode === mode ? FontWeight.Bold : FontWeight.Medium)
         .fontColor(this.proxyMode === mode
           ? TunBoxTextColors.accentBlueFor(this.themeRevision)
@@ -810,129 +890,492 @@ export struct HomePage {
     this.showDiagnostics = false;
   }
 
+  private compactOrbDiameter(): number {
+    return Math.max(104, Math.min(this.wideLayout ? 152 : 118, Math.round(this.heroWidth * 0.30)));
+  }
+
+  private formatSpeed(bytesPerSec: number): string {
+    if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) {
+      return '0 B/s';
+    }
+    if (bytesPerSec < 1024) {
+      return `${Math.round(bytesPerSec)} B/s`;
+    }
+    if (bytesPerSec < 1024 * 1024) {
+      const kb: number = bytesPerSec / 1024;
+      return `${kb >= 100 ? kb.toFixed(0) : kb.toFixed(1)} KB/s`;
+    }
+    const mb: number = bytesPerSec / (1024 * 1024);
+    return `${mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)} MB/s`;
+  }
+
+  private formatUptime(startedAtMs: number): string {
+    if (startedAtMs <= 0) {
+      return '';
+    }
+    const secTotal: number = Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000));
+    const h: number = Math.floor(secTotal / 3600);
+    const m: number = Math.floor((secTotal % 3600) / 60);
+    const s: number = secTotal % 60;
+    const pad2 = (v: number): string => (v < 10 ? `0${v}` : `${v}`);
+    return `${pad2(h)}:${pad2(m)}:${pad2(s)}`;
+  }
+
+  /** 复用面板的测速目标和作用域。流量更新、动画和渲染均不读取订阅文件。 */
+  private syncNodeLatency(): void {
+    const id = ProfileRepository.currentId();
+    const name = this.currentNodeName;
+    // DIRECT 和订阅面板一样允许实测。其余内置策略没有可拨测的出口。
+    if (!id || !name || this.nodesLoading || (name !== 'DIRECT' && LatencyPolicy.isBuiltinNode(name))) {
+      this.latencyKey = '';
+      this.nodeLatency = null;
+      return;
+    }
+    const config = this.orchestrator.kernelConfigSeq();
+    if (this.latencyProfile !== id || this.latencyConfig !== config) {
+      this.latencyProfile = id;
+      this.latencyConfig = config;
+      this.latencyRevision = ProfileRepository.revisionOf(id);
+    }
+    const revision = this.latencyRevision;
+    const settings = SettingsService.peek() ?? this.settings;
+    const url = BackgroundLatencyService.resolveTestUrl(settings);
+    const groups = this.subs.groupsOf(id);
+    const online = this.isConnected && this.orchestrator.hasAppliedProfileRevision(id, revision);
+    const active = online ? this.orchestrator.getCurrentConnectionTarget() : null;
+    const saved = online ? null : ProxyPanelMembers.selectionsFor(settings.proxyGroupSelections, id);
+    // 与订阅卡的默认组一致，优先使用已确认的组或用户在面板保存的选择。
+    const primary = groups.length > 0 && groups[0].members.includes(name) ? groups[0].name : '';
+    const parent = active !== null && active.profileId === id && active.nodeName === name
+      ? active.groupName : (groups.find((group): boolean => saved?.get(group.name) === name)?.name ?? primary);
+    this.latencyGroup = parent;
+    const catalog = online && CoreCatalogService.profileIdOfSnapshot() === id
+      ? CoreCatalogService.current() : CoreCatalogService.forProfile(id, revision);
+    const target = catalog === null ? null
+      : ProxyPanelMembers.delayTarget(catalog, name, parent, url, '', groups, saved);
+    const groupUrl = groups.find((group): boolean => group.name === parent)?.url.trim() ?? '';
+    const scope = new LatencyContext(id, revision, target?.url ?? (groupUrl || url), target?.expected ?? '');
+    const leaf = target?.name ?? name;
+    this.latencyKey = scope.key(leaf);
+    // 未还原目录时只允许读取同一订阅和测速地址下的具体节点，不能猜测分组的出口。
+    this.nodeLatency = target === null && (catalog !== null || groups.some((group): boolean => group.name === name))
+      ? null : LatencyStoreBridge.recordFor(leaf, scope);
+  }
+
+  private async testCurrentNode(): Promise<void> {
+    this.syncNodeLatency();
+    const key = this.latencyKey;
+    if (!key || this.pendingLatencyKey === key) { return; }
+    const ui = this.getUIContext();
+    const context = ui.getHostContext();
+    if (context === undefined) { return; }
+    this.pendingLatencyKey = key;
+    try {
+      if (BackgroundLatencyService.isRunning()) {
+        ui.getPromptAction().showToast({ message: '已有测速任务进行中' });
+        return;
+      }
+      const result = await BackgroundLatencyService.testNodes(context,
+        this.latencyProfile, [this.currentNodeName], null, 'manual', this.latencyGroup);
+      if (!this.pageMounted) { return; }
+      this.syncNodeLatency();
+      if (this.latencyKey === key && (result === null || result.message.length > 0 || result.total === 0)) {
+        ui.getPromptAction().showToast({ message: result === null ? '测速未执行，请稍后重试' : result.completionMessage() });
+      }
+    } catch (e) {
+      if (this.pageMounted && this.pendingLatencyKey === key && this.latencyKey === key) {
+        ui.getPromptAction().showToast({ message: '测速失败，请重试' });
+      }
+    } finally {
+      if (this.pageMounted && this.pendingLatencyKey === key) { this.pendingLatencyKey = ''; }
+    }
+  }
+
+  private latencyLabel(): string {
+    if (this.pendingLatencyKey === this.latencyKey && this.latencyKey.length > 0) { return '测试中'; }
+    const value = TunBoxPing.recordText(this.nodeLatency, Date.now());
+    return value === '--' ? '测延迟' : value;
+  }
+
+  private latencyTint(): ResourceColor {
+    if (this.nodeLatency === null) { return TunBoxTextColors.accentBlueFor(this.themeRevision); }
+    return TunBoxPing.recordColor(this.nodeLatency, Date.now(), this.themeRevision);
+  }
+
+  private latencyBackground(): ResourceColor {
+    if (this.nodeLatency !== null && this.nodeLatency.hasValue() && this.nodeLatency.delayMs < 300) {
+      return TunBoxColors.successLight;
+    }
+    if (this.nodeLatency !== null && this.nodeLatency.isFailure()) { return TunBoxColors.dangerLight; }
+    return TunBoxColors.primaryLightFor(this.themeRevision);
+  }
+
+  private currentNodeProtocol(): string {
+    const name: string = this.currentNodeName;
+    if (name.length === 0) {
+      return '';
+    }
+    const id = ProfileRepository.currentId();
+    for (let i: number = 0; i < this.subs.nodes.length; i++) {
+      const n: ProxyNode = this.subs.nodes[i];
+      if (n.name === name && n.subscriptionId === id) {
+        return NodeProtocolPolicy.fromNode(n).display();
+      }
+    }
+    return '';
+  }
+
+  private cockpitNodeSubtitle(): string {
+    if (this.isConnected) {
+      if (this.publicIpRefreshing) {
+        return '正在获取隧道出口 IP…';
+      }
+      if (this.publicIpError.length > 0) {
+        return this.publicIpError;
+      }
+      return '隧道已连接 · 点击刷新出口 IP';
+    }
+    if (this.nodesLoading) {
+      return '正在同步订阅节点…';
+    }
+    const proto: string = this.currentNodeProtocol();
+    const country = this.currentNodeName.length > 0 ? NodeCountryPolicy.detect(this.currentNodeName) : null;
+    const regionPart: string = country !== null && country.code !== 'XX' ? `出口 ${country.nameZh}` : '待命就绪';
+    return proto.length > 0 ? `${proto} · ${regionPart}` : regionPart;
+  }
+
+  private cockpitCardBg(rev: number): ResourceColor {
+    if (ThemeService.isDark()) {
+      return 'rgba(18, 27, 46, 0.78)';
+    }
+    const base = TunBoxColors.surfaceCard(rev);
+    if (typeof base === 'string' && base.startsWith('#')) {
+      return WorldMapData.parseHexRgb(base, 255, 255, 255).rgba(0.76);
+    }
+    return 'rgba(255, 255, 255, 0.76)';
+  }
+
+  private cockpitInsetBg(rev: number): ResourceColor {
+    if (ThemeService.isDark()) {
+      return 'rgba(11, 18, 32, 0.56)';
+    }
+    const base = TunBoxColors.surfaceSubtle(rev);
+    if (typeof base === 'string' && base.startsWith('#')) {
+      return WorldMapData.parseHexRgb(base, 244, 248, 255).rgba(0.76);
+    }
+    return 'rgba(244, 248, 255, 0.76)';
+  }
+
+  private cockpitCardBorder(_rev: number): ResourceColor {
+    return ThemeService.isDark() ? 'rgba(255, 255, 255, 0.10)' : 'rgba(255, 255, 255, 0.92)';
+  }
+
+  @Builder
+  NodeHeader() {
+    Column({ space: 2 }) {
+      Flex({ alignItems: ItemAlign.Center }) {
+        Text(this.nodesLoading ? '节点加载中…' : (this.currentNodeName || '暂无可用节点'))
+          .fontSize(15.5)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.MARQUEE })
+          .flexShrink(1)
+
+        if (!this.nodesLoading && this.latencyKey.length > 0) {
+          Row({ space: 3 }) {
+            Image($r('app.media.ic_bolt'))
+              .width(11).height(11)
+              .fillColor(this.latencyTint())
+            Text(this.latencyLabel())
+              .fontSize(11.5)
+              .fontFeature('"tnum" on')
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.latencyTint())
+              .maxLines(1)
+          }
+          .padding({ left: 7, right: 8, top: 3, bottom: 3 })
+          .backgroundColor(this.latencyBackground())
+          .borderRadius(TunBoxGeometry.pillRadius)
+          .margin({ left: 8 })
+          .flexShrink(0)
+          .responseRegion({ x: -3, y: -6, width: '110%', height: '150%' })
+          .accessibilityText('当前节点延迟，' + this.latencyLabel() + '，点击重新测速')
+          .clickEffect(TunBoxMotion.pressControl())
+          .onClick((): void => { this.testCurrentNode(); })
+        }
+      }
+      .width('100%')
+
+      // 地区和地址分别排版。空间不足时整段地址换行，长 IPv6 也能继续折行。
+      Row({ space: 6 }) {
+        if (this.isConnected && this.publicIp.length > 0) {
+          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
+            Text(this.publicIpLocation || '出口 IP')
+              .fontSize(11.5)
+              .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+              .margin({ right: 8 })
+            Text(this.publicIp)
+              .fontSize(11.5)
+              .fontFeature('"tnum" on')
+              .fontColor(TunBoxTextColors.secondaryFor(this.themeRevision))
+              .wordBreak(WordBreak.BREAK_ALL)
+              .constraintSize({ maxWidth: '100%' })
+          }
+          .layoutWeight(1)
+        } else {
+          Text(this.cockpitNodeSubtitle())
+            .fontSize(11.5)
+            .fontColor(this.isConnected && this.publicIpError.length > 0
+              ? TunBoxColors.danger : TunBoxTextColors.secondaryFor(this.themeRevision))
+            .layoutWeight(1)
+        }
+        if (this.isConnected) {
+          if (this.publicIpRefreshing) {
+            LoadingProgress().width(14).height(14).color(TunBoxColors.primaryFor(this.themeRevision))
+          } else {
+            Image($r('app.media.ic_refresh'))
+              .width(14).height(14)
+              .fillColor(TunBoxTextColors.mutedFor(this.themeRevision))
+              .accessibilityText('刷新出口 IP')
+          }
+        }
+      }
+      .width('100%')
+      .constraintSize({ minHeight: 18 })
+      .onClick((): void => {
+        if (this.isConnected && !this.publicIpRefreshing) {
+          this.refreshPublicIp('manual-cockpit', false).catch((): void => {});
+        }
+      })
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  MapAndPower() {
+    Stack({ alignContent: Alignment.End }) {
+      HeroWorldBackdrop({
+        isConnected: this.isConnected || this.optimisticConnected,
+        nodeName: this.currentNodeName,
+        exitCountryCode: this.isConnected ? this.publicIpCountryCode : '',
+        orbDiameter: this.compactOrbDiameter()
+      })
+        .width('100%').height('100%')
+
+      CelestialPowerOrb({
+        isConnected: this.isConnected || this.optimisticConnected,
+        isConnecting: this.pendingStop || (this.isConnecting && !this.optimisticConnected),
+        compact: true,
+        targetDiameter: this.compactOrbDiameter(),
+        subText: this.isConnected ? this.uptimeText : '',
+        nodeName: this.nodesLoading ? '节点加载中…' : this.currentNodeName,
+        ipText: this.isConnected ? this.publicIp : '',
+        onToggle: (): void => { this.toggleConnection(); }
+      })
+    }
+    .width('100%')
+    .height(this.compactOrbDiameter())
+    .onAreaChange((_old: Area, cur: Area): void => {
+      const width = Number(cur.width);
+      if (width > 0 && Math.abs(this.heroWidth - width) > 1) { this.heroWidth = width; }
+    })
+  }
+
+  /** 动态速率必须在 @Builder 内直接读 this.downSpeed / this.upSpeed：ArkUI V1 按值参数不具备响应式刷新。 */
+  @Builder
+  SpeedMetric(download: boolean) {
+    Row({ space: 5 }) {
+      Text(download ? '↓' : '↑')
+        .width(18).height(18)
+        .borderRadius(9)
+        .textAlign(TextAlign.Center)
+        .fontSize(11)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(download ? TunBoxTextColors.accentGreen : TunBoxTextColors.accentBlueFor(this.themeRevision))
+        .backgroundColor(download ? TunBoxColors.successLight : TunBoxColors.primaryLightFor(this.themeRevision))
+      Text(this.formatSpeed(download ? this.downSpeed : this.upSpeed))
+        .layoutWeight(1)
+        .maxFontSize(12.5)
+        .minFontSize(10)
+        .maxLines(1)
+        .fontWeight(FontWeight.Medium)
+        .fontFeature('"tnum" on')
+        .fontColor(this.isConnected && (download ? this.downSpeed : this.upSpeed) > 0
+          ? TunBoxTextColors.primaryFor(this.themeRevision)
+          : TunBoxTextColors.secondaryFor(this.themeRevision))
+    }
+    .layoutWeight(1)
+    .alignItems(VerticalAlign.Center)
+    .accessibilityText((download ? '下行速率 ' : '上行速率 ') + this.formatSpeed(download ? this.downSpeed : this.upSpeed))
+  }
+
+  @Builder
+  CockpitCard() {
+    Column({ space: 6 }) {
+      this.NodeHeader()
+      this.MapAndPower()
+      if (this.startHint.length > 0) {
+        Text(this.startHint)
+          .width('100%')
+          .fontSize(11)
+          .fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
+          .textAlign(TextAlign.Center)
+          .transition(TunBoxMotion.revealDown())
+      }
+      Row({ space: this.heroWidth < 290 ? 8 : 14 }) {
+        this.SpeedMetric(true)
+        Divider().vertical(true).height(12).color(TunBoxColors.dividerLine(this.themeRevision))
+        this.SpeedMetric(false)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .padding({ left: 2, right: 2, top: 0, bottom: 2 })
+
+      this.CockpitModeBar()
+    }
+    .width('100%')
+    .padding({ left: 13, right: 13, top: 10, bottom: 10 })
+    .borderRadius(22)
+    .backgroundColor(this.cockpitCardBg(this.themeRevision))
+    .border({ width: 1, color: this.cockpitCardBorder(this.themeRevision) })
+    .shadow({
+      radius: 22,
+      color: ThemeService.isDark() ? 'rgba(0, 0, 0, 0.34)' : 'rgba(15, 23, 42, 0.06)',
+      offsetX: 0,
+      offsetY: 8
+    })
+  }
+
+  /** 内嵌在驾驶舱底边的代理模式三段分段器 */
+  @Builder
+  CockpitModeBar() {
+    Row({ space: 2 }) {
+      this.ProxyModeButton('rule', '规则')
+      this.ProxyModeButton('global', '全局')
+      this.ProxyModeButton('direct', '直连')
+    }
+    .width('100%')
+    .height(34)
+    .padding(3)
+    .borderRadius(TunBoxGeometry.pillRadius)
+    .backgroundColor(this.cockpitInsetBg(this.themeRevision))
+    .border({ width: 1, color: TunBoxColors.cardSubtleBorder(this.themeRevision) })
+  }
+
+  /** 错误条（既有功能，令牌化）：点击打开诊断面板 */
+  @Builder
+  ErrorBanner() {
+    Row({ space: 6 }) {
+      Image($r('app.media.ic_warning'))
+        .width(16).height(16)
+        .fillColor(TunBoxColors.danger)
+      Text(this.errorMessage)
+        .fontSize(12)
+        .fontColor(TunBoxColors.danger)
+        .maxLines(2)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+    }
+    .width('100%')
+    .padding(12)
+    .borderRadius(TunBoxGeometry.cardRadius)
+    .backgroundColor(TunBoxColors.dangerLight)
+    .clickEffect(TunBoxMotion.pressCard())
+    .transition(TunBoxMotion.revealDown())
+    .onClick(() => {
+      this.showDiagnostics = true;
+      this.refreshDiagnostics();
+    })
+  }
+
   build() {
     Stack({ alignContent: Alignment.Top }) {
-      // 底层背景列（文档骨架：纯色画布，不再用渐变/玻璃底）；
-      // expandSafeArea 仅作用于背景，内容仍布局在安全区内（顶栏不被状态栏遮挡）。
+      // 底层背景列：全屏主题渐变，铺入系统安全区（AGC 状态栏沉浸合规）
       Column().width('100%').height('100%')
         .linearGradient({ angle: 180, colors: [[TunBoxColors.bgGradientStart(this.themeRevision), 0.0], [TunBoxColors.bgGradientEnd(this.themeRevision), 1.0]] })
         .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
 
       Column() {
-        // 滚动区置于顶栏主标题线附近，保留 56vp 透明渐隐带且静止时首屏不裁切
-        Blank().height(Math.max(36, TunBoxGeometry.headerReserve() - 36))
-        Scroll() {
-          Column() {
-            Flex({ direction: this.wideLayout ? FlexDirection.Row : FlexDirection.Column, alignItems: ItemAlign.Start }) {
-              Column({ space: 14 }) {
-              // ── 2. 天体轨域启动按钮（2026-10-17 用户按 stitch 设计稿「方案一」重构；
-              //       节点名放回按钮内部，副标题/状态胶囊按用户要求删除）──
-              // 2026-10-19 用户要求「启动按钮缩小一点，下面整体往上挪一行」：
-              // 按钮本体已在 TunBoxTokens 等比缩到 87.5%（省 40vp），
-              // 这里再把上下内边距 8/4 收成 0 —— 合计上移约 52vp（≈ 一行内容）。
-              // 首页下方（公网 IP / 模式按钮 / 订阅区块）因此整体上提。
-              Column() {
-                CelestialPowerOrb({
-                  isConnected: this.isConnected || this.optimisticConnected,
-                  isConnecting: this.pendingStop || (this.isConnecting && !this.optimisticConnected),
-                  nodeName: this.nodesLoading ? '节点加载中…' : this.currentNodeName,
-                  // 出口 IP 现在画在按钮内部沿底部弧线（2026-10-28 用户要求）；未连接不显示
-                  ipText: this.isConnected ? this.publicIp : '',
-                  onToggle: (): void => {
-                    this.toggleConnection();
-                  }
-                })
-              }
-              .width('100%')
-              .alignItems(HorizontalAlign.Center)
-              .padding({ top: 0, bottom: 0 })
+        // 顶栏预留高度：全额让出 TopNavBar（含状态栏），横竖屏均与太阳主题按钮保持清爽间距
+        Blank().height(TunBoxGeometry.headerReserve())
 
-              // ── 内核启动偏慢说明：内核在加载订阅自带的规则集（不是卡死）──
-              if (this.startHint.length > 0) {
-                Text(this.startHint)
-                  .width('100%')
-                  .fontSize(12)
-                  .fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
-                  .textAlign(TextAlign.Center)
-                  .maxLines(2)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .transition(TunBoxMotion.revealDown())
-              }
+        if (this.wideLayout) {
+          // ── 宽屏/平板横屏：左 50% 星图驾驶舱舞台卡 | 右 50% 订阅与局部展开节点面板 ──
+          Row() {
+            // 横屏高度不足时可滚动左栏，不压缩地图或阻挡模式切换。
+            Scroll() {
+              this.CockpitCard()
+            }
+            .align(Alignment.Center)
+            .scrollBar(BarState.Off)
+            .width('50%')
+            .height('100%')
+            .padding({
+              left: TunBoxGeometry.pagePadding,
+              right: TunBoxGeometry.pagePadding / 2,
+              top: 8,
+              bottom: TunBoxGeometry.dockClearance()
+            })
 
-              // ── 代理模式三段分段器（规则/全局/直连）：紧凑居中胶囊槽 ──
-              Row({ space: 2 }) {
-                this.ProxyModeButton('rule', '规则')
-                this.ProxyModeButton('global', '全局')
-                this.ProxyModeButton('direct', '直连')
-              }
-              .width('100%')
-              .constraintSize({ maxWidth: 320 })
-              .height(44)
-              .padding(4)
-              .borderRadius(TunBoxGeometry.pillRadius)
-              .backgroundColor(TunBoxColors.modeCapsuleBg(this.themeRevision))
-              .border({ width: 1, color: TunBoxColors.cardSubtleBorder(this.themeRevision) })
-              }
-              .width(this.wideLayout ? '50%' : '100%')
-              .alignItems(HorizontalAlign.Center)
-              .padding({ right: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : 0, bottom: this.wideLayout ? 0 : 14 })
-
-              Column({ space: 12 }) {
-              // ── 订阅区块（2026-10-28：订阅从独立页签迁到主页，对齐 ClashPlus「内联 profiles」）──
-              // 点订阅卡 → 全屏覆盖展开节点列表（bindContentCover），选完节点自动返回。
-              SubscriptionSection()
-                .width('100%')
-
-              // ── 错误条（既有功能，令牌化）：点击打开诊断面板 ──
+            Column({ space: 10 }) {
               if (this.errorMessage.length > 0) {
-                Row({ space: 6 }) {
-                  Image($r('app.media.ic_warning'))
-                    .width(16).height(16)
-                    .fillColor(TunBoxColors.danger)
-                  Text(this.errorMessage)
-                    .fontSize(12)
-                    .fontColor(TunBoxColors.danger)
-                    .maxLines(2)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .layoutWeight(1)
+                Column() {
+                  this.ErrorBanner()
                 }
                 .width('100%')
-                .padding(12)
-                .borderRadius(TunBoxGeometry.cardRadius)
-                .backgroundColor(TunBoxColors.dangerLight)
-                .clickEffect(TunBoxMotion.pressCard())
-                .transition(TunBoxMotion.revealDown())
-                .onClick(() => {
-                  this.showDiagnostics = true;
-                  this.refreshDiagnostics();
-                })
+                .padding({ left: TunBoxGeometry.pagePadding / 2, right: TunBoxGeometry.pagePadding })
               }
-              }
-              .width(this.wideLayout ? '50%' : '100%')
-              .alignItems(HorizontalAlign.Center)
-              .padding({ left: this.wideLayout ? TunBoxGeometry.pagePadding / 2 : 0 })
+
+              SubscriptionSection({ wideLayout: true })
+                .width('100%')
+                .layoutWeight(1)
             }
-            .width('100%')
-            .constraintSize({ maxWidth: TunBoxGeometry.tabContentMaxWidth(this.wideLayout) })
+            .width('50%')
+            .height('100%')
+            .padding({ top: 8 })
           }
           .width('100%')
-          .alignItems(HorizontalAlign.Center)
-          // 页签页底部为悬浮 Dock 留白（TunBoxGeometry.dockClearance = 96，契约硬性规则）
-          .padding({
-            left: TunBoxGeometry.pagePadding,
-            right: TunBoxGeometry.pagePadding,
-            top: 30,
-            bottom: TunBoxGeometry.dockClearance()
-          })
-        }.edgeEffect(EdgeEffect.Spring)
-        .fadingEdge(true, { fadingEdgeLength: LengthMetrics.vp(TunBoxGeometry.scrollFadeEdge) })
-        .width('100%')
-        .layoutWeight(1)
-        .scrollBar(BarState.Off)
-        .align(Alignment.Top)
+          .layoutWeight(1)
+          .constraintSize({ maxWidth: TunBoxGeometry.tabContentMaxWidth(true) })
+        } else {
+          // ── 竖屏（手机 / 平板竖屏）：满宽连接卡 + 下半独立订阅与局部节点面板 ──
+          Column() {
+            Column() {
+              this.CockpitCard()
+            }
+            .width('100%')
+            .padding({
+              left: TunBoxGeometry.pagePadding,
+              right: TunBoxGeometry.pagePadding,
+              top: 4,
+              bottom: 8
+            })
+            .flexShrink(0)
+
+            if (this.errorMessage.length > 0) {
+              Column() {
+                this.ErrorBanner()
+              }
+              .width('100%')
+              .padding({ left: TunBoxGeometry.pagePadding, right: TunBoxGeometry.pagePadding, bottom: 8 })
+              .flexShrink(0)
+            }
+
+            // 下半订阅区块：标题行常驻，展开节点面板只覆盖从第一个订阅卡往下的区域
+            SubscriptionSection({ wideLayout: false })
+              .width('100%')
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .constraintSize({ maxWidth: TunBoxGeometry.tabContentMaxWidth(false) })
+        }
       }
       .width('100%')
       .height('100%')
+      .alignItems(HorizontalAlign.Center)
 
       // ── 1. 顶部导航浮层（文档 §2.1，无返回）：半透明玻璃 + 下缘渐隐，
       //      内容从它下面滚过去时是「渐变模糊」而不是硬切一块。rightSlot 只留主题切换 ──

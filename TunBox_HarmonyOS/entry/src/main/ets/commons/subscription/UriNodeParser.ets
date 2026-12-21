@@ -78,6 +78,7 @@ export class ParseError {
 
 export interface UriNodeParserNativeBackend {
   uriParse(uri: string, subscriptionId: string): string;
+  uriParseBatchAsync?(urisJson: string, subscriptionId: string): Promise<string>;
   uriBase64Decode(input: string): string;
   uriIsBase64Text(input: string): boolean;
   uriPercentDecode(input: string): string;
@@ -563,6 +564,120 @@ export class UriNodeParser {
   }
 }
 
+function decodeNativeUriParseRecord(rec: Record<string, Object>, uri: string, subscriptionId: string): ParsedNode | ParseError {
+  if (rec['ok'] === true) {
+    const node = new ParsedNode();
+    node.protocol = typeof rec['protocol'] === 'string' ? rec['protocol'] as string : '';
+    node.name = typeof rec['name'] === 'string' ? rec['name'] as string : '';
+    node.server = typeof rec['server'] === 'string' ? rec['server'] as string : '';
+    node.port = typeof rec['port'] === 'number' ? rec['port'] as number : 0;
+    node.portRaw = typeof rec['portRaw'] === 'string' ? rec['portRaw'] as string : '';
+    node.network = typeof rec['network'] === 'string' ? rec['network'] as string : 'tcp';
+    node.tls = rec['tls'] === true;
+    node.rawUri = typeof rec['rawUri'] === 'string' ? rec['rawUri'] as string : uri.trim();
+    const paramsObj = rec['params'];
+    if (paramsObj !== null && paramsObj !== undefined && typeof paramsObj === 'object') {
+      const pRec = paramsObj as Record<string, Object>;
+      for (const k of Object.keys(pRec)) {
+        const v = pRec[k];
+        if (typeof v === 'string') {
+          node.params.set(k, v as string);
+        }
+      }
+    }
+    const unkObj = rec['unknownParams'];
+    if (unkObj !== null && unkObj !== undefined && typeof unkObj === 'object') {
+      const uRec = unkObj as Record<string, Object>;
+      for (const k of Object.keys(uRec)) {
+        const v = uRec[k];
+        if (typeof v === 'string') {
+          node.unknownParams.set(k, v as string);
+        }
+      }
+    }
+    const sensArr = rec['sensitiveKeys'];
+    if (Array.isArray(sensArr)) {
+      for (const s of sensArr as Object[]) {
+        if (typeof s === 'string') {
+          node.sensitiveKeys.push(s as string);
+        }
+      }
+    }
+    return node;
+  }
+  const ur = rec['unusableRecord'];
+  if (ur !== null && ur !== undefined && typeof ur === 'object') {
+    const uRec = ur as Record<string, Object>;
+    const record = new UnusableRecord();
+    record.subscriptionId = typeof uRec['subscriptionId'] === 'string' ? uRec['subscriptionId'] as string : subscriptionId;
+    record.source = typeof uRec['source'] === 'string' ? uRec['source'] as string : 'uri';
+    record.protocol = typeof uRec['protocol'] === 'string' ? uRec['protocol'] as string : '';
+    record.name = typeof uRec['name'] === 'string' ? uRec['name'] as string : '';
+    record.server = typeof uRec['server'] === 'string' ? uRec['server'] as string : '';
+    record.port = typeof uRec['port'] === 'number' ? uRec['port'] as number : 0;
+    record.category = typeof uRec['category'] === 'string' ? uRec['category'] as string : UnusableCategory.INCOMPLETE;
+    record.excluded = uRec['excluded'] !== false;
+    const mArr = uRec['missing'];
+    if (Array.isArray(mArr)) {
+      for (const item of mArr as Object[]) {
+        if (typeof item === 'string') {
+          record.missing.push(item as string);
+        }
+      }
+    }
+    record.reason = typeof uRec['reason'] === 'string' ? uRec['reason'] as string : '';
+    record.detail = typeof uRec['detail'] === 'string' ? uRec['detail'] as string : '';
+    UnusableLedger.record(record);
+  }
+  const missingList: string[] = [];
+  const missArr = rec['missing'];
+  if (Array.isArray(missArr)) {
+    for (const item of missArr as Object[]) {
+      if (typeof item === 'string') {
+        missingList.push(item as string);
+      }
+    }
+  }
+  return UriNodeParser.error(
+    typeof rec['rawUri'] === 'string' ? rec['rawUri'] as string : uri.trim(),
+    typeof rec['protocol'] === 'string' ? rec['protocol'] as string : '',
+    typeof rec['reason'] === 'string' ? rec['reason'] as string : '',
+    missingList
+  );
+}
+
+/**
+ * 批量异步解析订阅 URI：整批在 Rust 后台工作线程一次解析完，消除逐条跨 N-API 阻塞 UI 线程。
+ */
+export async function parseBatchAsync(uris: string[], subscriptionId: string = ''): Promise<(ParsedNode | ParseError)[]> {
+  if (uris.length === 0) {
+    return [];
+  }
+  const backend = UriNodeParser.getNativeBackend();
+  if (backend !== null && backend.uriParseBatchAsync !== undefined) {
+    UriNodeParser.setSubscriptionId(subscriptionId);
+    const rawJson = await backend.uriParseBatchAsync(JSON.stringify(uris), subscriptionId);
+    const parsedArr = JSON.parse(rawJson) as Object[];
+    if (Array.isArray(parsedArr) && parsedArr.length === uris.length) {
+      const out: (ParsedNode | ParseError)[] = [];
+      for (let i = 0; i < uris.length; i++) {
+        const item = parsedArr[i];
+        if (item !== null && item !== undefined && typeof item === 'object') {
+          out.push(decodeNativeUriParseRecord(item as Record<string, Object>, uris[i], subscriptionId));
+        } else {
+          out.push(UriNodeParser.error(uris[i].trim(), '', '解析失败', []));
+        }
+      }
+      return out;
+    }
+  }
+  const fallback: (ParsedNode | ParseError)[] = [];
+  for (const uri of uris) {
+    fallback.push(parse(uri, subscriptionId));
+  }
+  return fallback;
+}
+
 /**
  * 解析一条订阅 URI。
  *
@@ -576,85 +691,7 @@ export function parse(uri: string, subscriptionId: string = ''): ParsedNode | Pa
     UriNodeParser.setSubscriptionId(subscriptionId);
     const rawJson = backend.uriParse(uri, subscriptionId);
     const rec = JSON.parse(rawJson) as Record<string, Object>;
-    if (rec['ok'] === true) {
-      const node = new ParsedNode();
-      node.protocol = typeof rec['protocol'] === 'string' ? rec['protocol'] as string : '';
-      node.name = typeof rec['name'] === 'string' ? rec['name'] as string : '';
-      node.server = typeof rec['server'] === 'string' ? rec['server'] as string : '';
-      node.port = typeof rec['port'] === 'number' ? rec['port'] as number : 0;
-      node.portRaw = typeof rec['portRaw'] === 'string' ? rec['portRaw'] as string : '';
-      node.network = typeof rec['network'] === 'string' ? rec['network'] as string : 'tcp';
-      node.tls = rec['tls'] === true;
-      node.rawUri = typeof rec['rawUri'] === 'string' ? rec['rawUri'] as string : uri.trim();
-      const paramsObj = rec['params'];
-      if (paramsObj !== null && paramsObj !== undefined && typeof paramsObj === 'object') {
-        const pRec = paramsObj as Record<string, Object>;
-        for (const k of Object.keys(pRec)) {
-          const v = pRec[k];
-          if (typeof v === 'string') {
-            node.params.set(k, v as string);
-          }
-        }
-      }
-      const unkObj = rec['unknownParams'];
-      if (unkObj !== null && unkObj !== undefined && typeof unkObj === 'object') {
-        const uRec = unkObj as Record<string, Object>;
-        for (const k of Object.keys(uRec)) {
-          const v = uRec[k];
-          if (typeof v === 'string') {
-            node.unknownParams.set(k, v as string);
-          }
-        }
-      }
-      const sensArr = rec['sensitiveKeys'];
-      if (Array.isArray(sensArr)) {
-        for (const s of sensArr as Object[]) {
-          if (typeof s === 'string') {
-            node.sensitiveKeys.push(s as string);
-          }
-        }
-      }
-      return node;
-    }
-    const ur = rec['unusableRecord'];
-    if (ur !== null && ur !== undefined && typeof ur === 'object') {
-      const uRec = ur as Record<string, Object>;
-      const record = new UnusableRecord();
-      record.subscriptionId = typeof uRec['subscriptionId'] === 'string' ? uRec['subscriptionId'] as string : subscriptionId;
-      record.source = typeof uRec['source'] === 'string' ? uRec['source'] as string : 'uri';
-      record.protocol = typeof uRec['protocol'] === 'string' ? uRec['protocol'] as string : '';
-      record.name = typeof uRec['name'] === 'string' ? uRec['name'] as string : '';
-      record.server = typeof uRec['server'] === 'string' ? uRec['server'] as string : '';
-      record.port = typeof uRec['port'] === 'number' ? uRec['port'] as number : 0;
-      record.category = typeof uRec['category'] === 'string' ? uRec['category'] as string : UnusableCategory.INCOMPLETE;
-      record.excluded = uRec['excluded'] !== false;
-      const mArr = uRec['missing'];
-      if (Array.isArray(mArr)) {
-        for (const item of mArr as Object[]) {
-          if (typeof item === 'string') {
-            record.missing.push(item as string);
-          }
-        }
-      }
-      record.reason = typeof uRec['reason'] === 'string' ? uRec['reason'] as string : '';
-      record.detail = typeof uRec['detail'] === 'string' ? uRec['detail'] as string : '';
-      UnusableLedger.record(record);
-    }
-    const missingList: string[] = [];
-    const missArr = rec['missing'];
-    if (Array.isArray(missArr)) {
-      for (const item of missArr as Object[]) {
-        if (typeof item === 'string') {
-          missingList.push(item as string);
-        }
-      }
-    }
-    return UriNodeParser.error(
-      typeof rec['rawUri'] === 'string' ? rec['rawUri'] as string : uri.trim(),
-      typeof rec['protocol'] === 'string' ? rec['protocol'] as string : '',
-      typeof rec['reason'] === 'string' ? rec['reason'] as string : '',
-      missingList
-    );
+    return decodeNativeUriParseRecord(rec, uri, subscriptionId);
   }
   const raw = uri.trim();
   UriNodeParser.setSubscriptionId(subscriptionId);

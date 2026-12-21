@@ -15,8 +15,7 @@
  *    但 taskKeeping 依赖受限权限 `ohos.permission.KEEP_BACKGROUND_RUNNING_SYSTEM`
  *    （SDK `BackgroundTaskMode` 注释原文：非 PC/2-in-1 设备用 MODE_TASK_KEEPING 需先申请
  *    该 ACL 权限），未获 AGC 审批前拿不到。
- *    → **现行策略：优先 dataTransfer**（实况窗 LIVE_VIEW + 通知栏配额圆环 + 5 分钟进度心跳，
- *    与 0.7.5 外观一致）；仅在申请被拒时**回退** taskKeeping（两条卡、无圆环、不改进度）。
+ *    优先尝试 taskKeeping，失败时回退 dataTransfer。明确拒绝授权后本轮不再重复请求。
  *  - **dataTransfer 的固有风险（已由 SDK 枚举坐实）**：系统会因
  *    「DATA_TRANSFER 类型但传输速率过低」取消 / 暂停长时任务
  *    （ContinuousTaskCancelReason.SYSTEM_CANCEL_DATA_TRANSFER_LOW_SPEED = 4、
@@ -54,8 +53,7 @@ const WATCHDOG_RETRY_LIMIT: number = 3;
 /**
  * 长时任务开关（0.7.7.1 恢复）。
  *
- * true ：申请长时任务 —— **优先 dataTransfer**（实况窗，通知栏右侧带配额圆环，
- *        与 0.7.5 外观一致）；失败才回退 taskKeeping（两条卡、无圆环）。
+ * true ：优先尝试 taskKeeping，失败时回退 dataTransfer。
  * false：完全不申请，通知栏只留应用自有速率卡（0.7.7 的实验形态，已放弃）。
  */
 const CONTINUOUS_TASK_ENABLED: boolean = true;
@@ -115,8 +113,11 @@ export class UiGuardian {
   private static watchdogAttempts: number = 0;
   private static missingSince: number = 0;
   private static suspended: boolean = false;
-  /** dataTransfer 因低速率/无进度被取消后，下一次退避重挂优先尝试 taskKeeping（不可用再回退 dataTransfer）。 */
-  private static preferTaskKeepingOnce: boolean = false;
+  // 暂停期间任务仍属于原 UIAbility，即使已停止看门狗也要能按 ID 释放。
+  private static taskOwner: Context | null = null;
+  private static taskKeepingDenied: boolean = false;
+  // 低速取消后即便重新申请成功，也不能重置本次用户操作的自动重挂次数。
+  private static lowSpeedCancellations: number = 0;
 
   /**
    * **全工程唯一**的长时任务申请入口（唯一调用 startBackgroundRunning 的地方）。
@@ -153,6 +154,20 @@ export class UiGuardian {
         cancelled.detail = 'session ended before registration';
         return cancelled;
       }
+      if (UiGuardian.registered || UiGuardian.suspended) {
+        const current = new ContinuousTaskApplyResult();
+        current.ok = UiGuardian.registered;
+        current.kind = UiGuardian.currentKind;
+        current.notificationId = UiGuardian.lastNotificationId;
+        current.continuousTaskId = UiGuardian.lastContinuousTaskId;
+        current.detail = UiGuardian.suspended ? 'task suspended' : 'already registered';
+        return current;
+      }
+      if (!UiGuardian.backoffElapsed()) {
+        const deferred = new ContinuousTaskApplyResult();
+        deferred.detail = 'registration deferred by backoff';
+        return deferred;
+      }
       if (UiGuardian.missingSince > 0) {
         if (UiGuardian.watchdogAttempts >= WATCHDOG_RETRY_LIMIT) {
           const exhausted = new ContinuousTaskApplyResult();
@@ -162,7 +177,7 @@ export class UiGuardian {
         // Shared by page refresh and watchdog: neither path bypasses the same budget.
         UiGuardian.watchdogAttempts++;
       }
-      const result = await UiGuardian.applyContinuousTaskNow(context, generation);
+      const result = await UiGuardian.applyContinuousTaskNow(UiGuardian.watchdogContext ?? context, generation);
       if (!result.ok && generation === UiGuardian.generation && !UiGuardian.autoEngageSuppressed) {
         UiGuardian.earliestRearmAt = Math.max(UiGuardian.earliestRearmAt,
           Date.now() + WATCHDOG_INTERVAL_MS);
@@ -204,30 +219,13 @@ export class UiGuardian {
       return result;
     }
 
-    // ① 正常路径优先 taskKeeping（计算任务；真机实测 :vpn 回收权重 100，dataTransfer 为 500），
-    //    无 KEEP_BACKGROUND_RUNNING_SYSTEM 授权或设备不支持时再回落 dataTransfer（实况窗 LIVE_VIEW + 配额圆环）；
-    // ② 若刚因 dataTransfer 低速率/无进度被系统取消，退避后重挂优先尝试 taskKeeping
-    //    （具备授权的设备可彻底避开低速率限流），失败再回退 dataTransfer。
-    const tryTaskKeepingFirst: boolean = UiGuardian.preferTaskKeepingOnce;
-    UiGuardian.preferTaskKeepingOnce = false;
-    if (tryTaskKeepingFirst) {
-      const tk = await UiGuardian.tryStartTaskKeeping(context, generation, agent);
-      if (tk.ok || generation !== UiGuardian.generation) { return tk; }
-      const dt = await UiGuardian.tryStartDataTransfer(context, generation, agent);
-      if (dt.ok || generation !== UiGuardian.generation) { return dt; }
-      result.ok = false;
-      result.kind = ContinuousTaskKind.NONE;
-      result.detail = `both taskKeeping and dataTransfer failed: ${tk.detail} | ${dt.detail}`;
-      AppLogger.warn(TAG, `continuous task registration failed: ${result.detail}`);
-      return result;
+    if (UiGuardian.taskKeepingDenied) {
+      return await UiGuardian.tryStartDataTransfer(context, generation, agent);
     }
-
     const tk = await UiGuardian.tryStartTaskKeeping(context, generation, agent);
     if (tk.ok || generation !== UiGuardian.generation) { return tk; }
     const dt = await UiGuardian.tryStartDataTransfer(context, generation, agent);
     if (dt.ok || generation !== UiGuardian.generation) { return dt; }
-    result.ok = false;
-    result.kind = ContinuousTaskKind.NONE;
     result.detail = `both taskKeeping and dataTransfer failed: ${tk.detail} | ${dt.detail}`;
     AppLogger.warn(TAG, `continuous task registration failed: ${result.detail}`);
     return result;
@@ -279,6 +277,10 @@ export class UiGuardian {
       }
       return result;
     } catch (e) {
+      if (generation === UiGuardian.generation && (e as BusinessError).code === 201) {
+        UiGuardian.taskKeepingDenied = true;
+        AppLogger.info(TAG, 'taskKeeping permission denied (201), using dataTransfer for this session');
+      }
       result.ok = false;
       result.kind = ContinuousTaskKind.NONE;
       result.detail = AppLogger.errText(e);
@@ -289,14 +291,13 @@ export class UiGuardian {
   private static async acceptApplication(context: Context, generation: number,
     result: ContinuousTaskApplyResult): Promise<void> {
     if (generation !== UiGuardian.generation || UiGuardian.autoEngageSuppressed) {
-      try { await backgroundTaskManager.stopBackgroundRunning(context); } catch (e) {
-        AppLogger.warn(TAG, `stale task cleanup failed: ${AppLogger.errText(e)}`);
-      }
+      await UiGuardian.stopTask(context, result.continuousTaskId);
       result.ok = false;
       result.kind = ContinuousTaskKind.NONE;
       result.detail = 'session ended during registration';
       return;
     }
+    UiGuardian.taskOwner = context;
     UiGuardian.onApplied(result);
   }
 
@@ -313,7 +314,6 @@ export class UiGuardian {
     UiGuardian.missingSince = 0;
     UiGuardian.watchdogAttempts = 0;
     UiGuardian.suspended = false;
-    UiGuardian.preferTaskKeepingOnce = false;
     // 进度心跳按类型分叉：dataTransfer 接管通知 id 推实况窗；taskKeeping 不碰通知内容。
     TaskProgressUpdater.attach(result.notificationId, result.kind);
   }
@@ -367,9 +367,12 @@ export class UiGuardian {
 
   /** A process-local check, not an OS wakeup or a promise to restart a killed process. */
   static watchSession(context: Context, sessionCheck: () => Promise<boolean>): void {
+    if (UiGuardian.autoEngageSuppressed) { return; }
+    if (UiGuardian.taskOwner !== null && UiGuardian.taskOwner !== context) { return; }
+    if (UiGuardian.watchdogContext !== null && UiGuardian.watchdogContext !== context) { return; }
     UiGuardian.watchdogContext = context;
     UiGuardian.sessionCheck = sessionCheck;
-    if (UiGuardian.watchdogTimer >= 0 || UiGuardian.autoEngageSuppressed) { return; }
+    if (UiGuardian.watchdogTimer >= 0) { return; }
     UiGuardian.watchdogTimer = UnifiedScheduler.every((): void => {
       UiGuardian.checkBackgroundTask().catch((e: Error): void => {
         AppLogger.warn(TAG, `background task check failed: ${AppLogger.errText(e)}`);
@@ -392,7 +395,7 @@ export class UiGuardian {
 
   private static async checkBackgroundTask(): Promise<void> {
     if (!CONTINUOUS_TASK_ENABLED) { return; }
-    const context = UiGuardian.watchdogContext;
+    const context = UiGuardian.taskOwner ?? UiGuardian.watchdogContext;
     const check = UiGuardian.sessionCheck;
     if (context === null || check === null || UiGuardian.watchdogBusy || UiGuardian.engaging
       || UiGuardian.autoEngageSuppressed) { return; }
@@ -414,6 +417,8 @@ export class UiGuardian {
             : task.backgroundModes.includes(UiGuardian.currentKind));
         if (!ownsTask) { continue; }
         UiGuardian.lastContinuousTaskId = task.continuousTaskId;
+        UiGuardian.missingSince = 0;
+        UiGuardian.watchdogAttempts = 0;
         if (task.suspendState) {
           UiGuardian.suspended = true;
           UiGuardian.registered = false;
@@ -429,12 +434,21 @@ export class UiGuardian {
           && !TaskProgressUpdater.isActive() && UiGuardian.lastNotificationId >= 0) {
           TaskProgressUpdater.attach(UiGuardian.lastNotificationId, UiGuardian.currentKind);
         }
-        UiGuardian.missingSince = 0;
-        UiGuardian.watchdogAttempts = 0;
         return;
       }
-      // 暂停的任务不得当成普通缺失任务重新申请；等待系统确认恢复。
-      if (UiGuardian.suspended) { return; }
+      // 包含暂停任务的列表连续两轮都确认缺失，且没有取消原因。清除失效登记，
+      // 等待显式操作以免绕过用户删除通知。查询异常不计入缺失。
+      if (UiGuardian.suspended) {
+        if (UiGuardian.missingSince === 0) {
+          UiGuardian.missingSince = Date.now();
+        } else if (Date.now() - UiGuardian.missingSince >= WATCHDOG_INTERVAL_MS) {
+          UiGuardian.noteReleased();
+          UiGuardian.autoEngageSuppressed = true;
+          UiGuardian.suppressReason = 'suspended task missing without cancel reason';
+          AppLogger.warn(TAG, UiGuardian.suppressReason);
+        }
+        return;
+      }
       UiGuardian.registered = false;
       TaskProgressUpdater.detach();
       if (generation !== UiGuardian.generation || UiGuardian.autoEngageSuppressed) { return; }
@@ -453,50 +467,9 @@ export class UiGuardian {
     }
   }
 
-  /**
-   * 长时任务被取消后的**自动**重挂入口（按取消原因分类决定）。
-   *
-   * 合规（官方《Background Tasks Kit 接入规范》）：
-   *  - 用户主动停止（删通知）/ 系统判定不合理使用 → 抑制态，直接不重挂；
-   *  - 一般性系统取消 → 允许重挂，但必须先过退避窗口（默认 30s），不得"立即"申请。
-   *
-   * @param shouldRearm 调用方给出的"会话是否仍存活"结论（用户意图仍是"连接"）。
-   *        UiGuardian 不做跨模块意图查询 —— 由调用方判定后传入（QuickToggleAbility
-   *        用 ConnectionOrchestrator.authorityState().desiredConnected）。
-   * 返回 true = 重挂成功；false = 未挂（会话已断 / 被抑制 / 退避未到 / 申请失败）。
-   */
+  /** 看门狗和页面共用同一套暂停、退避及次数检查。 */
   static async rearm(context: Context, shouldRearm: boolean): Promise<boolean> {
-    if (UiGuardian.registered || UiGuardian.engaging) {
-      return UiGuardian.registered;
-    }
-    if (!shouldRearm) {
-      AppLogger.info(TAG,
-        'guardian rearm skipped: session is no longer alive (user intent is not "connected")');
-      return false;
-    }
-    if (UiGuardian.autoEngageSuppressed) {
-      AppLogger.info(TAG,
-        `guardian rearm skipped: suppressed (${UiGuardian.suppressReason}); explicit user action required`);
-      return false;
-    }
-    if (!UiGuardian.backoffElapsed()) {
-      return false;
-    }
-    UiGuardian.engaging = true;
-    try {
-      const result: ContinuousTaskApplyResult = await UiGuardian.applyContinuousTask(context);
-      if (!result.ok) {
-        AppLogger.warn(TAG, `guardian rearm failed: ${result.detail}`);
-        return false;
-      }
-      AppLogger.info(TAG, `guardian re-armed (type=${result.kind})`);
-      return true;
-    } catch (e) {
-      AppLogger.warn(TAG, `guardian rearm threw: ${AppLogger.errText(e)}`);
-      return false;
-    } finally {
-      UiGuardian.engaging = false;
-    }
+    return shouldRearm && await UiGuardian.engage(context);
   }
 
   /** 退避门禁：一般性系统取消后必须等够时间才允许再次申请（规范：不得"立即"）。 */
@@ -516,14 +489,14 @@ export class UiGuardian {
    * 按 reason 分类结论处理（分类逻辑见 BackgroundTaskWatch.classifyCancelReason）：
    *  - 用户主动停止（USER_CANCEL / USER_CANCEL_REMOVE_NOTIFICATION）
    *    → 置抑制态：不得自动重挂，只有显式用户操作才能解除；
-   *  - 系统判定不合理使用（SYSTEM_CANCEL_DATA_TRANSFER_LOW_SPEED /
-   *    SYSTEM_CANCEL_USE_ILLEGALLY 等）→ 同样置抑制态（并记日志说明原因）；
+   *  - 系统判定不合理使用或低速取消次数超限 → 同样置抑制态；
    *  - 一般性系统取消（SYSTEM_CANCEL 等）→ **不**置抑制态，但记录"最早可重挂
    *    时间戳"（退避窗口），避免"立即"再次申请。
    */
   static noteExternalCancel(verdict: ContinuousTaskVerdict): void {
     // 先记录"此前是否持有登记"再清账：监听者据此判断这次事件与本进程是否相关。
-    verdict.hadRegistration = UiGuardian.registered;
+    verdict.hadRegistration = UiGuardian.taskOwner !== null;
+    UiGuardian.taskOwner = null;
     UiGuardian.generation++;
     if (UiGuardian.registered) {
       AppLogger.warn(TAG, 'guardian registration cleared by external cancel');
@@ -536,7 +509,12 @@ export class UiGuardian {
     UiGuardian.suspended = false;
     TaskProgressUpdater.detach();
 
-    if (verdict.requireUserAction) {
+    if (verdict.lowSpeed && ++UiGuardian.lowSpeedCancellations > WATCHDOG_RETRY_LIMIT) {
+      verdict.requireUserAction = true;
+      verdict.allowAutoRearm = false;
+      verdict.summary = 'low-speed rearm limit reached';
+    }
+    if (verdict.requireUserAction || UiGuardian.autoEngageSuppressed) {
       UiGuardian.stopWatchdog();
       UiGuardian.autoEngageSuppressed = true;
       UiGuardian.suppressReason = `${verdict.category}/${verdict.summary}`;
@@ -551,9 +529,6 @@ export class UiGuardian {
       // 系统取消事件已经确认任务缺失，下一次自检只需等同一轮退避。
       UiGuardian.missingSince = Date.now();
       UiGuardian.earliestRearmAt = Date.now() + verdict.backoffMs;
-      if (verdict.preferFallbackMode === true) {
-        UiGuardian.preferTaskKeepingOnce = true;
-      }
       AppLogger.info(TAG,
         `guardian auto re-arm allowed after backoff: category=${verdict.category} reason=${verdict.reasonCode} `
         + `backoff=${verdict.backoffMs}ms earliestRearmAt=${UiGuardian.earliestRearmAt}`);
@@ -576,6 +551,7 @@ export class UiGuardian {
    * 恢复时（suspendState=false）任务仍然存在，只需恢复记账。
    */
   static noteExternalSuspend(verdict: ContinuousTaskVerdict, suspended: boolean): void {
+    UiGuardian.missingSince = 0;
     UiGuardian.suspended = suspended;
     if (suspended) {
       UiGuardian.generation++;
@@ -600,30 +576,56 @@ export class UiGuardian {
     AppLogger.info(TAG, `guardian resumed: type=${UiGuardian.currentKind} (accounting restored)`);
   }
 
-  /** 断开/失败后调用：释放连续任务（幂等）。stopBackgroundRunning 必须 UIAbility 上下文。 */
-  static async release(context: Context): Promise<void> {
-    const hadTask = UiGuardian.registered || UiGuardian.engaging;
-    UiGuardian.noteReleased();
-    // Serialized behind pending starts: a late platform reply cannot revive a disconnected session.
-    const operation = UiGuardian.taskWrites.then(async (): Promise<void> => {
-      if (!hadTask) { return; }
-      try {
-        await backgroundTaskManager.stopBackgroundRunning(context);
-        AppLogger.info(TAG, 'guardian released');
-      } catch (e) {
-        const err = e as BusinessError;
-        AppLogger.warn(TAG, `guardian release failed (code=${err.code} ${err.message})`);
+  /** 宿主销毁只撤销自己的守护，不能影响另一个 UIAbility 持有的任务。 */
+  static async releaseIfOwned(context: Context): Promise<void> {
+    if ((UiGuardian.taskOwner ?? UiGuardian.watchdogContext) === context) {
+      await UiGuardian.release();
+    }
+  }
+
+  private static async stopTask(owner: Context, id: number): Promise<void> {
+    try {
+      if (id >= 0) {
+        await backgroundTaskManager.stopBackgroundRunning(owner, id);
+      } else {
+        await backgroundTaskManager.stopBackgroundRunning(owner);
       }
+    } catch (e) {
+      AppLogger.warn(TAG, `guardian release failed id=${id}: ${AppLogger.errText(e)}`);
+      // 停止请求可能已在系统端生效。仅当原任务仍存在时按 ID 补一次，绝不扩大到其它任务。
+      if (id < 0) { return; }
+      try {
+        const tasks = await backgroundTaskManager.getAllContinuousTasks(owner, true);
+        for (const task of tasks) {
+          if (task.continuousTaskId === id) {
+            await backgroundTaskManager.stopBackgroundRunning(owner, id);
+            break;
+          }
+        }
+      } catch (retryError) {
+        AppLogger.warn(TAG, `guardian release unconfirmed id=${id}: ${AppLogger.errText(retryError)}`);
+      }
+    }
+  }
+
+  /** 会话断开时用申请方上下文注销。迟到的申请由 acceptApplication 在同一队列内回收。 */
+  static async release(): Promise<void> {
+    const owner = UiGuardian.taskOwner;
+    const id = UiGuardian.lastContinuousTaskId;
+    UiGuardian.noteReleased();
+    const operation = UiGuardian.taskWrites.then(async (): Promise<void> => {
+      if (owner !== null) { await UiGuardian.stopTask(owner, id); }
     });
     UiGuardian.taskWrites = operation.then((): void => {}, (): void => {});
     await operation;
   }
 
-  /**
-   * 释放路径的记账清理（真正的 stopBackgroundRunning 由持有该 UIAbility 上下文的
-   * 调用方执行）。QuickToggleAbility 在 onDestroy / releaseGuardian 里调用。
-   */
-  static noteReleased(): void {
+  static hasTask(): boolean {
+    return UiGuardian.taskOwner !== null;
+  }
+
+  private static noteReleased(): void {
+    UiGuardian.taskOwner = null;
     UiGuardian.generation++;
     UiGuardian.stopWatchdog();
     UiGuardian.suspended = false;
@@ -635,7 +637,7 @@ export class UiGuardian {
     UiGuardian.retireCurrentTask();
     UiGuardian.lastContinuousTaskId = -1;
     UiGuardian.earliestRearmAt = 0;
-    UiGuardian.preferTaskKeepingOnce = false;
+    UiGuardian.taskKeepingDenied = false;
     TaskProgressUpdater.detach();
   }
 
@@ -675,7 +677,8 @@ export class UiGuardian {
     UiGuardian.earliestRearmAt = 0;
     UiGuardian.missingSince = 0;
     UiGuardian.watchdogAttempts = 0;
-    UiGuardian.preferTaskKeepingOnce = false;
+    UiGuardian.taskKeepingDenied = false;
+    UiGuardian.lowSpeedCancellations = 0;
   }
 
   static isAutoEngageSuppressed(): boolean {

@@ -54,8 +54,8 @@ export class BackgroundLatencyService {
 
   /** Flat lists may span profiles. Every subset uses its own actual core context. */
   static async testNodes(context: Context, profileId: string, names: string[],
-    onReady: (() => void) | null = null, source: string = 'manual'): Promise<LatencyProgress | null> {
-    return BackgroundLatencyService.execute(context, profileId, onReady, '', names, source);
+    onReady: (() => void) | null = null, source: string = 'manual', groupName: string = ''): Promise<LatencyProgress | null> {
+    return BackgroundLatencyService.execute(context, profileId, onReady, groupName, names, source);
   }
   /**
    * 冷启动静默测速 —— **已按 FlClash 撤销**。
@@ -245,7 +245,7 @@ export class BackgroundLatencyService {
       if (names !== null) {
         const seen: Set<string> = new Set<string>();
         for (const name of names) {
-          const target = ProxyPanelMembers.delayTarget(model, name, '', url, '', groups);
+          const target = ProxyPanelMembers.delayTarget(model, name, groupName, url, '', groups);
           if (target === null) { plan.skipped++; continue; }
           if (seen.has(target.key())) { continue; }
           seen.add(target.key()); plan.targets.push(target); plan.names.push(target.name);

@@ -106,6 +106,13 @@ export class YamlNodeError extends Error {
   }
 }
 
+export class YamlParseAllResult {
+  totalGroups: number = 0;
+  proxies: MergedProxy[] = [];
+  skippedCount: number = 0;
+  skippedTypes: string = '';
+}
+
 export interface YamlMergerNativeBackend {
   yamlSequenceItemNames(yaml: string, section: string): string;
   yamlExtractSection(yaml: string, sectionName: string): string;
@@ -114,8 +121,11 @@ export interface YamlMergerNativeBackend {
   yamlRemoveSection(yaml: string, sectionName: string): string;
   yamlProxyItemGroups(yaml: string): string;
   yamlParseProxyItem(itemLinesJson: string): string;
+  yamlParseAllProxiesAsync?(yaml: string): Promise<string>;
   yamlToYaml(proxiesJson: string): string;
+  yamlToYamlAsync?(proxiesJson: string): Promise<string>;
   yamlMerge(yamlsJson: string, sourceName: string, previousYaml: string): string;
+  yamlMergeAsync?(yamlsJson: string, sourceName: string, previousYaml: string): Promise<string>;
 }
 
 function mergedProxyFromRecord(rec: Record<string, Object>): MergedProxy {
@@ -3145,16 +3155,109 @@ export class YamlMerger {
     return parts.join('|');
   }
 
+  /**
+   * 异步整表解析 `proxies:` 段：在 Rust 后台工作线程一次完成分组、锚点展开与逐条解析，
+   * 不跨越线程依赖 LAST_ANCHORS，也消除逐条跨 N-API 阻塞 UI 线程。
+   */
+  static async parseAllProxiesAsync(yaml: string): Promise<YamlParseAllResult> {
+    if (YamlMerger.nativeBackend !== null && YamlMerger.nativeBackend.yamlParseAllProxiesAsync !== undefined) {
+      const raw = await YamlMerger.nativeBackend.yamlParseAllProxiesAsync(yaml);
+      const env = YamlMerger.nativeResponse(raw, 'YAML 解析失败');
+      const out = new YamlParseAllResult();
+      const resObj = env['result'] as Record<string, Object>;
+      if (resObj !== null && resObj !== undefined && typeof resObj === 'object') {
+        out.totalGroups = typeof resObj['totalGroups'] === 'number' ? resObj['totalGroups'] as number : 0;
+        out.proxies = YamlMerger.proxiesFromRecord(resObj);
+        const statsObj = resObj['stats'];
+        if (statsObj !== null && statsObj !== undefined && typeof statsObj === 'object') {
+          const sRec = statsObj as Record<string, Object>;
+          out.skippedCount = typeof sRec['skippedUnsupported'] === 'number' ? sRec['skippedUnsupported'] as number : 0;
+          const typesObj = sRec['skippedTypes'];
+          if (typesObj !== null && typesObj !== undefined && typeof typesObj === 'object') {
+            out.skippedTypes = Object.keys(typesObj as Record<string, Object>).join(',');
+          }
+          YamlMerger.lastSkippedCount = out.skippedCount;
+          YamlMerger.lastSkippedTypes = out.skippedTypes;
+        }
+      }
+      return out;
+    }
+    YamlMerger.resetSkipStats();
+    return YamlMerger.parseAllProxies(yaml);
+  }
+
+  /** 分组一次后立即解析，避免重复扫描或丢失本次 YAML 的锚点。由调用方重置跳过统计。 */
+  static parseAllProxies(yaml: string): YamlParseAllResult {
+    const groups = YamlMerger.proxyItemGroups(yaml);
+    const out = new YamlParseAllResult();
+    out.totalGroups = groups.length;
+    for (const itemLines of groups) {
+      let merged: MergedProxy | null = null;
+      try {
+        merged = YamlMerger.parseProxyItem(itemLines);
+      } catch (e) {
+        if (e instanceof YamlNodeError) {
+          continue;
+        }
+        if (e instanceof YamlMergeError) {
+          throw e;
+        }
+        continue;
+      }
+      if (merged !== null) {
+        out.proxies.push(merged);
+      }
+    }
+    out.skippedCount = YamlMerger.lastSkippedCount;
+    out.skippedTypes = YamlMerger.lastSkippedTypes;
+    return out;
+  }
+
+  private static nativeResponse(raw: string, fallback: string): Record<string, Object> {
+    const env = JSON.parse(raw) as Record<string, Object>;
+    if (env['ok'] !== true) {
+      throw new YamlMergeError(typeof env['message'] === 'string' ? env['message'] as string : fallback);
+    }
+    return env;
+  }
+
+  private static proxiesFromRecord(result: Record<string, Object>): MergedProxy[] {
+    const proxies = result['proxies'];
+    const out: MergedProxy[] = [];
+    if (Array.isArray(proxies)) {
+      for (const item of proxies as Object[]) {
+        if (item !== null && item !== undefined && typeof item === 'object') {
+          out.push(mergedProxyFromRecord(item as Record<string, Object>));
+        }
+      }
+    }
+    return out;
+  }
+
+  private static mergedProxies(raw: string): MergedProxy[] {
+    const env = YamlMerger.nativeResponse(raw, '合并失败');
+    return YamlMerger.proxiesFromRecord(env['result'] as Record<string, Object>);
+  }
+
+  private static serializedYaml(raw: string): string {
+    const env = YamlMerger.nativeResponse(raw, 'YAML 序列化失败');
+    return typeof env['yaml'] === 'string' ? env['yaml'] as string : 'proxies:\n';
+  }
+
+  /** 异步将结构化节点安全序列化为 Clash YAML，大列表移出 UI 线程。 */
+  static async toYamlAsync(proxies: MergedProxy[]): Promise<string> {
+    if (YamlMerger.nativeBackend !== null && YamlMerger.nativeBackend.yamlToYamlAsync !== undefined) {
+      const raw = await YamlMerger.nativeBackend.yamlToYamlAsync(JSON.stringify(proxies));
+      return YamlMerger.serializedYaml(raw);
+    }
+    return YamlMerger.toYaml(proxies);
+  }
+
   /** 将结构化节点安全序列化为可回读的 Clash YAML，绝不拼接原始 YAML。 */
   static toYaml(proxies: MergedProxy[]): string {
     if (YamlMerger.nativeBackend !== null) {
       const raw = YamlMerger.nativeBackend.yamlToYaml(JSON.stringify(proxies));
-      const env = JSON.parse(raw) as Record<string, Object>;
-      if (env['ok'] !== true) {
-        const msg = typeof env['message'] === 'string' ? env['message'] as string : 'YAML 序列化失败';
-        throw new YamlMergeError(msg);
-      }
-      return typeof env['yaml'] === 'string' ? env['yaml'] as string : 'proxies:\n';
+      return YamlMerger.serializedYaml(raw);
     }
     const lines: string[] = ['proxies:'];
     for (const p of proxies) {
@@ -3333,6 +3436,15 @@ export class YamlMerger {
     return candidate;
   }
 
+  /** 异步合并多个订阅 YAML：将合并计算移出 UI 线程。 */
+  static async mergeAsync(yamls: string[], sourceName: string, previousYaml: string): Promise<MergedProxy[]> {
+    if (YamlMerger.nativeBackend !== null && YamlMerger.nativeBackend.yamlMergeAsync !== undefined) {
+      const raw = await YamlMerger.nativeBackend.yamlMergeAsync(JSON.stringify(yamls), sourceName, previousYaml);
+      return YamlMerger.mergedProxies(raw);
+    }
+    return YamlMerger.merge(yamls, sourceName, previousYaml);
+  }
+
   /**
    * 合并多个订阅 YAML（对齐 mergeYamlConfigs 主流程）：
    * 跨订阅按内容指纹去重 → previousYaml 同内容节点保留名称 → 其余唯一名分配。
@@ -3340,22 +3452,7 @@ export class YamlMerger {
   static merge(yamls: string[], sourceName: string, previousYaml: string): MergedProxy[] {
     if (YamlMerger.nativeBackend !== null) {
       const raw = YamlMerger.nativeBackend.yamlMerge(JSON.stringify(yamls), sourceName, previousYaml);
-      const env = JSON.parse(raw) as Record<string, Object>;
-      if (env['ok'] !== true) {
-        const msg = typeof env['message'] === 'string' ? env['message'] as string : '合并失败';
-        throw new YamlMergeError(msg);
-      }
-      const resObj = env['result'] as Record<string, Object>;
-      const proxiesArr = resObj['proxies'];
-      const out: MergedProxy[] = [];
-      if (Array.isArray(proxiesArr)) {
-        for (const item of proxiesArr as Object[]) {
-          if (item !== null && item !== undefined && typeof item === 'object') {
-            out.push(mergedProxyFromRecord(item as Record<string, Object>));
-          }
-        }
-      }
-      return out;
+      return YamlMerger.mergedProxies(raw);
     }
     if (yamls.length > MergeLimits.MAX_MERGE_SOURCES) {
       throw new YamlMergeError('订阅来源数量超过上限 (1000)');

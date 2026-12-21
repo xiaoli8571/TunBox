@@ -6,6 +6,7 @@
  * 不刷新订阅、不访问公网，也不做秒级轮询。
  */
 import { formBindingData, formProvider } from '@kit.FormKit';
+import { ScreenStateWatch } from './ScreenStateWatch';
 import { UnifiedScheduler } from './UnifiedScheduler';
 import { preferences } from '@kit.ArkData';
 import { ConnectionOrchestrator, ConnState } from './ConnectionOrchestrator';
@@ -22,8 +23,7 @@ const FORM_IDS_KEY = 'form_ids';
 const FORM_RECORDS_KEY = 'form_records';
 export const TOGGLE_FORM_NAME = 'TunBoxToggleCard';
 export const INFO_FORM_NAME = 'TunBoxInfoCard';
-const INFO_REFRESH_INTERVAL_MS = 3000;
-/** 权威对账间隔：内核崩溃/心跳超时后最长 3s 内卡片即变为已断开 */
+/** 亮屏时，状态对账和信息卡指标共用一次校准、发布。 */
 const RECONCILE_INTERVAL_MS = 3000;
 
 class FormRecord {
@@ -61,11 +61,6 @@ export class FormStateSync {
   private static idMutationTail: Promise<void> = Promise.resolve();
   /** 状态发布串行化，避免较早的异步广播晚于新状态落地。 */
   private static publishTail: Promise<void> = Promise.resolve();
-  /** 仅有信息卡片登记时运行的低频指标刷新器。 */
-  private static infoRefreshTimer: number = -1;
-  private static infoRefreshContext: Context | null = null;
-  /** 防止一次指标刷新超过 5s 后与下一轮重叠，避免重复请求和内存峰值。 */
-  private static infoRefreshRunning: boolean = false;
   /** 权威对账定时器：卡片进程存活期间持续把真实状态纠偏回全部卡片。 */
   private static reconcileTimer: number = -1;
   private static reconcileContext: Context | null = null;
@@ -118,8 +113,12 @@ export class FormStateSync {
     if (orchestrator.state === ConnState.RECOVERING) {
       return FormStateSync.recovering('');
     }
-    // 心跳新鲜或存活标记存在 = 内核确实在跑（与持久化意图一致地报已连接）。
+    // 同步首帧也要尊重扩展的负面证据，随后由 calibrate 复核意图和控制接口。
     if (orchestrator.state === ConnState.CONNECTED || orchestrator.isTunnelAlive()) {
+      const status = orchestrator.extensionStatus();
+      if (status.ok && !status.coreAlive) {
+        return status.phase === 'recovering' ? FormStateSync.recovering('') : FormStateSync.disconnected();
+      }
       return FormStateSync.connected('');
     }
     if (orchestrator.lastError.length > 0) {
@@ -159,6 +158,9 @@ export class FormStateSync {
       }
       // 权威判定：持久化意图 ∧ 内核存活证据。内核退出/心跳超时 → 立即已断开。
       const authority = await orchestrator.authorityState();
+      if (authority.recovering) {
+        return FormStateSync.recovering(nodeName);
+      }
       if (authority.connected) {
         return FormStateSync.connected(nodeName);
       }
@@ -189,7 +191,7 @@ export class FormStateSync {
   static async reconcile(context: Context): Promise<FormStateSnapshot> {
     const snapshot = await FormStateSync.calibrate(context);
     await FormStateSync.publish(context, snapshot);
-    if (snapshot.stateCode !== FormStateCode.CONNECTED) {
+    if (snapshot.stateCode !== FormStateCode.CONNECTED && snapshot.stateCode !== FormStateCode.RECOVERING) {
       // 隧道已不可用：撤销常驻通知，避免"卡片已断开但通知还挂着"。
       TunBoxNotifier.cancel().catch((): void => {
       });
@@ -216,7 +218,6 @@ export class FormStateSync {
         records.push(record);
       }
       await FormStateSync.writeFormRecords(context, records);
-      FormStateSync.reconcileInfoRefresh(context, records);
     });
   }
 
@@ -344,114 +345,58 @@ export class FormStateSync {
         }
       }
       await FormStateSync.writeFormRecords(context, kept);
-      FormStateSync.reconcileInfoRefresh(context, kept);
+      if (kept.length === 0) { FormStateSync.stopReconcile(); }
     });
   }
 
-  /** Ability 销毁时停止刷新，避免后台残留定时器。 */
-  static stopInfoRefresh(): void {
-    if (FormStateSync.infoRefreshTimer >= 0) {
-      UnifiedScheduler.clear(FormStateSync.infoRefreshTimer);
-      FormStateSync.infoRefreshTimer = -1;
+  // 普通应用不能依赖可见性回调。熄屏时停掉周期刷新，状态变化的主动推送仍然执行。
+  private static onScreenChanged(screenOn: boolean): void {
+    if (FormStateSync.reconcileContext === null) { return; }
+    if (screenOn) {
+      FormStateSync.runReconcile();
+      FormStateSync.scheduleReconcile();
+    } else {
+      FormStateSync.clearReconcileTimer();
     }
-    FormStateSync.infoRefreshContext = null;
-    FormStateSync.infoRefreshRunning = false;
-    FormStateSync.stopReconcile();
   }
 
-  /**
-   * 启动权威对账定时器（卡片进程保活期间的有效纠偏通道）。
-   * 卡片路径连接后 QuickToggleAbility 自毁，UI 侧监控随之消失；只要
-   * EntryFormAbility 进程仍在，本定时器就按 3s 周期重算权威状态 —— 内核退出 /
-   * 心跳超时后立即把卡片与通知更新为已断开（修复"卡片仍显示已连接"）。
-   */
   static startReconcile(context: Context): void {
     FormStateSync.reconcileContext = context;
-    if (FormStateSync.reconcileTimer >= 0) {
-      return;
-    }
-    FormStateSync.reconcileTimer = UnifiedScheduler.every((): void => {
-      const active = FormStateSync.reconcileContext;
-      if (active === null || FormStateSync.reconcileRunning) {
-        return;
-      }
-      FormStateSync.reconcileRunning = true;
-      FormStateSync.reconcile(active).catch((error: Error): void => {
-        AppLogger.warn(TAG, `reconcile failed: ${error.message}`);
-      }).finally((): void => {
-        FormStateSync.reconcileRunning = false;
-      });
-    }, RECONCILE_INTERVAL_MS);
+    ScreenStateWatch.addListener(FormStateSync.onScreenChanged);
+    FormStateSync.scheduleReconcile();
   }
 
-  static stopReconcile(): void {
+  private static scheduleReconcile(): void {
+    if (FormStateSync.reconcileTimer >= 0 || !ScreenStateWatch.isScreenOn()) { return; }
+    FormStateSync.reconcileTimer = UnifiedScheduler.every(FormStateSync.runReconcile, RECONCILE_INTERVAL_MS);
+  }
+
+  private static runReconcile(): void {
+    const active = FormStateSync.reconcileContext;
+    if (active === null || FormStateSync.reconcileRunning || !ScreenStateWatch.isScreenOn()) { return; }
+    FormStateSync.reconcileRunning = true;
+    FormStateSync.reconcile(active).catch((error: Error): void => {
+      AppLogger.warn(TAG, `reconcile failed: ${error.message}`);
+    }).finally((): void => {
+      FormStateSync.reconcileRunning = false;
+    });
+  }
+
+  private static clearReconcileTimer(): void {
     if (FormStateSync.reconcileTimer >= 0) {
       UnifiedScheduler.clear(FormStateSync.reconcileTimer);
       FormStateSync.reconcileTimer = -1;
     }
+  }
+
+  static stopReconcile(): void {
+    FormStateSync.clearReconcileTimer();
     FormStateSync.reconcileContext = null;
-    FormStateSync.reconcileRunning = false;
+    ScreenStateWatch.removeListener(FormStateSync.onScreenChanged);
   }
 
   static isReconcileRunning(): boolean {
     return FormStateSync.reconcileTimer >= 0;
-  }
-
-  private static reconcileInfoRefresh(context: Context, records: FormRecord[]): void {
-    let hasInfoForm = false;
-    for (const record of records) {
-      if (record.formName === INFO_FORM_NAME) {
-        hasInfoForm = true;
-        break;
-      }
-    }
-    if (!hasInfoForm) {
-      FormStateSync.stopInfoRefresh();
-      return;
-    }
-    FormStateSync.infoRefreshContext = context;
-    if (FormStateSync.infoRefreshTimer >= 0) {
-      return;
-    }
-    FormStateSync.infoRefreshTimer = UnifiedScheduler.every((): void => {
-      const activeContext = FormStateSync.infoRefreshContext;
-      if (activeContext === null || FormStateSync.infoRefreshRunning) {
-        return;
-      }
-      FormStateSync.infoRefreshRunning = true;
-      FormStateSync.refreshInfoForms(activeContext).catch((error: Error): void => {
-        AppLogger.warn(TAG, `info refresh failed: ${error.message}`);
-      }).finally((): void => {
-        FormStateSync.infoRefreshRunning = false;
-      });
-    }, INFO_REFRESH_INTERVAL_MS);
-  }
-
-  private static async refreshInfoForms(context: Context): Promise<void> {
-    const records = await FormStateSync.readFormRecords(context);
-    const infoRecords: FormRecord[] = [];
-    for (const record of records) {
-      if (record.formName === INFO_FORM_NAME) {
-        infoRecords.push(record);
-      }
-    }
-    if (infoRecords.length === 0) {
-      FormStateSync.stopInfoRefresh();
-      return;
-    }
-    const calibrated = await FormStateSync.calibrate(context);
-    const payload = await FormStateSync.withInfoMetrics(context, calibrated);
-    const invalidIds: string[] = [];
-    for (const record of infoRecords) {
-      try {
-        await FormStateSync.updateOne(record.formId, payload);
-      } catch (error) {
-        invalidIds.push(record.formId);
-      }
-    }
-    if (invalidIds.length > 0) {
-      await FormStateSync.removeFormIds(context, invalidIds);
-    }
   }
 
   private static async formNameForId(context: Context, formId: string): Promise<string> {

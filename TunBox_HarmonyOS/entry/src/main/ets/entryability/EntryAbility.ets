@@ -143,6 +143,9 @@ export default class EntryAbility extends UIAbility {
    * 只有磁盘上的用户意图 + 跨进程心跳租约还在 —— 自愈判定正是基于这两者。
    */
   onForeground(): void {
+    // 界面组件据此停/启前台专用的周期刷新（启动按钮动画、数据页 1s 刷新）
+    const wasBackground = AppStorage.get<boolean>('tb_app_foreground') === false;
+    AppStorage.setOrCreate('tb_app_foreground', true);
     this.applyMotionFloorByScreenSize();
     const win = AppStorage.get<window.Window>('main_window');
     if (win !== undefined) {
@@ -153,14 +156,17 @@ export default class EntryAbility extends UIAbility {
       });
     }
     this.publishPendingWant();
+    // 卡片先启动时本实例还没收到过 onBackground，也要恢复前台采样。
+    if (wasBackground || this.hasBeenBackground) {
+      ConnectionOrchestrator.instance().setAppBackground(false);
+      TaskProgressUpdater.setBackground(false);
+      TrafficStatsStore.setAppBackground(false);
+    }
     if (!this.hasBeenBackground) {
       // 冷启动首次 onForeground 由 onCreate 错峰编排自愈与订阅检查，避免首帧前抢载重模块。
       return;
     }
     this.hasBeenBackground = false;
-    ConnectionOrchestrator.instance().setAppBackground(false);
-    TaskProgressUpdater.setBackground(false);
-    TrafficStatsStore.setAppBackground(false);
     // 订阅自动刷新的前台兜底（双轨触发之二，5 分钟节流）：
     // WorkScheduler 实际触发时机受系统调度影响，回前台立刻补一次过期检查。
     SubscriptionUpdateScheduler.instance().onForeground(this.context);
@@ -184,6 +190,7 @@ export default class EntryAbility extends UIAbility {
 
   onBackground(): void {
     this.hasBeenBackground = true;
+    AppStorage.setOrCreate('tb_app_foreground', false);
     ConnectionOrchestrator.instance().setAppBackground(true);
     TaskProgressUpdater.setBackground(true);
     PersistentLogStore.flush();
@@ -242,7 +249,7 @@ export default class EntryAbility extends UIAbility {
     if (authority.connected) {
       await UiGuardian.engage(this.context, async (): Promise<boolean> => {
         const current = await ConnectionOrchestrator.instance().authorityState();
-        return current.connected && current.desiredConnected;
+        return (current.connected || current.recovering) && current.desiredConnected;
       });
     }
   }

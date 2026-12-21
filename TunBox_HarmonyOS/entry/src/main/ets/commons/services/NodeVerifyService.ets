@@ -10,7 +10,7 @@
  *     让列表行上的延迟徽标与底部验真条完全一致；通道级异常绝不写入节点失败结论；
  *  4. 提供「试下一个」候选挑选策略（纯函数，可直接单测）。
  */
-import { http } from '@kit.NetworkKit';
+import { connection, http } from '@kit.NetworkKit';
 import { AppLogger } from '../utils/AppLogger';
 import { ConnState, ConnectionOrchestrator } from './ConnectionOrchestrator';
 import { ClashApiService } from './ClashApiService';
@@ -32,6 +32,10 @@ import { ProxyPanelMembers } from '../tunbox/ProxyPanelMembers';
 const TAG = 'NodeVerifyService';
 const VERIFY_PROBE_TIMEOUT_MS: number = 5000;
 const VERIFY_HTTP_TIMEOUT_MS: number = 10500;
+/** 短时间重复点选同一节点的结果复用窗口：可用 60s / 失败 15s / 通道异常 0s（不缓存）。 */
+export const VERIFY_CACHE_OK_TTL_MS: number = 60000;
+export const VERIFY_CACHE_FAIL_TTL_MS: number = 15000;
+const VERIFY_CACHE_MAX_ENTRIES: number = 128;
 
 export class NodeVerifyStatus {
   static readonly IDLE: string = 'idle';
@@ -56,6 +60,39 @@ export class NodeVerifyResult {
   reasonText: string = '';
   locationText: string = '';
   cancelled: boolean = false;
+  fromCache: boolean = false;
+  verifiedAt: number = 0;
+
+  clone(asCached: boolean = false): NodeVerifyResult {
+    const out = new NodeVerifyResult();
+    out.status = this.status;
+    out.nodeName = this.nodeName;
+    out.targetName = this.targetName;
+    out.delayMs = this.delayMs;
+    out.direct = this.direct;
+    out.ip = this.ip;
+    out.country = this.country;
+    out.countryCode = this.countryCode;
+    out.city = this.city;
+    out.errorKind = this.errorKind;
+    out.httpStatus = this.httpStatus;
+    out.reasonText = this.reasonText;
+    out.locationText = this.locationText;
+    out.cancelled = false;
+    out.fromCache = asCached;
+    out.verifiedAt = this.verifiedAt;
+    return out;
+  }
+}
+
+class VerifyCacheEntry {
+  readonly result: NodeVerifyResult;
+  readonly expiresAt: number;
+
+  constructor(result: NodeVerifyResult, expiresAt: number) {
+    this.result = result;
+    this.expiresAt = expiresAt;
+  }
 }
 
 class VerifyRequestReply {
@@ -67,9 +104,101 @@ export class NodeVerifyService {
   private static activeSeq: number = 0;
   private static running: boolean = false;
   private static activeReq: http.HttpRequest | null = null;
+  private static cache: Map<string, VerifyCacheEntry> = new Map<string, VerifyCacheEntry>();
 
   static isRunning(): boolean {
     return NodeVerifyService.running;
+  }
+
+  /** 清空验真缓存（单测或环境强重置用）。 */
+  static clearCache(): void {
+    NodeVerifyService.cache.clear();
+  }
+
+  /** 按结果类别返回缓存 TTL（可用 60s / 明确失败 15s / 通道异常 0s）。 */
+  static cacheTtlFor(status: string): number {
+    if (status === NodeVerifyStatus.OK) {
+      return VERIFY_CACHE_OK_TTL_MS;
+    }
+    if (status === NodeVerifyStatus.FAILED) {
+      return VERIFY_CACHE_FAIL_TTL_MS;
+    }
+    return 0;
+  }
+
+  /** 构造缓存键：绑定订阅、配置版本、节点/分组、测速地址、连接态与物理网络代次。 */
+  static buildCacheKey(profileId: string, revision: string, nodeName: string, groupName: string,
+    testUrl: string, connectedSameProfile: boolean, netEpoch: string): string {
+    return `${profileId}|${revision}|${nodeName}|${groupName}|${testUrl}|${connectedSameProfile ? '1' : '0'}|${netEpoch}`;
+  }
+
+  /** 读取未过期的缓存结果（命中返回带 fromCache=true 的副本，过期自动清理）。 */
+  static lookupCached(key: string, now: number = Date.now()): NodeVerifyResult | null {
+    const entry: VerifyCacheEntry | undefined = NodeVerifyService.cache.get(key);
+    if (entry === undefined) {
+      return null;
+    }
+    if (now >= entry.expiresAt) {
+      NodeVerifyService.cache.delete(key);
+      return null;
+    }
+    return entry.result.clone(true);
+  }
+
+  /** 写入有效验真结论缓存（仅 OK / FAILED；通道异常与已取消绝不入缓存）。 */
+  static storeCached(key: string, result: NodeVerifyResult, now: number = Date.now()): void {
+    const ttl: number = NodeVerifyService.cacheTtlFor(result.status);
+    if (ttl <= 0 || result.cancelled) {
+      return;
+    }
+    const stored: NodeVerifyResult = result.clone(false);
+    stored.verifiedAt = now;
+    if (NodeVerifyService.cache.size >= VERIFY_CACHE_MAX_ENTRIES && !NodeVerifyService.cache.has(key)) {
+      const oldestKey: string | undefined = NodeVerifyService.cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        NodeVerifyService.cache.delete(oldestKey);
+      }
+    }
+    NodeVerifyService.cache.set(key, new VerifyCacheEntry(stored, now + ttl));
+  }
+
+  /** 当前物理网络环境标识（结合编排器网络代次 + 系统默认物理网络 ID，切 Wi-Fi/蜂窝立即失效缓存）。 */
+  private static currentNetEpoch(orchestrator: ConnectionOrchestrator): string {
+    let gen: number = 0;
+    try {
+      gen = orchestrator.networkGeneration();
+    } catch (_e) {
+      gen = 0;
+    }
+    let netId: number = 0;
+    try {
+      const handle = connection.getDefaultNetSync();
+      if (handle !== null && handle !== undefined && handle.netId > 0) {
+        netId = handle.netId;
+      }
+    } catch (_e) {
+      netId = 0;
+    }
+    return `${gen}:${netId}`;
+  }
+
+  /**
+   * 同步预查短时复用缓存：UI 点选节点前先查一次，命中时直接秒出结果，避免闪现转圈。
+   */
+  static peekCached(profileId: string, nodeName: string, groupName: string,
+    testUrl: string, now: number = Date.now()): NodeVerifyResult | null {
+    const effectiveProfileId: string = profileId.length > 0 ? profileId : ProfileRepository.currentId();
+    if (effectiveProfileId.length === 0) {
+      return null;
+    }
+    const revision: string = ProfileRepository.revisionOf(effectiveProfileId);
+    const orchestrator = ConnectionOrchestrator.instance();
+    const connectedSameProfile: boolean = orchestrator.state === ConnState.CONNECTED
+      && orchestrator.appliedProfile() === effectiveProfileId;
+    const key: string = NodeVerifyService.buildCacheKey(
+      effectiveProfileId, revision, nodeName, groupName, testUrl,
+      connectedSameProfile, NodeVerifyService.currentNetEpoch(orchestrator));
+    return NodeVerifyService.lookupCached(key, now);
   }
 
   /** 取消当前在途验真（切节点、切订阅、退出面板、进入删除态时调用）。 */
@@ -345,9 +474,10 @@ export class NodeVerifyService {
   /**
    * 对指定节点执行就地验真（严格 204 连通 + 真实出口 IP/地区）。
    * 始终单航班：调用本方法会自动中止上一次未完成的验真。
+   * forceRefresh=false 时，短时间内重复点选同一节点直接复用有效缓存（可用 60s / 失败 15s）。
    */
   static async verifyNode(context: Context, profileId: string, nodeName: string,
-    groupName: string = ''): Promise<NodeVerifyResult> {
+    groupName: string = '', forceRefresh: boolean = false): Promise<NodeVerifyResult> {
     NodeVerifyService.cancelCurrent();
     const seq: number = ++NodeVerifyService.activeSeq;
     const isCurrent = (): boolean => seq === NodeVerifyService.activeSeq;
@@ -390,6 +520,20 @@ export class NodeVerifyService {
 
       const connectedSameProfile: boolean = orchestrator.state === ConnState.CONNECTED
         && orchestrator.appliedProfile() === effectiveProfileId;
+      const globalUrl: string = BackgroundLatencyService.resolveTestUrl(settings);
+      const netEpoch: string = NodeVerifyService.currentNetEpoch(orchestrator);
+      const cacheKey: string = NodeVerifyService.buildCacheKey(
+        effectiveProfileId, revision, nodeName, groupName, globalUrl, connectedSameProfile, netEpoch);
+
+      if (!forceRefresh) {
+        const cached: NodeVerifyResult | null = NodeVerifyService.lookupCached(cacheKey);
+        if (cached !== null) {
+          AppLogger.info(TAG, `verify cache hit: node=${nodeName} status=${cached.status} `
+            + `delay=${cached.delayMs}ms ageMs=${Math.max(0, Date.now() - cached.verifiedAt)}`);
+          return cached;
+        }
+      }
+
       const isolated: boolean = !connectedSameProfile
         && (effectiveProfileId !== ProfileRepository.currentId()
           || orchestrator.state === ConnState.CONNECTED);
@@ -421,7 +565,6 @@ export class NodeVerifyService {
 
       // 解析真实测速目标名与 URL（组行自动解析至当前出口，避免拿组名覆盖真实出口结论）
       const groups = subs.groupsOf(effectiveProfileId);
-      const globalUrl: string = BackgroundLatencyService.resolveTestUrl(settings);
       let targetName: string = nodeName;
       let testUrl: string = globalUrl;
       let model = CoreCatalogService.forProfile(effectiveProfileId, revision);
@@ -459,10 +602,15 @@ export class NodeVerifyService {
       }
 
       const result = NodeVerifyService.parseVerifyReply(nodeName, targetName, reply.responseCode, reply.body);
+      const doneAt: number = Date.now();
+      result.verifiedAt = doneAt;
+      if (result.status === NodeVerifyStatus.OK || result.status === NodeVerifyStatus.FAILED) {
+        NodeVerifyService.storeCached(cacheKey, result, doneAt);
+      }
 
       // 同步回 LatencyLiveView 与持久化，确保节点列表延迟与验真条口径一致（通道失败绝不写节点结论）
       if (result.status === NodeVerifyStatus.OK || result.status === NodeVerifyStatus.FAILED) {
-        const now: number = Date.now();
+        const now: number = doneAt;
         const scope = new LatencyContext(effectiveProfileId, revision, testUrl, '');
         if (result.status === NodeVerifyStatus.OK) {
           const rec = LatencyRecord.measured(targetName, result.delayMs, LatencyChannel.CORE, now);

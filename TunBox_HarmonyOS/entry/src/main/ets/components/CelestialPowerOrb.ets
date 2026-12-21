@@ -37,7 +37,7 @@ import { UnifiedScheduler } from '../commons/services/UnifiedScheduler';
 import { vibrator } from '@kit.SensorServiceKit';
 import { TunBoxColors, TunBoxGeometry, TunBoxGlass } from '../theme/TunBoxTokens';
 import { ThemeService } from '../theme/ThemeService';
-import { OrbLayout } from './CelestialOrbLayout';
+import { OrbFace, OrbLayout } from './CelestialOrbLayout';
 
 /**
  * 呼吸层重绘周期（250ms）。
@@ -101,12 +101,19 @@ export struct CelestialPowerOrb {
   @Prop isConnecting: boolean = false;
   /** 当前节点名：显示在启动按钮内部（空则显示占位，同旧 StatusRing 行为） */
   @Prop nodeName: string = '';
-  /**
-   * 出口公网 IP（2026-10-28 用户要求：放进启动按钮内部，沿底部半圆弧形显示；
-   * 未连接时不显示任何东西）。
-   */
+  /** 出口公网 IP（标准模式沿底部半圆弧形显示；紧凑模式下由卡片顶部承载） */
   @Prop ipText: string = '';
+  /** 驾驶舱紧凑模式：圆盘缩小并独立排版前景文字，避免缩放后字号过小 */
+  @Prop compact: boolean = false;
+  /** 目标外径（vp，>0 时按比例缩放轨域画布，自适应窄屏手机与平板） */
+  @Prop targetDiameter: number = 0;
+  /** 紧凑模式下的副文案（如已连接运行时长 `00:14:28` 或 `点击启动`） */
+  @Prop subText: string = '';
   @StorageLink('theme_revision') @Watch('onThemeChanged') themeRevision: number = 0;
+  /** 应用前后台（EntryAbility 写入）：切后台时可见区回调不一定触发，由它兜底停表、停自转 */
+  @StorageProp('tb_app_foreground') @Watch('onAppForegroundChanged') appForeground: boolean = true;
+  /** 最近一次可见性闸门结果 */
+  private orbVisible: boolean = true;
   onToggle: () => void = () => {};
 
   @State private pressed: boolean = false;
@@ -239,6 +246,11 @@ export struct CelestialPowerOrb {
    *  投影由组件 .shadow 属性自动过渡 */
   private onConnectionChanged(): void {
     this.redrawAll();
+    // 不可见或在后台时只更新这一帧：重连常发生在别的页签或后台，原来会在这里启表、启自转，
+    // 一直跑到用户回到首页
+    if (!this.orbVisible || !this.appForeground) {
+      return;
+    }
     if (this.isConnected) {
       this.startTicker();
     } else {
@@ -249,7 +261,17 @@ export struct CelestialPowerOrb {
 
   /** 可见性闸门：切页签/切后台停表，回前台先立即恢复画面再启表（修「切回动画卡住」） */
   private onVisible(isVisible: boolean): void {
-    if (isVisible) {
+    this.orbVisible = isVisible;
+    this.applyActivity();
+  }
+
+  private onAppForegroundChanged(): void {
+    this.applyActivity();
+  }
+
+  /** 可见且在前台时才跑光晕重绘与自转，否则一律停下（订阅面板已改为半屏局部覆盖，展开时圆盘仍可见） */
+  private applyActivity(): void {
+    if (this.orbVisible && this.appForeground) {
       this.redrawStatic();
       this.redrawAll();
       if (this.isConnected) {
@@ -588,137 +610,180 @@ export struct CelestialPowerOrb {
     }
   }
 
+  private visualScale(): number {
+    if (this.targetDiameter > 0) {
+      return this.targetDiameter / this.glowSize;
+    }
+    return this.compact ? 0.56 : ORB_SCALE;
+  }
+
+  /** 前景直接以 vp 布局，和已缩放的玻璃盘共用直径，避免再次缩放文字。 */
+  private faceVp(percent: number): number {
+    return this.discSize * this.visualScale() * percent / 100;
+  }
+
+  private compactSubLabel(): string {
+    if (this.subText.length > 0) {
+      return this.subText;
+    }
+    if (this.isConnecting) {
+      return '请稍候…';
+    }
+    return this.isConnected ? '隧道保护中' : '点击启动';
+  }
+
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      // 弹性缩放容器：四层画布 + 玻璃盘面 + 内容层同步缩放
+      // 弹性缩放容器：画布与玻璃盘面按 visualScale 缩放到目标外径，按下弹性同步缩至 0.95
       Stack({ alignContent: Alignment.Center }) {
-        // 光晕层（最下）：弥散呼吸光晕（仅连接态）—— 被玻璃盘面模糊透出
-        Canvas(this.glowCtx)
-          .width(this.glowSize)
-          .height(this.glowSize)
-          .onReady((): void => {
-            this.glowReady = true;
-            this.redrawGlow();
-            if (this.isConnected) {
-              this.startTicker();
-            }
-          })
+        Stack({ alignContent: Alignment.Center }) {
+          // 光晕层（最下）：弥散呼吸光晕（仅连接态）—— 被玻璃盘面模糊透出
+          Canvas(this.glowCtx)
+            .width(this.glowSize)
+            .height(this.glowSize)
+            .onReady((): void => {
+              this.glowReady = true;
+              this.redrawGlow();
+              if (this.isConnected) {
+                this.startTicker();
+              }
+            })
 
-        // 静态轨道层（玻璃下方）：点阵轨道 + 渐变轨环（不随相位变化）
-        Canvas(this.dynCtx)
-          .width(this.glowSize)
-          .height(this.glowSize)
-          .onReady((): void => {
-            this.dynReady = true;
-            this.redrawDyn();
-          })
+          // 静态轨道层（玻璃下方）：点阵轨道 + 渐变轨环（不随相位变化）
+          Canvas(this.dynCtx)
+            .width(this.glowSize)
+            .height(this.glowSize)
+            .onReady((): void => {
+              this.dynReady = true;
+              this.redrawDyn();
+            })
 
-        // 玻璃盘面（中层）：真磨砂 —— 背板模糊 + 半透明着色，透出光晕与页面渐变；
-        // 弥散投影仅连接后显示（空闲态无光晕），350ms 平滑过渡
-        Column()
-          .width(this.discSize)
-          .height(this.discSize)
-          .borderRadius(this.discSize / 2)
-          .backgroundEffect({
-            radius: TunBoxGlass.BLUR_ORB,
-            // 与底栏同一组饱和度/亮度：圆盘背后是呼吸光晕，把它的颜色「吸」上来才像玻璃，
-            // 只模糊不提饱和度的话，盘面是一片发灰的雾。
-            saturation: TunBoxGlass.saturation(this.themeRevision),
-            brightness: TunBoxGlass.brightness(this.themeRevision),
-            // 2026-10-21 二次收敛：绿色只留在**最内圈**（电源徽标小圆），
-            // 盘面保持原玻璃色，避免整个按钮泛绿。
-            color: ThemeService.isDark() ? 'rgba(30, 41, 66, 0.55)' : 'rgba(255, 255, 255, 0.52)'
-          })
-          .shadow(this.isConnected
-            ? {
-              radius: 32,
-              color: ThemeService.isDark() ? 'rgba(59, 130, 246, 0.34)' : 'rgba(10, 89, 247, 0.18)',
-              offsetY: 16
-            }
-            : { radius: 0, color: 'rgba(0, 0, 0, 0)', offsetY: 0 })
-          .animation({ duration: 350, curve: Curve.EaseOut })
+          // 玻璃盘面（中层）：真磨砂 —— 背板模糊 + 半透明着色，透出光晕与地图渐变；
+          // 弥散投影仅连接后显示（空闲态无光晕），350ms 平滑过渡
+          Column()
+            .width(this.discSize)
+            .height(this.discSize)
+            .borderRadius(this.discSize / 2)
+            .backgroundEffect({
+              radius: TunBoxGlass.BLUR_ORB,
+              saturation: TunBoxGlass.saturation(this.themeRevision),
+              brightness: TunBoxGlass.brightness(this.themeRevision),
+              color: ThemeService.isDark() ? 'rgba(30, 41, 66, 0.58)' : 'rgba(255, 255, 255, 0.58)'
+            })
+            .shadow(this.isConnected
+              ? {
+                radius: 32,
+                color: ThemeService.isDark() ? 'rgba(16, 185, 129, 0.34)' : 'rgba(0, 186, 102, 0.20)',
+                offsetY: 14
+              }
+              : { radius: 0, color: 'rgba(0, 0, 0, 0)', offsetY: 0 })
+            .animation({ duration: 350, curve: Curve.EaseOut })
 
-        // 静态层（玻璃上方）：镜面描边 + 内凹槽环
-        Canvas(this.staticCtx)
-          .width(this.glowSize)
-          .height(this.glowSize)
-          .onReady((): void => {
-            this.staticReady = true;
-            this.redrawStatic();
-          })
+          // 静态层（玻璃上方）：镜面描边 + 内凹槽环
+          Canvas(this.staticCtx)
+            .width(this.glowSize)
+            .height(this.glowSize)
+            .onReady((): void => {
+              this.staticReady = true;
+              this.redrawStatic();
+            })
 
-        // 自转层（最上）：两条电平弧线 + 弧头光点 + 两颗卫星。
-        // 2026-10-29 修「启动后自转卡顿掉帧」：整层只画一次，转动交给渲染线程
-        // 插帧（宣式无限循环 animateTo）——不再逐帧重绘 Canvas，
-        // JS 线程被连接流程占满时也不会掉帧。这些元素半径 130/140vp
-        // 全在 200vp 盘面之外，提到玻璃上方不改变观感（不会被模糊），
-        // 也避开了背板模糊逐帧重算。
-        Canvas(this.rotCtx)
-          .width(this.glowSize)
-          .height(this.glowSize)
-          .rotate({ angle: this.rotAngle })
-          .onReady((): void => {
-            this.rotReady = true;
-            this.redrawRot();
-            this.startSpin();
-          })
+          // 自转层（最上）：两条电平弧线 + 弧头光点 + 两颗卫星（渲染线程插帧，零 JS 逐帧重绘）
+          Canvas(this.rotCtx)
+            .width(this.glowSize)
+            .height(this.glowSize)
+            .rotate({ angle: this.rotAngle })
+            .onReady((): void => {
+              this.rotReady = true;
+              this.redrawRot();
+              this.startSpin();
+            })
 
-        Column({ space: 6 }) {
-          // 顶部电源图标胶囊微标（40vp，#EFF5FF）
+          if (!this.compact && this.isConnected && this.ipText.length > 0) {
+            this.ArcIpText()
+          }
+        }
+        .width(this.glowSize)
+        .height(this.glowSize)
+        .scale({ x: this.visualScale(), y: this.visualScale() })
+
+        // 前景电源图标与文字统一一份渲染节点（避免重复资源引用）；紧凑模式下不参与画布缩放，确保字号锐利
+        Column({ space: this.compact ? this.faceVp(OrbFace.GAP) : 6 }) {
           Stack({ alignContent: Alignment.Center }) {
             if (this.isConnecting) {
               LoadingProgress()
-                .width(22).height(22)
+                .width(this.compact ? this.faceVp(OrbFace.ICON) : 22)
+                .height(this.compact ? this.faceVp(OrbFace.ICON) : 22)
                 .color(this.accent())
             } else {
               Image($r('app.media.ic_power'))
-                .width(22).height(22)
-                // 深色连接态：小圆是实心绿，图标必须反白，否则绿压绿看不见
+                .width(this.compact ? this.faceVp(OrbFace.ICON) : 22)
+                .height(this.compact ? this.faceVp(OrbFace.ICON) : 22)
                 .fillColor(this.isConnected && ThemeService.isDark() ? '#04231A' : this.accent())
             }
           }
-          .width(40)
-          .height(40)
-          .borderRadius(20)
+          .width(this.compact ? this.faceVp(OrbFace.BADGE) : 40)
+          .height(this.compact ? this.faceVp(OrbFace.BADGE) : 40)
+          .borderRadius(this.compact ? this.faceVp(OrbFace.BADGE) / 2 : 20)
           .backgroundColor(this.isConnected
             ? (ThemeService.isDark() ? 'rgba(16, 211, 138, 0.92)' : 'rgba(0, 186, 102, 0.16)')
-            : (ThemeService.isDark() ? 'rgba(59, 130, 246, 0.20)' : '#EFF5FF'))
+            : (ThemeService.isDark() ? (this.compact ? 'rgba(59, 130, 246, 0.22)' : 'rgba(59, 130, 246, 0.20)') : '#EFF5FF'))
           .border({
-            // 只给深色主题加描边：浅色主题已确认，保持原样不动
             width: (this.isConnected && ThemeService.isDark()) ? 1 : 0,
             color: 'rgba(52, 211, 153, 1.0)'
           })
 
-          Text(this.titleText())
-            .fontSize(18)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(TunBoxColors.textPrimaryFor(this.themeRevision))
-            .maxLines(1)
-          // 当前节点名（按钮内部，原 StatusRing 位置语义）
-          Text(this.nodeName.length > 0 ? this.nodeName : '暂无可用节点')
-            .fontSize(12)
-            .fontColor(TunBoxColors.textMutedFor(this.themeRevision))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .constraintSize({ maxWidth: this.discSize - 40 })
+          if (this.compact) {
+            // 两行分别自适应到固定的行框。切换提示与计时时不移动标题或图标。
+            Text(this.titleText())
+              .width(this.faceVp(OrbFace.TITLE_WIDTH))
+              .height(this.faceVp(OrbFace.TITLE_HEIGHT))
+              .textAlign(TextAlign.Center)
+              .maxLines(1)
+              .maxFontScale(1)
+              .minFontSize(9.5)
+              .maxFontSize(Math.min(13.5, this.faceVp(18.5)))
+              .fontWeight(FontWeight.Bold)
+              .fontColor(TunBoxColors.textPrimaryFor(this.themeRevision))
+
+            Text(this.compactSubLabel())
+              .width(this.faceVp(OrbFace.SUB_WIDTH))
+              .height(this.faceVp(OrbFace.SUB_HEIGHT))
+              .textAlign(TextAlign.Center)
+              .maxLines(1)
+              .maxFontScale(1)
+              .minFontSize(7)
+              .maxFontSize(Math.min(10.5, this.faceVp(13.25)))
+              .fontFamily(this.subText.length > 0 ? 'monospace' : '')
+              .fontColor(this.isConnected ? TunBoxColors.success : TunBoxColors.textMutedFor(this.themeRevision))
+          } else {
+            Text(this.titleText())
+              .fontSize(18)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(TunBoxColors.textPrimaryFor(this.themeRevision))
+              .maxLines(1)
+
+            Text(this.nodeName.length > 0 ? this.nodeName : '暂无可用节点')
+              .fontSize(12)
+              .fontColor(TunBoxColors.textMutedFor(this.themeRevision))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .constraintSize({ maxWidth: this.discSize - 40 })
+          }
         }
         .alignItems(HorizontalAlign.Center)
-        .offset({ y: 4 })
-
-        // 出口 IP：沿底部半圆弧形显示（2026-10-28 用户要求；未连接不显示）
-        if (this.isConnected && this.ipText.length > 0) {
-          this.ArcIpText()
-        }
+        .offset({ y: this.compact ? this.faceVp(OrbFace.OFFSET_Y) : 4 })
+        .hitTestBehavior(HitTestMode.None)
       }
-      .width(this.glowSize)
-      .height(this.glowSize)
+      .width(this.glowSize * this.visualScale())
+      .height(this.glowSize * this.visualScale())
       .scale({
-        x: ORB_SCALE * (this.pressed ? 0.95 : 1.0),
-        y: ORB_SCALE * (this.pressed ? 0.95 : 1.0)
+        x: this.pressed ? 0.95 : 1.0,
+        y: this.pressed ? 0.95 : 1.0
       })
     }
-    .width(this.glowSize * ORB_SCALE)
-    .height(this.glowSize * ORB_SCALE)
+    .width(this.glowSize * this.visualScale())
+    .height(this.glowSize * this.visualScale())
     .accessibilityText(this.isConnected ? '断开连接' : '开启连接')
     .onVisibleAreaChange([0.05, 0.95], (isVisible: boolean) => {
       this.onVisible(isVisible);

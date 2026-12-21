@@ -69,24 +69,19 @@ export class ProfileRestoreResult {
 }
 
 export class BackupRestoreService {
-  /** 导出当前快照为 JSON 字符串（HTML Blob 等价：JSON.stringify 美化） */
-  static exportJson(): string {
-    const svc = SubscriptionService.instance();
-    const subsJson: SubscriptionJson[] = [];
-    for (const s of svc.subscriptions) {
-      subsJson.push(Subscription.toJson(s));
-    }
-    const nodesJson: ProxyNodeJson[] = [];
-    for (const n of svc.nodes) {
-      nodesJson.push(ProxyNodeJson.fromNode(n));
-    }
+  /** 两种导出的基础快照相同，只有完整备份再读取配置原文与凭据。 */
+  private static snapshot(svc: SubscriptionService): BackupFile {
     const file = new BackupFile();
+    file.subscriptions = svc.subscriptions.map((s: Subscription) => Subscription.toJson(s));
+    file.nodes = svc.nodes.map((n: ProxyNode) => ProxyNodeJson.fromNode(n));
     file.exportTime = new Date().toISOString();
-    file.subscriptions = subsJson;
-    file.nodes = nodesJson;
-    file.proxyGroups = BackupRestoreService.groupsToJson();
+    file.proxyGroups = svc.proxyGroups.map((g: ProxyGroup) => ProxyGroup.toJson(g));
     file.hiddenNodes = svc.listHiddenKeys();
-    return JSON.stringify(file, null, 2);
+    return file;
+  }
+
+  static exportJson(): string {
+    return JSON.stringify(BackupRestoreService.snapshot(SubscriptionService.instance()), null, 2);
   }
 
   /** 导出（含 settings 全量快照 + 配置原文 + 订阅凭据）—— HomePage 备份弹窗调用此入口。
@@ -94,20 +89,7 @@ export class BackupRestoreService {
    *  （内核节点来源）也没有 Asset 里的节点密码，恢复后就会「选不了节点 / 连不上」。 */
   static async exportJsonWithSettings(settings: AppSettings): Promise<string> {
     const svc = SubscriptionService.instance();
-    const subsJson: SubscriptionJson[] = [];
-    for (const s of svc.subscriptions) {
-      subsJson.push(Subscription.toJson(s));
-    }
-    const nodesJson: ProxyNodeJson[] = [];
-    for (const n of svc.nodes) {
-      nodesJson.push(ProxyNodeJson.fromNode(n));
-    }
-    const file = new BackupFile();
-    file.exportTime = new Date().toISOString();
-    file.subscriptions = subsJson;
-    file.nodes = nodesJson;
-    file.proxyGroups = BackupRestoreService.groupsToJson();
-    file.hiddenNodes = svc.listHiddenKeys();
+    const file = BackupRestoreService.snapshot(svc);
     file.settings = settings.toJson();
     file.profiles = BackupRestoreService.collectProfiles(svc);
     file.subscriptionSecrets = await BackupRestoreService.collectSubscriptionSecrets(svc);
@@ -149,15 +131,6 @@ export class BackupRestoreService {
       entry.id = s.id;
       entry.headerValue = value;
       out.push(entry);
-    }
-    return out;
-  }
-
-  private static groupsToJson(): ProxyGroupJson[] {
-    const svc = SubscriptionService.instance();
-    const out: ProxyGroupJson[] = [];
-    for (const g of svc.proxyGroups) {
-      out.push(ProxyGroup.toJson(g));
     }
     return out;
   }

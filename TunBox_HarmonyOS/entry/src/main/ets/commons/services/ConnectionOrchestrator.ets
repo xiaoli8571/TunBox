@@ -373,6 +373,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     if (!inBackground) {
       this.lastBgTrafficPollAt = 0;
     }
+    if (this.trafficTimer >= 0) {
+      UnifiedScheduler.retime(this.trafficTimer,
+        inBackground ? BG_TRAFFIC_POLL_INTERVAL_MS : TRAFFIC_POLL_INTERVAL_MS);
+    }
   }
   private connectSeq: number = 0; // 进程内启动序列，仅用于取消同进程旧连接流程
   /**
@@ -525,7 +529,12 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private coreDownLastAt: number = 0;
   private monitorGeneration: number = 0;
   private livenessPollRunning: boolean = false;
+  /** 仅观察扩展的原地恢复时继续探活。主进程接手重连后由 ReconnectManager 驱动。 */
+  private observingExtensionRecovery: boolean = false;
+  /** 冷启动时扩展可能尚未写好配置，待其完成后再接管认证端口。 */
+  private pendingControllerSnapshot: ConnectionSnapshot | null = null;
   private trafficConsecutiveFailures: number = 0;
+  private verifiedTrafficFailures: number = 0;
   private inRepairConnect: boolean = false;
 
   // ── 第二阶段：连续失败 → 自动切换节点 ──────────────────────────────
@@ -743,7 +752,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         return 'operation-in-flight';
       }
       const authority = await this.authorityState();
-      if (authority.connected && await this.restoreTunnelController(snap, true)) {
+      const controllerReady = (authority.connected || authority.recovering)
+        && await this.restoreTunnelController(snap, !authority.recovering, !authority.recovering);
+      if (authority.recovering || controllerReady) {
         // UI 进程重建只接管仍在运行的会话，不调用 connect()，不刷新 startedAt。
         if (seq !== this.connectSeq || this.disconnectRequested
           || !await this.isCurrentSession(snap.sessionGeneration)) {
@@ -760,10 +771,12 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         if (this.state === ConnState.DISCONNECTED || this.state === ConnState.ERROR) {
           this.setState(ConnState.RECOVERING);
         }
-        this.setState(ConnState.CONNECTED);
         if (changedSession || this.monitorTimer < 0) { this.startMonitors(); }
+        this.pendingControllerSnapshot = controllerReady ? null : snap;
+        this.observingExtensionRecovery = authority.recovering;
+        this.setState(authority.recovering ? ConnState.RECOVERING : ConnState.CONNECTED);
         this.notify();
-        return 'already-connected';
+        return authority.recovering ? 'extension-recovering' : 'already-connected';
       }
       if (seq !== this.connectSeq || this.disconnectRequested
         || !await this.isCurrentSession(snap.sessionGeneration)) { return 'session-changed'; }
@@ -835,16 +848,30 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
     // START_OK_FILE 仅用于启动握手，不能作为长期存活证据。
     const state = resolveAuthority(desired, await this.readHeartbeatAgeAsync(), false);
+    if (state.connected) {
+      const view = this.extensionStatus();
+      if (view.ok && !view.coreAlive) {
+        state.coreAlive = false;
+        state.connected = false;
+        state.recovering = this.extensionRecoveryInProgress(view);
+        state.reason = state.recovering ? 'extension-recovering' : 'extension-unavailable';
+      } else if (this.state === ConnState.RECOVERING) {
+        // 主进程已确认失联。即使扩展刚报启动成功，也要等本会话的认证接口恢复。
+        state.coreAlive = false;
+        state.connected = false;
+        state.reason = 'controller-unverified';
+      }
+    }
     // 租约可能只是锁屏时停更。先用该会话的私有端口 + AssetStore secret 认证探活。
     // 启动标记、旧 status 文件、无认证的端口响应都不作为此处的存活证明。
-    if (desired && !state.coreAlive && snapshot !== null && !this.disconnectRequested
+    if (desired && !state.coreAlive && !state.recovering && snapshot !== null && !this.disconnectRequested
       && await this.restoreTunnelController(snapshot, true)) {
       state.coreAlive = true;
       state.connected = true;
       state.reason = 'controller-alive';
     }
     if (seq !== this.connectSeq
-      || !await this.isCurrentSession(snapshot === null ? -1 : snapshot.sessionGeneration, false)) {
+      || !await this.isCurrentSession(snapshot === null ? -1 : snapshot.sessionGeneration, desired)) {
       return resolveAuthority(false, -1, false);
     }
     return state;
@@ -2356,10 +2383,22 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       || snapshot.sessionGeneration !== this.sessionGeneration) { return ReconnectAttemptOutcome.SUPERSEDED; }
     // 退避期间扩展可能已恢复。再认证一次，避免重复启动把活隧道拆掉。
     const authority = await this.authorityState();
-    const responsive = await this.api.healthProbe();
+    if (authority.recovering) {
+      // 排队期间扩展已经开始恢复，交还监控，避免两边同时拆建隧道。
+      if (seq !== this.connectSeq || this.disconnectRequested
+        || !await this.isCurrentSession(snapshot.sessionGeneration)) { return ReconnectAttemptOutcome.SUPERSEDED; }
+      this.automaticRecoveryActive = false;
+      this.startMonitors();
+      this.observingExtensionRecovery = true;
+      this.pendingControllerSnapshot = snapshot;
+      this.setState(ConnState.RECOVERING);
+      return ReconnectAttemptOutcome.SUPERSEDED;
+    }
+    const responsive = authority.connected
+      && (authority.reason === 'controller-alive' || await this.api.healthProbe());
     if (seq !== this.connectSeq || this.disconnectRequested
       || !await this.isCurrentSession(snapshot.sessionGeneration)) { return ReconnectAttemptOutcome.SUPERSEDED; }
-    if (responsive && authority.connected) {
+    if (responsive) {
       this.automaticRecoveryActive = false;
       this.lastError = '';
       TaskProgressUpdater.setSessionStartedAt(this.startedAt);
@@ -3781,7 +3820,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
     try {
       const authority = await this.authorityState();
-      if (authority.connected) {
+      if (authority.connected || authority.recovering) {
         AppLogger.info(TAG, `ensureTestCore skipped: real tunnel is authoritative (${authority.reason})`);
         return false;
       }
@@ -3800,7 +3839,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         if (probe.reachable) { return false; }
         await new Promise<void>((resolve) => setTimeout(resolve, 250));
         const confirmed = await this.authorityState();
-        if (confirmed.coreAlive || !await this.isCurrentSession(snapshot.sessionGeneration)
+        if (confirmed.coreAlive || confirmed.recovering || !await this.isCurrentSession(snapshot.sessionGeneration)
           || this.state !== ConnState.DISCONNECTED) { return false; }
         AppLogger.info(TAG, 'manual delay: abandoned session has no controller; starting headless core');
       }
@@ -5952,8 +5991,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         AppLogger.warn(TAG, `liveness probe failed: ${AppLogger.errText(e)}`);
       });
     }, CORE_LIVENESS_POLL_MS);
-    this.trafficPollRunning = false;
-    this.trafficConsecutiveFailures = 0;
     this.trafficTimer = UnifiedScheduler.every(() => {
       if (this.trafficPollRunning || this.state !== ConnState.CONNECTED) {
         return;
@@ -5968,15 +6005,16 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       this.trafficPollRunning = true;
       const seq = this.connectSeq;
       this.api.traffic().then((t: TrafficSnapshot | null) => {
-        if (!this.isCurrentMonitor(generation, seq)) { return; }
+        if (!this.isCurrentMonitor(generation, seq) || this.observingExtensionRecovery) { return; }
         if (t !== null) {
           this.trafficConsecutiveFailures = 0;
+          this.verifiedTrafficFailures = 0;
           this.traffic = t;
           // 只有成功样本才推进累计基线；失败时保留上次值，供记账跨进程/跨后台对齐
           this.coreTotalUp = t.uploadBytes;
           this.coreTotalDown = t.downloadBytes;
         } else {
-          this.trafficConsecutiveFailures++;
+          this.noteTrafficFailure(generation);
           // 探测失败：保留总量、只把速率清零（卡片不跳 0，记账不受影响）
           this.traffic = {
             uploadBytes: this.traffic.uploadBytes,
@@ -5984,11 +6022,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
             uploadSpeed: 0,
             downloadSpeed: 0
           };
-          if (this.trafficConsecutiveFailures >= 2) {
-            this.pollRuntimeLiveness(generation, true).catch((e: Error): void => {
-              AppLogger.warn(TAG, `accelerated liveness probe failed: ${AppLogger.errText(e)}`);
-            });
-          }
         }
         const snap: TrafficSnapshot = this.traffic;
         ConnectionEvents.emit(ConnEvent.traffic(snap.uploadSpeed, snap.downloadSpeed,
@@ -6008,20 +6041,50 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
             this.connDurationText());
         }
         this.notify();
-      }).catch((e: Object): void => {
-        if (this.isCurrentMonitor(generation, seq)) {
+      }, (e: Object): void => {
+        if (this.isCurrentMonitor(generation, seq) && !this.observingExtensionRecovery) {
+          this.noteTrafficFailure(generation);
           AppLogger.warn(TAG, `traffic poll failed: ${AppLogger.errText(e)}`);
         }
+      }).catch((e: Object): void => {
+        AppLogger.warn(TAG, `traffic update failed: ${AppLogger.errText(e)}`);
       }).finally(() => {
         if (generation === this.monitorGeneration) { this.trafficPollRunning = false; }
       });
-    }, TRAFFIC_POLL_INTERVAL_MS);
+    }, this.appInBackground ? BG_TRAFFIC_POLL_INTERVAL_MS : TRAFFIC_POLL_INTERVAL_MS);
+  }
+
+  private noteTrafficFailure(generation: number): void {
+    this.trafficConsecutiveFailures++;
+    if (this.trafficConsecutiveFailures === 2) {
+      this.pollRuntimeLiveness(generation).catch((e: Error): void => {
+        AppLogger.warn(TAG, `accelerated liveness probe failed: ${AppLogger.errText(e)}`);
+      });
+    }
+  }
+
+  private extensionRecoveryInProgress(view: ExtensionStatusView): boolean {
+    const age = Date.now() - view.ts;
+    return view.ok && view.phase === 'recovering' && age >= 0 && age <= CORE_RECOVERY_STUCK_MS;
+  }
+
+  private async probeMonitoredController(): Promise<boolean> {
+    const pending = this.pendingControllerSnapshot;
+    if (pending === null) { return await this.api.healthProbe(); }
+    const ready = await this.restoreTunnelController(pending, true, false);
+    if (ready && this.pendingControllerSnapshot === pending) { this.pendingControllerSnapshot = null; }
+    return ready;
+  }
+
+  private monitoringRuntime(): boolean {
+    return this.state === ConnState.CONNECTED
+      || (this.state === ConnState.RECOVERING && this.observingExtensionRecovery);
   }
 
   /** 慢探针不得并发投票；旧监控/旧会话的晚到结果不得修复新会话。 */
-  private async pollRuntimeLiveness(generation: number, forceControllerCheck: boolean = false): Promise<void> {
+  private async pollRuntimeLiveness(generation: number): Promise<void> {
     if (generation !== this.monitorGeneration || this.livenessPollRunning
-      || this.state !== ConnState.CONNECTED || this.disconnectRequested) {
+      || !this.monitoringRuntime() || this.disconnectRequested) {
       return;
     }
     this.livenessPollRunning = true;
@@ -6029,61 +6092,71 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     try {
       let verdict = await this.probeLivenessAsync();
       if (!this.isCurrentMonitor(generation, seq)) { return; }
-      if (verdict === LivenessVerdict.ALIVE && forceControllerCheck) {
-        // 连续流量探测失败时，绕过 15s 心跳新鲜盲区直接验证回环 controller（扩展正在自恢复时除外）。
-        const extView = this.extensionStatus();
-        const extRecovering = extView.ok && extView.phase === 'recovering'
-          && Date.now() - extView.ts <= CORE_RECOVERY_STUCK_MS;
-        if (!extRecovering) {
-          const responsive = await this.api.healthProbe();
-          if (!this.isCurrentMonitor(generation, seq)) { return; }
-          if (!responsive) {
-            verdict = LivenessVerdict.STALE;
-          }
-        }
-      }
+      let controllerAlive = false;
       if (verdict !== LivenessVerdict.ALIVE) {
-        // Go 转发可能仍在运行，而 ArkTS 租约定时器刚从锁屏暂停中恢复。
-        // 本地认证探活通过时，保留 TUN/Core 与原始连接时刻。
-        const responsive = await this.api.healthProbe();
+        // 锁屏时进程心跳可能停更。控制接口可用或探测期间补写心跳都可消除疑点。
+        controllerAlive = await this.probeMonitoredController();
         if (!this.isCurrentMonitor(generation, seq)) { return; }
-        if (responsive) {
+        if (controllerAlive) {
           verdict = LivenessVerdict.ALIVE;
         } else {
-          // HTTP 探测期间扩展可能已补写租约，读一次新值再决定是否记负票。
           this.invalidateStateProbeCache();
           verdict = await this.probeLivenessAsync();
           if (!this.isCurrentMonitor(generation, seq)) { return; }
         }
       }
       if (verdict === LivenessVerdict.ALIVE) {
-        // ── 终态黑洞检测（心跳新鲜 ≠ 内核活着）─────────────────────────
-        // 分层判定，正常态只多读一次状态文件（廉价预判）：
-        //   ① coreAlive=true / 文件不可信 → 真 ALIVE；
-        //   ② phase 在恢复中且 status 仍在更新（ts 前进 <90s）→ 扩展在自救，不抢跑；
-        //   ③ 本地 API 探针（127.0.0.1 回环，不受物理断网影响）再确认一次；
-        //   ④ 连续 3 票（时间间隔与心跳死亡同口径）才升级 handleCoreLoss；
-        //      若扩展已写下 failed/stopped 终态且持久化快照也已非连接意图，则立即对齐到 DISCONNECTED。
+        this.resetCoreDeathConfirmation();
         const view = this.extensionStatus();
         const terminalExtPhase = view.ok && !view.coreAlive
           && (view.phase === 'failed' || view.phase === 'stopped');
-        const stuckBlackhole = view.ok && !view.coreAlive
-          && (view.phase === 'running'
-            || terminalExtPhase
-            || (view.phase === 'recovering' && Date.now() - view.ts > CORE_RECOVERY_STUCK_MS));
-        if (!stuckBlackhole) {
-          this.coreDownStrikes = 0;
-          this.coreDownFirstAt = 0;
-          this.coreDownLastAt = 0;
-          this.resetCoreDeathConfirmation();
+        if (this.extensionRecoveryInProgress(view) && !controllerAlive) {
+          this.resetCoreDownConfirmation();
+          if (!view.coreAlive && !this.observingExtensionRecovery) {
+            this.observingExtensionRecovery = true;
+            this.setState(ConnState.RECOVERING);
+          }
           return;
         }
-        const coreApiAlive = await this.api.healthProbe();
+        // 心跳只证明扩展在运行。连续的流量请求失败需独立验证，不能被正常心跳清零。
+        const coreReportedDown = view.ok && !view.coreAlive;
+        const trafficSuspect = this.trafficConsecutiveFailures >= 2
+          && this.trafficConsecutiveFailures > this.verifiedTrafficFailures;
+        if (!coreReportedDown && !trafficSuspect && !this.observingExtensionRecovery) {
+          this.resetCoreDownConfirmation();
+          return;
+        }
+        const coreApiAlive = controllerAlive || await this.probeMonitoredController();
         if (!this.isCurrentMonitor(generation, seq)) { return; }
         if (coreApiAlive) {
-          // 状态文件落后于实际（内核已自行恢复/重启成功）：不投负票
-          this.coreDownStrikes = 0;
-          this.resetCoreDeathConfirmation();
+          this.resetCoreDownConfirmation();
+          // 同一批失败已有控制接口正证据，等下一个失败样本再复核，避免每 3s 重查。
+          this.verifiedTrafficFailures = this.trafficConsecutiveFailures;
+          if (this.observingExtensionRecovery) {
+            const active = await this.isCurrentSession(this.sessionGeneration);
+            if (!this.isCurrentMonitor(generation, seq)) { return; }
+            if (!active) {
+              this.reconcileExternalStop('extension-recovery-session-ended');
+              return;
+            }
+            if (!AppProxyRoute.isReady()) {
+              await this.activateAppHttpProxy('extension-recovered');
+              if (!this.isCurrentMonitor(generation, seq)) { return; }
+              const stillActive = await this.isCurrentSession(this.sessionGeneration);
+              if (!this.isCurrentMonitor(generation, seq)) { return; }
+              if (!stillActive) {
+                this.reconcileExternalStop('extension-recovery-route-session-ended');
+                return;
+              }
+            }
+            this.observingExtensionRecovery = false;
+            this.setState(ConnState.CONNECTED);
+          }
+          return;
+        }
+        // 流量请求可能已在本次异步探测期间恢复。
+        if (!coreReportedDown && !this.observingExtensionRecovery && this.trafficConsecutiveFailures < 2) {
+          this.resetCoreDownConfirmation();
           return;
         }
         if (terminalExtPhase) {
@@ -6108,9 +6181,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
             + `strikes=${this.coreDownStrikes}/${CORE_DEATH_CONFIRMATIONS}`);
           return;
         }
-        this.coreDownStrikes = 0;
-        this.coreDownFirstAt = 0;
-        this.coreDownLastAt = 0;
+        this.resetCoreDownConfirmation();
         if (!this.isCurrentMonitor(generation, seq)) {
           this.resetCoreDeathConfirmation();
           return;
@@ -6124,14 +6195,15 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
             view.ok && view.phase === 'failed' ? view.detail : '');
           return;
         }
-        this.resetCoreDeathConfirmation();
+        if (!this.isCurrentMonitor(generation, seq)) { return; }
+        this.observingExtensionRecovery = false;
         this.setState(ConnState.RECOVERING);
         this.notify();
-        AppLogger.warn(TAG, 'terminal black hole confirmed: lease fresh but core dead '
-          + 'and extension recovery exhausted; escalating to full reconnect');
+        AppLogger.warn(TAG, 'local controller unavailable after spaced checks; escalating to reconnect');
         this.handleCoreLoss();
         return;
       }
+      this.resetCoreDownConfirmation();
       const now = Date.now();
       if (this.coreDeathStrikes > 0 && now - this.coreDeathLastAt < CORE_LIVENESS_POLL_MS) {
         return; // 解锁后的积压定时器不能在同一瞬间投满三票。
@@ -6163,7 +6235,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
           extView.ok && extView.phase === 'failed' ? extView.detail : '');
         return;
       }
+      if (!this.isCurrentMonitor(generation, seq)) { return; }
       this.resetCoreDeathConfirmation();
+      this.observingExtensionRecovery = false;
       this.setState(ConnState.RECOVERING);
       this.notify();
       AppLogger.warn(TAG, 'runtime unresponsive: lease and authenticated controller '
@@ -6201,19 +6275,30 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
   private isCurrentMonitor(generation: number, seq: number): boolean {
     return generation === this.monitorGeneration && seq === this.connectSeq
-      && this.state === ConnState.CONNECTED && !this.disconnectRequested;
+      && this.monitoringRuntime() && !this.disconnectRequested;
+  }
+
+  private resetCoreDownConfirmation(): void {
+    this.coreDownStrikes = 0;
+    this.coreDownFirstAt = 0;
+    this.coreDownLastAt = 0;
   }
 
   private resetCoreDeathConfirmation(): void {
     this.coreDeathStrikes = 0;
     this.coreDeathFirstAt = 0;
     this.coreDeathLastAt = 0;
-    this.trafficConsecutiveFailures = 0;
   }
 
   private stopMonitors(): void {
     this.monitorGeneration++;
     this.livenessPollRunning = false;
+    this.observingExtensionRecovery = false;
+    this.pendingControllerSnapshot = null;
+    this.trafficConsecutiveFailures = 0;
+    this.verifiedTrafficFailures = 0;
+    this.lastBgTrafficPollAt = 0;
+    this.resetCoreDownConfirmation();
     this.resetCoreDeathConfirmation();
     if (this.monitorTimer >= 0) {
       UnifiedScheduler.clear(this.monitorTimer);

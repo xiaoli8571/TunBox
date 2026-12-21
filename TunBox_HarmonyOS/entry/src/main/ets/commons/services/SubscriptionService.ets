@@ -1207,13 +1207,7 @@ export class SubscriptionService {
     return baseNodeName(name);
   }
 
-  /**
-   * 全局节点名去重: mihomo 对 proxies 段重名直接拒绝启动
-   * ("parse config: proxy X is the duplicate name") —— 一个重名会让
-   * 整个内核起不来, 所有节点都连不上。按列表顺序给重名节点追加
-   * " #2/#3..." 后缀; UI/PROXY 组/内核配置/API 选节点共用此名, 天然一致。
-   * 返回是否发生了改名。
-   */
+  /** 保持原文节点名，供选择、测速与内核 API 使用。 */
   ensureUniqueNames(): boolean {
     // ── FlClash 同构（2026-10-22）：**不改节点名** ─────────────────────────
     // FlClash 从不重命名节点：内核加载的原文名就是 App 显示/选择/测速用的名字。
@@ -1221,28 +1215,6 @@ export class SubscriptionService {
     // 与 `GET /proxies/{name}/delay` 全部 404（真机表现为「点了没反应 / 全超时」）。
     // 重名由订阅原文自身负责（内核会整份拒载，与 FlClash 行为一致）。
     return false;
-  }
-
-  /** 旧实现（保留说明，勿恢复）：按列表顺序给重名节点追加 " (n)" 后缀。 */
-  private legacyEnsureUniqueNames(): boolean {
-    const used = new Set<string>();
-    let changed = false;
-    for (const n of this.nodes) {
-      if (used.has(n.name)) {
-        // 统一后缀形态为 "name (n)"（与 YamlMerger.uniqueProxyName 一致）,
-        // 这样 nodeKey/baseName 只需要剥一种形态, 隐藏清单与加密层 alias 才稳定。
-        const rawBase = SubscriptionService.baseName(n.name);
-        const base = rawBase.length > 0 ? rawBase : (n.name.length > 0 ? n.name : 'node');
-        let k = 2;
-        while (used.has(`${base} (${k})`)) {
-          k = k + 1;
-        }
-        n.name = `${base} (${k})`;
-        changed = true;
-      }
-      used.add(n.name);
-    }
-    return changed;
   }
 
   /**
@@ -1717,49 +1689,10 @@ export class SubscriptionService {
     }
     for (const entry of plan.entries) {
       const m = entry.merged;
-      const n = new ProxyNode();
-      n.id = `${subscriptionId}-m${counter++}`;
-      n.subscriptionId = subscriptionId;
-      n.name = m.name;
-      // 合并引擎输出的即订阅原始名（yaml_cache 跨刷新保名），冻结给分组匹配用
+      const n = SubscriptionParser.mergedProxyToNode(m, subscriptionId, `${subscriptionId}-m${counter++}`);
+      // 合并路径另外保留原名和脱敏模板，普通解析路径不填充模板。
       n.originalName = m.name;
-      n.server = m.server;
-      n.port = m.port;
-      n.password = m.password;
-      n.method = m.cipher;
-      n.protocol = m.protocol;
-      n.protocolParam = m.protocolParam;
-      n.obfs = m.obfs;
-      n.obfsParam = m.obfsParam;
-      n.proxyType = m.type;
-      n.uuid = m.uuid;
-      n.alterId = m.alterId;
-      n.udp = m.udp;
-      n.network = m.network;
-      n.tls = m.tls;
-      n.servername = m.servername;
-      n.skipCertVerify = m.skipCertVerify;
-      n.flow = m.flow;
-      n.clientFingerprint = m.clientFingerprint;
-      n.certFingerprint = m.certFingerprint;
-      n.realityPublicKey = m.realityPublicKey;
-      n.realityShortId = m.realityShortId;
-      n.wsPath = m.wsPath;
-      n.wsHost = m.wsHost;
-      n.grpcServiceName = m.grpcServiceName;
-      n.hyUp = m.hyUp;
-      n.hyDown = m.hyDown;
-      n.alpnList = m.alpnList;
-      n.extraOpts = m.extraOpts;
-      n.rawYaml = '';
       n.rawTemplate = m.rawTemplate;
-      if (m.type === 'ssr') {
-        n.type = ProxyNodeType.SSR;
-      } else if (m.type === 'ss') {
-        n.type = ProxyNodeType.SS;
-      } else {
-        n.type = ProxyNodeType.UNKNOWN;
-      }
       // direct 出站没有 server/port（mihomo 合法节点），不能按缺字段丢弃
       out.push(n);
     }
@@ -2431,7 +2364,7 @@ export class SubscriptionService {
         diagnostics.inputCount = diagnostics.inputCount + parsed.length + diagnostics.invalidCount
           + diagnostics.unsupportedCount;
       } else {
-        const parseResult = SubscriptionParser.parseDetailed(body, sub.id);
+        const parseResult = await SubscriptionParser.parseDetailedAsync(body, sub.id);
         parsed = parseResult.nodes;
         parsedGroups = parseResult.groups;
         diagnostics.inputCount = diagnostics.inputCount + parseResult.diagnostics.inputCount;
@@ -2667,7 +2600,7 @@ export class SubscriptionService {
         diagnostics.inputCount = diagnostics.inputCount + parsed.length
           + diagnostics.invalidCount + diagnostics.unsupportedCount;
       } else {
-        const parseResult = SubscriptionParser.parseDetailed(body, id);
+        const parseResult = await SubscriptionParser.parseDetailedAsync(body, id);
         parsed = parseResult.nodes;
         parsedGroups = parseResult.groups;
         diagnostics.inputCount = diagnostics.inputCount + parseResult.diagnostics.inputCount;
@@ -2784,7 +2717,7 @@ export class SubscriptionService {
         diagnostics.inputCount = diagnostics.inputCount + parsed.length + diagnostics.invalidCount
           + diagnostics.unsupportedCount;
       } else {
-        const parseResult = SubscriptionParser.parseDetailed(trimmed, sub.id);
+        const parseResult = await SubscriptionParser.parseDetailedAsync(trimmed, sub.id);
         parsed = parseResult.nodes;
         parsedGroups = parseResult.groups;
         diagnostics.inputCount = diagnostics.inputCount + parseResult.diagnostics.inputCount;
@@ -3053,79 +2986,7 @@ export class SubscriptionService {
    *   GEO/规则型成员无法映射为节点，直接跳过，绝不误配。
    */
   expandProxyGroup(group: ProxyGroup): ProxyNode[] {
-    const out: ProxyNode[] = [];
-    const seenNodeIds = new Set<string>();
-    const visitedGroups = new Set<string>();
-    SubscriptionService.expandGroupInto(group, this.proxyGroups, this.nodes, out, seenNodeIds, visitedGroups);
-    return out;
-  }
-
-  private static expandGroupInto(group: ProxyGroup, allGroups: ProxyGroup[], nodes: ProxyNode[],
-    out: ProxyNode[], seenNodeIds: Set<string>, visitedGroups: Set<string>): void {
-    const groupKey = `${group.subscriptionId}\u0000${SubscriptionParser.normalizeGroupName(group.name)}`;
-    if (visitedGroups.has(groupKey)) {
-      return;
-    }
-    visitedGroups.add(groupKey);
-    // originalName → 节点列表（一对多）：订阅里两个节点原名相同时，组成员引用该原名
-    // 必须同时展开出两个节点（显示名已被去重改名，但原始声明只有一个名字）。
-    const nodesByOriginal = new Map<string, ProxyNode[]>();
-    const nodesByName = new Map<string, ProxyNode>();
-    for (const n of nodes) {
-      if (n.subscriptionId !== group.subscriptionId) {
-        continue;
-      }
-      const original = n.originalName.length > 0 ? n.originalName : n.name;
-      const oKey = SubscriptionParser.normalizeGroupName(original);
-      const bucket = nodesByOriginal.get(oKey);
-      if (bucket === undefined) {
-        nodesByOriginal.set(oKey, [n]);
-      } else {
-        bucket.push(n);
-      }
-      const nKey = SubscriptionParser.normalizeGroupName(n.name);
-      if (!nodesByName.has(nKey)) {
-        nodesByName.set(nKey, n);
-      }
-    }
-    const groupsByName = new Map<string, ProxyGroup>();
-    for (const g of allGroups) {
-      if (g.subscriptionId !== group.subscriptionId) {
-        continue;
-      }
-      const key = SubscriptionParser.normalizeGroupName(g.name);
-      if (!groupsByName.has(key)) {
-        groupsByName.set(key, g);
-      }
-    }
-    for (const member of group.members) {
-      const key = SubscriptionParser.normalizeGroupName(member);
-      if (SubscriptionService.isBuiltinGroupMember(key)) {
-        continue;
-      }
-      const originals = nodesByOriginal.get(key);
-      if (originals !== undefined) {
-        for (const node of originals) {
-          if (!seenNodeIds.has(node.id)) {
-            seenNodeIds.add(node.id);
-            out.push(node);
-          }
-        }
-        continue;
-      }
-      const named = nodesByName.get(key);
-      if (named !== undefined) {
-        if (!seenNodeIds.has(named.id)) {
-          seenNodeIds.add(named.id);
-          out.push(named);
-        }
-        continue;
-      }
-      const nested = groupsByName.get(key);
-      if (nested !== undefined) {
-        SubscriptionService.expandGroupInto(nested, allGroups, nodes, out, seenNodeIds, visitedGroups);
-      }
-    }
+    return this.resolveGroupMembers(group, true).nodes;
   }
 
   /** DIRECT/REJECT/GLOBAL 等内置成员与通配规则成员不可展开为节点 */
@@ -3141,11 +3002,18 @@ export class SubscriptionService {
    * GEO/规则型成员忽略。嵌套组由调用方决定是否继续展开。
    */
   groupMembersOf(group: ProxyGroup): GroupMembers {
+    return this.resolveGroupMembers(group, false);
+  }
+
+  /** 每次查询只建一次同订阅索引。递归按成员位置深度优先展开，直接视图保留子组。 */
+  private resolveGroupMembers(group: ProxyGroup, recursive: boolean): GroupMembers {
     const out = new GroupMembers();
     const seenNodeIds = new Set<string>();
     const seenGroupKeys = new Set<string>();
+    // originalName → 节点列表（一对多）：订阅里两个节点原名相同时，组成员引用该原名
+    // 必须同时展开出两个节点（显示名已被去重改名，但原始声明只有一个名字）。
     const nodesByOriginal = new Map<string, ProxyNode[]>();
-    const nodesByName = new Map<string, ProxyNode>();
+    const nodesByName = new Map<string, ProxyNode[]>();
     for (const n of this.nodes) {
       if (n.subscriptionId !== group.subscriptionId) {
         continue;
@@ -3160,7 +3028,7 @@ export class SubscriptionService {
       }
       const nKey = SubscriptionParser.normalizeGroupName(n.name);
       if (!nodesByName.has(nKey)) {
-        nodesByName.set(nKey, n);
+        nodesByName.set(nKey, [n]);
       }
     }
     const groupsByName = new Map<string, ProxyGroup>();
@@ -3173,38 +3041,38 @@ export class SubscriptionService {
         groupsByName.set(key, g);
       }
     }
-    for (const member of group.members) {
-      const key = SubscriptionParser.normalizeGroupName(member);
-      if (SubscriptionService.isBuiltinGroupMember(key)) {
-        continue;
-      }
-      const originals = nodesByOriginal.get(key);
-      if (originals !== undefined) {
-        for (const node of originals) {
-          if (!seenNodeIds.has(node.id)) {
-            seenNodeIds.add(node.id);
-            out.nodes.push(node);
+    if (recursive) {
+      seenGroupKeys.add(SubscriptionParser.normalizeGroupName(group.name));
+    }
+    const visit = (current: ProxyGroup): void => {
+      for (const member of current.members) {
+        const key = SubscriptionParser.normalizeGroupName(member);
+        if (SubscriptionService.isBuiltinGroupMember(key)) {
+          continue;
+        }
+        const matches = nodesByOriginal.get(key) ?? nodesByName.get(key);
+        if (matches !== undefined) {
+          for (const node of matches) {
+            if (!seenNodeIds.has(node.id)) {
+              seenNodeIds.add(node.id);
+              out.nodes.push(node);
+            }
           }
+          continue;
         }
-        continue;
-      }
-      const named = nodesByName.get(key);
-      if (named !== undefined) {
-        if (!seenNodeIds.has(named.id)) {
-          seenNodeIds.add(named.id);
-          out.nodes.push(named);
+        const nested = groupsByName.get(key);
+        if (nested === undefined || seenGroupKeys.has(key)) {
+          continue;
         }
-        continue;
-      }
-      const nested = groupsByName.get(key);
-      if (nested !== undefined) {
-        const gKey = SubscriptionParser.normalizeGroupName(nested.name);
-        if (!seenGroupKeys.has(gKey)) {
-          seenGroupKeys.add(gKey);
+        seenGroupKeys.add(key);
+        if (recursive) {
+          visit(nested);
+        } else {
           out.groups.push(nested);
         }
       }
-    }
+    };
+    visit(group);
     return out;
   }
 

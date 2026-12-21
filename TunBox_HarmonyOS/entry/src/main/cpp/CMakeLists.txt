@@ -52,10 +52,15 @@ if(CMAKE_HOST_WIN32)
 else()
     set(RUST_PATH_SEPARATOR ":")
 endif()
+# Shared cargo target dir at the project root (git-ignored). Cargo always
+# builds --release here, so debug and release HAP builds reuse one cache, and
+# neither `hvigor clean` (wipes entry/.cxx) nor a %TEMP% cleanup can force the
+# 20-30 min cold rebuild. CARGO_TARGET_DIR still overrides it.
+get_filename_component(TUNBOX_PROJECT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
 if(DEFINED ENV{CARGO_TARGET_DIR} AND NOT "$ENV{CARGO_TARGET_DIR}" STREQUAL "")
     file(TO_CMAKE_PATH "$ENV{CARGO_TARGET_DIR}" RUST_TARGET_DIR)
 else()
-    set(RUST_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/cargo-target")
+    set(RUST_TARGET_DIR "${TUNBOX_PROJECT_ROOT}/.cargo-target")
 endif()
 file(MAKE_DIRECTORY "${RUST_TARGET_DIR}/tmp")
 set(RUST_STATICLIB "${RUST_TARGET_DIR}/${RUST_TARGET}/release/libtunbox_core_napi.a")
@@ -63,7 +68,7 @@ set(RUST_STATICLIB "${RUST_TARGET_DIR}/${RUST_TARGET}/release/libtunbox_core_nap
 # libclang resolves its builtin headers (stddef.h, ...) from a resource
 # directory derived from the invoking process, so select the SDK one.
 set(OHOS_CLANG_RESOURCE_ARG "")
-if(CMAKE_HOST_WIN32)
+if(CMAKE_HOST_WIN32 OR CMAKE_HOST_APPLE)
     file(GLOB OHOS_CLANG_RESOURCE_CANDIDATES "${OHOS_LLVM_BIN}/../lib/clang/*")
     list(SORT OHOS_CLANG_RESOURCE_CANDIDATES)
     list(LENGTH OHOS_CLANG_RESOURCE_CANDIDATES OHOS_CLANG_RESOURCE_COUNT)
@@ -72,6 +77,12 @@ if(CMAKE_HOST_WIN32)
         list(GET OHOS_CLANG_RESOURCE_CANDIDATES ${OHOS_CLANG_RESOURCE_INDEX} OHOS_CLANG_RESOURCE_DIR)
         set(OHOS_CLANG_RESOURCE_ARG "-resource-dir='${OHOS_CLANG_RESOURCE_DIR}'")
     endif()
+endif()
+
+if(CMAKE_HOST_WIN32)
+    set(OHOS_LIBCLANG_PATH "${OHOS_LLVM_BIN}")
+else()
+    set(OHOS_LIBCLANG_PATH "${OHOS_LLVM_DIR}/lib")
 endif()
 
 add_custom_target(tunbox_rust_build ALL
@@ -101,7 +112,7 @@ add_custom_target(tunbox_rust_build ALL
         "TMPDIR=${RUST_TARGET_DIR}/tmp"
         "OHOS_SDK_NATIVE=${OHOS_NATIVE_ROOT}"
         "BORING_BSSL_RUST_CPPLIB_${RUST_ENV_TARGET}=c++"
-        "LIBCLANG_PATH=${OHOS_LLVM_BIN}"
+        "LIBCLANG_PATH=${OHOS_LIBCLANG_PATH}"
         # bindgen drives libclang, whose resource dir is derived from the
         # invoking process rather than the SDK. Pass the OHOS target, sysroot
         # and clang builtin-header directory as shlex-quoted arguments.

@@ -80,6 +80,22 @@ export class OrbElement {
   }
 }
 
+/**
+ * 紧凑按钮前景按玻璃盘直径的百分比排版。圆心为 0，纵向范围依次为
+ * 徽标 [-42.5, -13.5]、标题 [-12, 10]、副标题 [11.5, 29.5]。
+ * 最下行靠近弧边，宽度要按该处的弦长留白，不能沿用圆心的可用宽度。
+ */
+export class OrbFace {
+  static readonly BADGE: number = 29;
+  static readonly ICON: number = 20;
+  static readonly GAP: number = 1.5;
+  static readonly OFFSET_Y: number = -6.5;
+  static readonly TITLE_WIDTH: number = 80;
+  static readonly TITLE_HEIGHT: number = 22;
+  static readonly SUB_WIDTH: number = 68;
+  static readonly SUB_HEIGHT: number = 18;
+}
+
 export class OrbLayout {
   /** 卫星光晕半径（vp，见 drawSatellite 的 radial gradient 半径） */
   static readonly BALL_EXTENT: number = 11;

@@ -275,6 +275,15 @@ pub struct MergeOutput {
     pub stats: MergeStats,
 }
 
+/// Output of `parse_all_proxies`: single-pass parse without cross-thread `LAST_ANCHORS`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ParseAllProxiesOutput {
+    pub total_groups: usize,
+    pub proxies: Vec<MergedProxy>,
+    pub stats: MergeStats,
+}
+
 /// Error returned by YAML parsing / merging operations.
 ///
 /// - `Merge`: global limit or fatal merge error (aborts the merge).
@@ -2720,6 +2729,39 @@ pub fn parse_proxy_item(item_lines: &[String]) -> Result<Option<MergedProxy>, Ya
     });
     let mut stats = MergeStats::default();
     parse_proxy_item_internal(item_lines, &anchors, &mut stats)
+}
+
+/// Parse every item in `proxies:` in one pass using file-scoped anchors on the current thread.
+/// Safe to execute on any worker thread without touching `LAST_ANCHORS`.
+pub fn parse_all_proxies(yaml: &str) -> Result<ParseAllProxiesOutput, YamlError> {
+    let anchors = collect_anchors_from_yaml(yaml);
+    let groups = proxy_item_groups_only(yaml);
+    let total_groups = groups.len();
+    let mut proxies: Vec<MergedProxy> = Vec::new();
+    let mut stats = MergeStats::default();
+    for item_lines in &groups {
+        let local = collect_anchors(item_lines);
+        let parsed = if local.is_empty() {
+            parse_proxy_item_internal(item_lines, &anchors, &mut stats)
+        } else {
+            let mut merged_anchors = anchors.clone();
+            for (k, v) in local {
+                merged_anchors.entry(k).or_insert(v);
+            }
+            parse_proxy_item_internal(item_lines, &merged_anchors, &mut stats)
+        };
+        match parsed {
+            Ok(Some(proxy)) => proxies.push(proxy),
+            Ok(None) => {}
+            Err(YamlError::Node(_)) => {}
+            Err(YamlError::Merge(msg)) => return Err(YamlError::Merge(msg)),
+        }
+    }
+    Ok(ParseAllProxiesOutput {
+        total_groups,
+        proxies,
+        stats,
+    })
 }
 
 fn parse_proxy_item_internal(

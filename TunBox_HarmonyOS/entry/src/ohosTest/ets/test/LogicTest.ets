@@ -1,4 +1,5 @@
 import { describe, it, expect } from '@ohos/hypium';
+import { SubscriptionService } from '../../../main/ets/commons/services/SubscriptionService';
 import { SubscriptionParser } from '../../../main/ets/commons/services/SubscriptionParser';
 import { ClashConfigGenerator } from '../../../main/ets/commons/services/ClashConfigGenerator';
 import { NodeCountryPolicy } from '../../../main/ets/commons/services/PublicIpService';
@@ -138,6 +139,47 @@ export default function logicTest() {
       const line = 'ssr://MS4yLjMuNDo4Mzg4Om9yaWdpbjphZXMtMjU2LWNmYjpwbGFpbjpjR0Z6YzNJPz9yZW1hcmtzPQ==';
       const nodes = SubscriptionParser.parse(line, 'sub1');
       expect(nodes.length >= 1).assertTrue();
+    });
+
+    it('subscription_sync_async_diagnostics', 0, async () => {
+      const first = 'trojan://demo@first.example:443#HK';
+      const input = [first, first, 'unknown://example', 'trojan://demo@second.example:443#HK'].join('\n');
+      const sync = SubscriptionParser.parseDetailed(input, 's');
+      const batch = await SubscriptionParser.parseDetailedAsync(input, 's');
+      expect(JSON.stringify(batch)).assertEqual(JSON.stringify(sync));
+      expect(batch.diagnostics.inputCount).assertEqual(4);
+      expect(batch.diagnostics.duplicateCount).assertEqual(1);
+      expect(batch.diagnostics.unsupportedTypes).assertEqual('unknown');
+      expect(batch.nodes.length).assertEqual(2);
+      expect(batch.nodes[1].id).assertEqual('s-2');
+      expect(batch.nodes[1].originalName).assertEqual('HK');
+      expect(batch.nodes[1].name).assertEqual('HK 2');
+    });
+
+    it('subscription_group_order_and_cycle', 0, () => {
+      const yaml = 'proxies:\n' +
+        '  - {name: A, type: ss, server: a.example, port: 443, cipher: aes-128-gcm, password: a}\n' +
+        '  - {name: B, type: ss, server: b.example, port: 443, cipher: aes-128-gcm, password: b}\n' +
+        'proxy-groups:\n' +
+        '  - {name: root, type: select, proxies: [child, A, child]}\n' +
+        '  - {name: child, type: select, proxies: [root, DIRECT, B]}\n';
+      const parsed = SubscriptionParser.parseDetailed(yaml, 'groups');
+      const svc = SubscriptionService.instance();
+      const nodes = svc.nodes;
+      const groups = svc.proxyGroups;
+      try {
+        svc.nodes = parsed.nodes;
+        svc.proxyGroups = parsed.groups;
+        const root = parsed.groups[0];
+        const direct = svc.groupMembersOf(root);
+        expect(direct.groups.length).assertEqual(1);
+        expect(direct.groups[0].name).assertEqual('child');
+        expect(direct.nodes.map((n: ProxyNode) => n.name).join(',')).assertEqual('A');
+        expect(svc.expandProxyGroup(root).map((n: ProxyNode) => n.name).join(',')).assertEqual('B,A');
+      } finally {
+        svc.nodes = nodes;
+        svc.proxyGroups = groups;
+      }
     });
 
     it('clash_yaml_parse', 0, () => {

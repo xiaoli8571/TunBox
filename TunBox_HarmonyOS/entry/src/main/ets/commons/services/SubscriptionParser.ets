@@ -10,10 +10,10 @@
  */
 import { ProxyNode, ProxyNodeType, Base64Codec } from '../models/ProxyNode';
 import { ProxyGroup } from '../models/ProxyGroup';
-import { MergedProxy, YamlMergeError, YamlMerger, YamlNodeError } from './YamlMerger';
+import { MergedProxy, YamlMerger, YamlParseAllResult } from './YamlMerger';
 import { AppLogger } from '../utils/AppLogger';
 // 2026-10-20（B6 旧解析器退场）：链接列表走**规范解析层**，不再走 ProxyNode.fromUri
-import { parse as parseUriNode, ParseError, ParsedNode } from '../subscription/UriNodeParser';
+import { parse as parseUriNode, parseBatchAsync as parseUriNodesBatchAsync, ParseError, ParsedNode } from '../subscription/UriNodeParser';
 // FlClash 全量照抄（2026-11-05 任务3）：解析层不再过滤信息条目、不再记台账；
 // UnusableLedger 引用保留在其余不可用路径（缺必填参数等），此处 import 已删。
 
@@ -64,17 +64,126 @@ export class SubscriptionNameAllocator {
   }
 }
 
+/** 单次解析独享计数、原名和去重索引，同步与原生批处理共用。 */
+class SubscriptionParseSession {
+  readonly text: string;
+  readonly subscriptionId: string;
+  readonly result: SubscriptionParseResult = new SubscriptionParseResult();
+  private seen: Set<string> = new Set<string>();
+  private nameAllocator: SubscriptionNameAllocator = new SubscriptionNameAllocator();
+  private unsupported: Set<string> = new Set<string>();
+  private counter: number = 0;
+
+  constructor(text: string, subscriptionId: string) {
+    this.text = text.replace(/^\uFEFF/, '');
+    this.subscriptionId = subscriptionId;
+    this.result.groups = SubscriptionParser.parseProxyGroups(this.text, subscriptionId);
+  }
+
+  private add(node: ProxyNode | null): void {
+    const diagnostics = this.result.diagnostics;
+    if (node === null) {
+      diagnostics.invalidCount = diagnostics.invalidCount + 1;
+      return;
+    }
+    // 必须在任何 alias、订阅前缀或重名后缀处理前冻结订阅原始名称。
+    // URI 与 Base64 分支都经过此入口；YAML 分支若已在映射层赋值则保持原值。
+    if (node.originalName.length === 0) {
+      node.originalName = node.name;
+    }
+    // 去重键须能区分"同地址不同凭据"的节点: YAML 条目无 rawUri, 只用 server:port 会
+    // 误伤共用落地服务器的多账号/多协议节点; 通知型重复后端(全字段一致)仍正常去重。
+    // name 必须参与去重键: 面板推广/公告条目常与真实节点共用 server:port:凭据, 仅
+    // 名字不同; 不含 name 会把它们当重复删掉(与 YamlMerger.identityFingerprint 同理)。
+    const key = `${node.name}:${node.server}:${node.port}:${node.proxyType.length > 0 ? node.proxyType : node.type}`
+      + `:${node.password}:${node.uuid}:${node.rawUri}`;
+    if (this.seen.has(key)) {
+      diagnostics.duplicateCount = diagnostics.duplicateCount + 1;
+      return;
+    }
+    this.seen.add(key);
+    node.name = this.nameAllocator.allocate(node.name);
+    this.result.nodes.push(node);
+  }
+
+  /** 明文中的说明行忽略，整段 Base64 解码出的非空非链接行记作无效。 */
+  forEachUri(text: string, decoded: boolean, accept: (uri: string) => void): void {
+    const diagnostics = this.result.diagnostics;
+    for (const line of text.split(/\r?\n/)) {
+      const uri = line.trim();
+      if (uri.length === 0) {
+        continue;
+      }
+      const match = uri.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
+      if (match === null) {
+        if (decoded) {
+          diagnostics.inputCount++;
+          diagnostics.invalidCount++;
+        }
+        continue;
+      }
+      diagnostics.inputCount++;
+      const scheme = match[1].toLowerCase();
+      if (ProxyNode.hasUriCodec(scheme)) {
+        accept(uri);
+      } else {
+        diagnostics.unsupportedCount++;
+        if (this.unsupported.size < 12) {
+          this.unsupported.add(scheme);
+        }
+      }
+    }
+    diagnostics.unsupportedTypes = Array.from(this.unsupported).join(',');
+  }
+
+  decodedLinks(): string {
+    if (this.result.nodes.length > 0) {
+      return '';
+    }
+    const decoded = Base64Codec.decodeBase64Url(this.text.replace(/\s+/g, ''));
+    return decoded.includes('://') ? decoded : '';
+  }
+
+  addParsed(parsed: ParsedNode | ParseError): void {
+    if (parsed instanceof ParseError) {
+      this.result.diagnostics.invalidCount++;
+      return;
+    }
+    this.add(ProxyNode.fromCanonical(parsed, this.subscriptionId, `${this.subscriptionId}-${this.counter++}`));
+  }
+
+  async parseBatch(text: string, decoded: boolean): Promise<void> {
+    const uris: string[] = [];
+    this.forEachUri(text, decoded, (uri: string): void => { uris.push(uri); });
+    if (uris.length > 0) {
+      const batch = await parseUriNodesBatchAsync(uris, this.subscriptionId);
+      for (const parsed of batch) {
+        this.addParsed(parsed);
+      }
+    }
+  }
+
+  addYaml(parsed: YamlParseAllResult): void {
+    const diagnostics = this.result.diagnostics;
+    const priorInvalid = diagnostics.invalidCount;
+    diagnostics.inputCount += parsed.totalGroups;
+    for (const merged of parsed.proxies) {
+      this.add(SubscriptionParser.mergedProxyToNode(merged, this.subscriptionId,
+        `${this.subscriptionId}-y${this.counter++}`));
+    }
+    diagnostics.unsupportedCount += parsed.skippedCount;
+    diagnostics.unsupportedTypes = parsed.skippedTypes;
+    const accounted = this.result.nodes.length + diagnostics.duplicateCount + diagnostics.unsupportedCount;
+    diagnostics.invalidCount = priorInvalid + Math.max(0, diagnostics.inputCount - accounted);
+  }
+
+  finish(): SubscriptionParseResult {
+    AppLogger.info(TAG, `parsed ${this.result.nodes.length} nodes for subscription ${this.subscriptionId}`);
+    return this.result;
+  }
+}
+
 export class SubscriptionParser {
-  /** 任意 scheme:// 形态都先按节点链接尝试；是否有解析器由 ProxyNode 注册表判定 */
-  private static isProxyUri(trimmed: string): boolean {
-    return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
-  }
-
-  private static uriScheme(trimmed: string): string {
-    const m = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//);
-    return m === null ? '' : m[1].toLowerCase();
-  }
-
   /**
    * 解析订阅文本，返回节点列表。
    * 顺序与 upstream 一致：先按行找 ssr:///ss:// 链接 → 整体 base64 解码后再找 → Clash YAML。
@@ -83,123 +192,34 @@ export class SubscriptionParser {
     return SubscriptionParser.parseDetailed(text, subscriptionId).nodes;
   }
 
-  /**
-   * 统一的可诊断解析入口。明文、整体 Base64 与 YAML 均逐条隔离失败，
-   * 重复、无效和未知协议不会静默消失。
-   */
   static parseDetailed(text: string, subscriptionId: string): SubscriptionParseResult {
-    const result = new SubscriptionParseResult();
-    const diagnostics = result.diagnostics;
-    const nodes: ProxyNode[] = [];
-    const seen = new Set<string>();
-    // 名称分配器：共享一次遍历内的名称索引。旧实现每个节点都重建
-    // `new Set(existing.map(...))`，1000 节点订阅即 ~50 万次 Set 插入（O(N²)），
-    // 这是解析路径上最贵的一步；分配器把后缀起点也记住，重新分配同名不会从 2 重试。
-    const nameAllocator = new SubscriptionNameAllocator();
-    let counter = 0;
-
-    const add = (node: ProxyNode | null): void => {
-      if (node === null) {
-        diagnostics.invalidCount = diagnostics.invalidCount + 1;
-        return;
-      }
-      // 必须在任何 alias、订阅前缀或重名后缀处理前冻结订阅原始名称。
-      // URI 与 Base64 分支都经过此入口；YAML 分支若已在映射层赋值则保持原值。
-      if (node.originalName.length === 0) {
-        node.originalName = node.name;
-      }
-      // 去重键须能区分"同地址不同凭据"的节点: YAML 条目无 rawUri, 只用 server:port 会
-      // 误伤共用落地服务器的多账号/多协议节点; 通知型重复后端(全字段一致)仍正常去重。
-      // name 必须参与去重键: 面板推广/公告条目常与真实节点共用 server:port:凭据, 仅
-      // 名字不同; 不含 name 会把它们当重复删掉(与 YamlMerger.identityFingerprint 同理)。
-      const key = `${node.name}:${node.server}:${node.port}:${node.proxyType.length > 0 ? node.proxyType : node.type}`
-        + `:${node.password}:${node.uuid}:${node.rawUri}`;
-      if (seen.has(key)) {
-        diagnostics.duplicateCount = diagnostics.duplicateCount + 1;
-        return;
-      }
-      seen.add(key);
-      node.name = nameAllocator.allocate(node.name);
-      nodes.push(node);
-    };
-
-    const normalized = text.replace(/^\uFEFF/, '');
-    result.groups = SubscriptionParser.parseProxyGroups(normalized, subscriptionId);
-    // scheme 注册表分发：有解析器 → 规范解析层 + add（去重/originalName 冻结），未识别 scheme → unsupported
-    // 2026-10-20（B6）：不再调 ProxyNode.fromUri —— 订阅链路统一走规范解析层
-    const addFromUri = (trimmed: string): void => {
-      diagnostics.inputCount = diagnostics.inputCount + 1;
-      const scheme = SubscriptionParser.uriScheme(trimmed);
-      if (ProxyNode.hasUriCodec(scheme)) {
-        const parsed: ParsedNode | ParseError = parseUriNode(trimmed, subscriptionId);
-        if (parsed instanceof ParseError) {
-          // 缺必填参数等 → 整条不可用（原因已进 UnusableLedger，UI 可见）
-          diagnostics.invalidCount = diagnostics.invalidCount + 1;
-          return;
-        }
-        const built = ProxyNode.fromCanonical(parsed, subscriptionId, `${subscriptionId}-${counter++}`);
-        if (built === null) {
-          diagnostics.invalidCount = diagnostics.invalidCount + 1;
-          return;
-        }
-        add(built);
-        return;
-      }
-      diagnostics.unsupportedCount = diagnostics.unsupportedCount + 1;
-      SubscriptionParser.noteUnsupported(diagnostics, trimmed);
-    };
-    // 1) 明文链接逐行解析
-    for (const line of normalized.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (trimmed.length === 0) {
-        continue;
-      }
-      if (SubscriptionParser.isProxyUri(trimmed)) {
-        addFromUri(trimmed);
-      }
+    const session = new SubscriptionParseSession(text, subscriptionId);
+    const parse = (uri: string): void => { session.addParsed(parseUriNode(uri, subscriptionId)); };
+    session.forEachUri(session.text, false, parse);
+    const decoded = session.decodedLinks();
+    if (decoded.length > 0) {
+      session.forEachUri(decoded, true, parse);
     }
-
-    // 2) 整体 Base64 解码后再解析（对应 subscription_parser_base64_part）
-    if (nodes.length === 0) {
-      const decoded = Base64Codec.decodeBase64Url(normalized.replace(/\s+/g, ''));
-      if (decoded.length > 0 && decoded.includes('://')) {
-        for (const line of decoded.split(/\r?\n/)) {
-          const trimmed = line.trim();
-          if (trimmed.length === 0) {
-            continue;
-          }
-          if (SubscriptionParser.isProxyUri(trimmed)) {
-            addFromUri(trimmed);
-          } else {
-            diagnostics.inputCount = diagnostics.inputCount + 1;
-            diagnostics.invalidCount = diagnostics.invalidCount + 1;
-          }
-        }
-      }
-    }
-
-    // 3) Clash YAML proxies 提取（对应 subscription_parser_yaml_part；完整 YAML 语义由 ClashConfigGenerator 的解析支持）
-    if (nodes.length === 0) {
-      const groups = YamlMerger.proxyItemGroups(normalized);
-      // 明文/base64 分支可能已计过数（链接全部解析失败时 nodes 仍为 0，会落到本分支）。
-      // 覆盖式重算会吞掉那些失败计数，诊断显示"输入 0 条"，用户无从知道节点为何变少 —— 改为增量聚合。
-      const priorInput = diagnostics.inputCount;
-      const priorInvalid = diagnostics.invalidCount;
-      diagnostics.inputCount = priorInput + groups.length;
+    if (session.result.nodes.length === 0) {
       YamlMerger.resetSkipStats();
-      const yamlNodes = SubscriptionParser.parseClashYaml(normalized, subscriptionId, counter);
-      for (const n of yamlNodes) {
-        add(n);
-      }
-      diagnostics.unsupportedCount = diagnostics.unsupportedCount + YamlMerger.lastSkippedCount;
-      diagnostics.unsupportedTypes = YamlMerger.lastSkippedTypes;
-      const accounted = nodes.length + diagnostics.duplicateCount + diagnostics.unsupportedCount;
-      diagnostics.invalidCount = priorInvalid + Math.max(0, diagnostics.inputCount - accounted);
+      session.addYaml(YamlMerger.parseAllProxies(session.text));
     }
+    return session.finish();
+  }
 
-    AppLogger.info(TAG, `parsed ${nodes.length} nodes for subscription ${subscriptionId}`);
-    result.nodes = nodes;
-    return result;
+  /** 保持批量 URI 和整表 YAML 在原生后台线程解析。 */
+  static async parseDetailedAsync(text: string, subscriptionId: string): Promise<SubscriptionParseResult> {
+    const session = new SubscriptionParseSession(text, subscriptionId);
+    await session.parseBatch(session.text, false);
+    const decoded = session.decodedLinks();
+    if (decoded.length > 0) {
+      await session.parseBatch(decoded, true);
+    }
+    if (session.result.nodes.length === 0) {
+      YamlMerger.resetSkipStats();
+      session.addYaml(await YamlMerger.parseAllProxiesAsync(session.text));
+    }
+    return session.finish();
   }
 
   /**
@@ -567,21 +587,6 @@ export class SubscriptionParser {
     return trimmed;
   }
 
-  private static noteUnsupported(diagnostics: SubscriptionParseDiagnostics, uri: string): void {
-    const sep = uri.indexOf('://');
-    const type = sep > 0 ? uri.substring(0, sep).toLowerCase() : 'unknown';
-    const types = new Set<string>();
-    for (const item of diagnostics.unsupportedTypes.split(',')) {
-      if (item.length > 0) {
-        types.add(item);
-      }
-    }
-    if (types.size < 12) {
-      types.add(type);
-    }
-    diagnostics.unsupportedTypes = Array.from(types).join(',');
-  }
-
   /** 节点重名规整（对应 subscription_parser_naming_part）：重名追加序号 */
   static dedupName(existing: ProxyNode[], name: string): string {
     const base = name.length > 0 ? name : 'node';
@@ -594,64 +599,53 @@ export class SubscriptionParser {
     return finalName;
   }
 
+  static mergedProxyToNode(merged: MergedProxy, subscriptionId: string, nodeId: string): ProxyNode {
+    const node = new ProxyNode();
+    node.id = nodeId;
+    node.subscriptionId = subscriptionId;
+    node.name = merged.name;
+    node.server = merged.server;
+    node.port = merged.port;
+    node.password = merged.password;
+    node.method = merged.cipher;
+    node.protocol = merged.protocol;
+    node.protocolParam = merged.protocolParam;
+    node.obfs = merged.obfs;
+    node.obfsParam = merged.obfsParam;
+    node.proxyType = merged.type;
+    node.type = merged.type === 'ssr' ? ProxyNodeType.SSR
+      : (merged.type === 'ss' ? ProxyNodeType.SS : ProxyNodeType.UNKNOWN);
+    node.uuid = merged.uuid;
+    node.alterId = merged.alterId;
+    node.udp = merged.udp;
+    node.network = merged.network;
+    node.tls = merged.tls;
+    node.servername = merged.servername;
+    node.skipCertVerify = merged.skipCertVerify;
+    node.flow = merged.flow;
+    node.clientFingerprint = merged.clientFingerprint;
+    node.certFingerprint = merged.certFingerprint;
+    node.realityPublicKey = merged.realityPublicKey;
+    node.realityShortId = merged.realityShortId;
+    node.wsPath = merged.wsPath;
+    node.wsHost = merged.wsHost;
+    node.grpcServiceName = merged.grpcServiceName;
+    node.hyUp = merged.hyUp;
+    node.hyDown = merged.hyDown;
+    node.alpnList = merged.alpnList;
+    node.extraOpts = merged.extraOpts;
+    node.rawYaml = '';
+    return node;
+  }
+
   /** Clash YAML 统一复用 YamlMerger 的受限结构化解析，坏节点按条目隔离。 */
   static parseClashYaml(text: string, subscriptionId: string, startCounter: number): ProxyNode[] {
     const out: ProxyNode[] = [];
     let counter = startCounter;
-    for (const itemLines of YamlMerger.proxyItemGroups(text)) {
-      let merged: MergedProxy | null = null;
-      try {
-        merged = YamlMerger.parseProxyItem(itemLines);
-      } catch (e) {
-        if (e instanceof YamlNodeError) {
-          continue;
-        }
-        if (e instanceof YamlMergeError) {
-          throw e;
-        }
-        continue;
-      }
-      if (merged === null) {
-        continue;
-      }
-      const node = new ProxyNode();
-      node.id = `${subscriptionId}-y${counter++}`;
-      node.subscriptionId = subscriptionId;
-      node.name = merged.name;
-      node.server = merged.server;
-      node.port = merged.port;
-      node.password = merged.password;
-      node.method = merged.cipher;
-      node.protocol = merged.protocol;
-      node.protocolParam = merged.protocolParam;
-      node.obfs = merged.obfs;
-      node.obfsParam = merged.obfsParam;
-      node.proxyType = merged.type;
-      node.type = merged.type === 'ssr' ? ProxyNodeType.SSR
-        : (merged.type === 'ss' ? ProxyNodeType.SS : ProxyNodeType.UNKNOWN);
-      node.uuid = merged.uuid;
-      node.alterId = merged.alterId;
-      node.udp = merged.udp;
-      node.network = merged.network;
-      node.tls = merged.tls;
-      node.servername = merged.servername;
-      node.skipCertVerify = merged.skipCertVerify;
-      node.flow = merged.flow;
-      node.clientFingerprint = merged.clientFingerprint;
-      node.certFingerprint = merged.certFingerprint;
-      node.realityPublicKey = merged.realityPublicKey;
-      node.realityShortId = merged.realityShortId;
-      node.wsPath = merged.wsPath;
-      node.wsHost = merged.wsHost;
-      node.grpcServiceName = merged.grpcServiceName;
-      node.hyUp = merged.hyUp;
-      node.hyDown = merged.hyDown;
-      node.alpnList = merged.alpnList;
-      node.extraOpts = merged.extraOpts;
-      node.rawYaml = '';
+    for (const merged of YamlMerger.parseAllProxies(text).proxies) {
       // FlClash 全量照抄（2026-11-05 任务3）：信息条目过滤删除 —— 节点集合以内核
       // /proxies 为唯一真源，App 解析层不再滤「剩余流量」类条目（旧过滤是自造准入）。
-      out.push(node);
+      out.push(SubscriptionParser.mergedProxyToNode(merged, subscriptionId, `${subscriptionId}-y${counter++}`));
     }
     return out;
   }

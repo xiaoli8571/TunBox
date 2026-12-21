@@ -124,6 +124,7 @@ export class YamlTopLevelBlock {
 
 export interface ClashConfigGeneratorNativeBackend {
   clashGenerate(requestJson: string): string;
+  clashGenerateAsync?(requestJson: string): Promise<string>;
   clashValidateYamlOverride(text: string): boolean;
   clashNormalizeRuleLine(rule: string): string;
   clashSafeGroupUrl(raw: string): string;
@@ -248,6 +249,148 @@ export class ClashConfigGenerator {
     }
   }
 
+  private static buildNativeGeneratePayload(selectedNode: ProxyNode, allNodes: ProxyNode[], settings: AppSettings,
+    mixedPort: number, apiPort: number, dnsPort: number, apiSecret: string, useGeoip: boolean,
+    ipv6Enabled: boolean, proxyHosts: Record<string, string>,
+    tunEnabled: boolean, proxyGroups: ProxyGroup[],
+    ruleProviderReady: boolean,
+    subscriptionRules: string[], subscriptionRuleProviders: string,
+    subscriptionDnsUpstreams: SubDnsUpstream[], subscriptionDnsPolicies: string[][],
+    useDefaultRouting: boolean): RustGenerateRequestPayload {
+    const payload = new RustGenerateRequestPayload();
+    payload.selectedNode = selectedNode;
+    payload.allNodes = allNodes;
+    payload.settings = settings;
+    payload.mixedPort = mixedPort;
+    payload.apiPort = apiPort;
+    payload.dnsPort = dnsPort;
+    payload.apiSecret = apiSecret;
+    payload.useGeoip = useGeoip;
+    payload.ipv6Enabled = ipv6Enabled;
+    payload.proxyHosts = proxyHosts;
+    payload.tunEnabled = tunEnabled;
+    payload.proxyGroups = proxyGroups;
+    payload.ruleProviderReady = ruleProviderReady;
+    payload.subscriptionRules = subscriptionRules;
+    payload.subscriptionRuleProviders = subscriptionRuleProviders;
+    payload.subscriptionDnsUpstreams = subscriptionDnsUpstreams;
+    payload.subscriptionDnsPolicies = subscriptionDnsPolicies;
+    payload.useDefaultRouting = useDefaultRouting;
+    payload.rawPassthroughEnabled = ClashConfigGenerator.rawPassthroughEnabled;
+    const rawBodies: Record<string, string> = {};
+    for (const n of allNodes) {
+      if (n.subscriptionId.length > 0 && rawBodies[n.subscriptionId] === undefined) {
+        const b = RawBodyCache.get(n.subscriptionId);
+        if (b.length > 0) {
+          rawBodies[n.subscriptionId] = b;
+        }
+      }
+    }
+    for (const entry of RawSubscriptionStore.active()) {
+      if (entry.subscriptionId.length > 0 && rawBodies[entry.subscriptionId] === undefined) {
+        const b = RawBodyCache.get(entry.subscriptionId);
+        if (b.length > 0) {
+          rawBodies[entry.subscriptionId] = b;
+        }
+      }
+      const pe = new RustRawProviderEntryPayload();
+      pe.subscriptionId = entry.subscriptionId;
+      pe.providerName = entry.providerName;
+      pe.providerPath = entry.providerPath;
+      pe.filePath = entry.filePath;
+      pe.bytes = entry.bytes;
+      pe.nodeEstimate = entry.nodeEstimate;
+      pe.fileExists = RawSubscriptionStore.has(entry.subscriptionId);
+      payload.activeRawProviders.push(pe);
+    }
+    payload.rawBodies = rawBodies;
+    return payload;
+  }
+
+  private static applyNativeGenerateResponse(rawResp: string, allNodes: ProxyNode[]): string {
+    const resp = JSON.parse(rawResp) as Record<string, Object>;
+    const dsObj = resp['dropStats'];
+    if (dsObj !== null && dsObj !== undefined && typeof dsObj === 'object') {
+      const dsRec = dsObj as Record<string, Object>;
+      const ds = new ProxyDropStats();
+      ds.total = typeof dsRec['total'] === 'number' ? dsRec['total'] as number : 0;
+      ds.kept = typeof dsRec['kept'] === 'number' ? dsRec['kept'] as number : 0;
+      ds.unsupportedProtocol = typeof dsRec['unsupportedProtocol'] === 'number' ? dsRec['unsupportedProtocol'] as number : 0;
+      ds.unsafeText = typeof dsRec['unsafeText'] === 'number' ? dsRec['unsafeText'] as number : 0;
+      ds.missingFields = typeof dsRec['missingFields'] === 'number' ? dsRec['missingFields'] as number : 0;
+      ds.invalidPort = typeof dsRec['invalidPort'] === 'number' ? dsRec['invalidPort'] as number : 0;
+      ds.missingCredential = typeof dsRec['missingCredential'] === 'number' ? dsRec['missingCredential'] as number : 0;
+      ds.samples = typeof dsRec['samples'] === 'string' ? dsRec['samples'] as string : '';
+      ClashConfigGenerator.lastDropStats = ds;
+      if (ds.hasDrop()) {
+        ClashConfigGenerator.notifyDroppedNodes(ds, '生成配置时');
+      }
+    }
+    if (resp['ok'] !== true) {
+      const errText = typeof resp['error'] === 'string' ? resp['error'] as string : '生成配置失败';
+      throw new Error(errText);
+    }
+    ClashConfigGenerator.lastEffectiveNodeName =
+      typeof resp['effectiveNodeName'] === 'string' ? resp['effectiveNodeName'] as string : '';
+    ClashConfigGenerator.lastSkippedUserRules =
+      typeof resp['skippedUserRules'] === 'number' ? resp['skippedUserRules'] as number : 0;
+    ClashConfigGenerator.rawPassthroughCount =
+      typeof resp['rawPassthroughCount'] === 'number' ? resp['rawPassthroughCount'] as number : 0;
+    const psObj = resp['providerStats'];
+    if (psObj !== null && psObj !== undefined && typeof psObj === 'object') {
+      const psRec = psObj as Record<string, Object>;
+      const ps = new RawProviderStats();
+      ps.enabled = psRec['enabled'] === true;
+      ps.candidates = typeof psRec['candidates'] === 'number' ? psRec['candidates'] as number : 0;
+      ps.emitted = typeof psRec['emitted'] === 'number' ? psRec['emitted'] as number : 0;
+      ps.missingFiles = typeof psRec['missingFiles'] === 'number' ? psRec['missingFiles'] as number : 0;
+      ps.orphaned = typeof psRec['orphaned'] === 'number' ? psRec['orphaned'] as number : 0;
+      ps.nameConflicts = typeof psRec['nameConflicts'] === 'number' ? psRec['nameConflicts'] as number : 0;
+      ps.nameMismatch = typeof psRec['nameMismatch'] === 'number' ? psRec['nameMismatch'] as number : 0;
+      ps.pathMode = typeof psRec['pathMode'] === 'string' ? psRec['pathMode'] as string : 'relative';
+      ps.providerNames = typeof psRec['providerNames'] === 'string' ? psRec['providerNames'] as string : '';
+      ClashConfigGenerator.lastProviderStats = ps;
+    }
+    // Keep in-place node name deduplication side effect on valid nodes consistent with ArkTS path
+    const validNodes: ProxyNode[] = [];
+    for (const n of allNodes) {
+      if (ClashConfigGenerator.dropReasonFor(n) === ProxyDropReason.NONE) {
+        validNodes.push(n);
+      }
+    }
+    ClashConfigGenerator.ensureUniqueProxyNames(validNodes);
+    return typeof resp['yaml'] === 'string' ? resp['yaml'] as string : '';
+  }
+
+  /**
+   * 异步生成一份 mihomo YAML：将 Rust 侧大型配置拼装与序列化移出 UI 线程。
+   * 无原生异步接口时（如 Node 侧单元测试）透明回退到同步 `generate`。
+   */
+  static async generateAsync(selectedNode: ProxyNode, allNodes: ProxyNode[], settings: AppSettings,
+    mixedPort: number, apiPort: number, dnsPort: number, apiSecret: string, useGeoip: boolean = true,
+    ipv6Enabled: boolean = false, proxyHosts: Record<string, string> = {},
+    tunEnabled: boolean = true, proxyGroups: ProxyGroup[] = [],
+    ruleProviderReady: boolean = true,
+    subscriptionRules: string[] = [], subscriptionRuleProviders: string = '',
+    subscriptionDnsUpstreams: SubDnsUpstream[] = [], subscriptionDnsPolicies: string[][] = [],
+    useDefaultRouting: boolean = true): Promise<string> {
+    if (ClashConfigGenerator.nativeBackend !== null
+      && ClashConfigGenerator.nativeBackend.clashGenerateAsync !== undefined) {
+      const payload = ClashConfigGenerator.buildNativeGeneratePayload(
+        selectedNode, allNodes, settings, mixedPort, apiPort, dnsPort, apiSecret,
+        useGeoip, ipv6Enabled, proxyHosts, tunEnabled, proxyGroups, ruleProviderReady,
+        subscriptionRules, subscriptionRuleProviders, subscriptionDnsUpstreams,
+        subscriptionDnsPolicies, useDefaultRouting);
+      const rawResp = await ClashConfigGenerator.nativeBackend.clashGenerateAsync(JSON.stringify(payload));
+      return ClashConfigGenerator.applyNativeGenerateResponse(rawResp, allNodes);
+    }
+    return ClashConfigGenerator.generateInArkTs(
+      selectedNode, allNodes, settings, mixedPort, apiPort, dnsPort, apiSecret,
+      useGeoip, ipv6Enabled, proxyHosts, tunEnabled, proxyGroups, ruleProviderReady,
+      subscriptionRules, subscriptionRuleProviders, subscriptionDnsUpstreams,
+      subscriptionDnsPolicies, useDefaultRouting);
+  }
+
   /**
    * 生成一份 mihomo YAML。
    *
@@ -264,108 +407,29 @@ export class ClashConfigGenerator {
     subscriptionDnsUpstreams: SubDnsUpstream[] = [], subscriptionDnsPolicies: string[][] = [],
     useDefaultRouting: boolean = true): string {
     if (ClashConfigGenerator.nativeBackend !== null) {
-      const payload = new RustGenerateRequestPayload();
-      payload.selectedNode = selectedNode;
-      payload.allNodes = allNodes;
-      payload.settings = settings;
-      payload.mixedPort = mixedPort;
-      payload.apiPort = apiPort;
-      payload.dnsPort = dnsPort;
-      payload.apiSecret = apiSecret;
-      payload.useGeoip = useGeoip;
-      payload.ipv6Enabled = ipv6Enabled;
-      payload.proxyHosts = proxyHosts;
-      payload.tunEnabled = tunEnabled;
-      payload.proxyGroups = proxyGroups;
-      payload.ruleProviderReady = ruleProviderReady;
-      payload.subscriptionRules = subscriptionRules;
-      payload.subscriptionRuleProviders = subscriptionRuleProviders;
-      payload.subscriptionDnsUpstreams = subscriptionDnsUpstreams;
-      payload.subscriptionDnsPolicies = subscriptionDnsPolicies;
-      payload.useDefaultRouting = useDefaultRouting;
-      payload.rawPassthroughEnabled = ClashConfigGenerator.rawPassthroughEnabled;
-      const rawBodies: Record<string, string> = {};
-      for (const n of allNodes) {
-        if (n.subscriptionId.length > 0 && rawBodies[n.subscriptionId] === undefined) {
-          const b = RawBodyCache.get(n.subscriptionId);
-          if (b.length > 0) {
-            rawBodies[n.subscriptionId] = b;
-          }
-        }
-      }
-      for (const entry of RawSubscriptionStore.active()) {
-        if (entry.subscriptionId.length > 0 && rawBodies[entry.subscriptionId] === undefined) {
-          const b = RawBodyCache.get(entry.subscriptionId);
-          if (b.length > 0) {
-            rawBodies[entry.subscriptionId] = b;
-          }
-        }
-        const pe = new RustRawProviderEntryPayload();
-        pe.subscriptionId = entry.subscriptionId;
-        pe.providerName = entry.providerName;
-        pe.providerPath = entry.providerPath;
-        pe.filePath = entry.filePath;
-        pe.bytes = entry.bytes;
-        pe.nodeEstimate = entry.nodeEstimate;
-        pe.fileExists = RawSubscriptionStore.has(entry.subscriptionId);
-        payload.activeRawProviders.push(pe);
-      }
-      payload.rawBodies = rawBodies;
-
+      const payload = ClashConfigGenerator.buildNativeGeneratePayload(
+        selectedNode, allNodes, settings, mixedPort, apiPort, dnsPort, apiSecret,
+        useGeoip, ipv6Enabled, proxyHosts, tunEnabled, proxyGroups, ruleProviderReady,
+        subscriptionRules, subscriptionRuleProviders, subscriptionDnsUpstreams,
+        subscriptionDnsPolicies, useDefaultRouting);
       const rawResp = ClashConfigGenerator.nativeBackend.clashGenerate(JSON.stringify(payload));
-      const resp = JSON.parse(rawResp) as Record<string, Object>;
-      const dsObj = resp['dropStats'];
-      if (dsObj !== null && dsObj !== undefined && typeof dsObj === 'object') {
-        const dsRec = dsObj as Record<string, Object>;
-        const ds = new ProxyDropStats();
-        ds.total = typeof dsRec['total'] === 'number' ? dsRec['total'] as number : 0;
-        ds.kept = typeof dsRec['kept'] === 'number' ? dsRec['kept'] as number : 0;
-        ds.unsupportedProtocol = typeof dsRec['unsupportedProtocol'] === 'number' ? dsRec['unsupportedProtocol'] as number : 0;
-        ds.unsafeText = typeof dsRec['unsafeText'] === 'number' ? dsRec['unsafeText'] as number : 0;
-        ds.missingFields = typeof dsRec['missingFields'] === 'number' ? dsRec['missingFields'] as number : 0;
-        ds.invalidPort = typeof dsRec['invalidPort'] === 'number' ? dsRec['invalidPort'] as number : 0;
-        ds.missingCredential = typeof dsRec['missingCredential'] === 'number' ? dsRec['missingCredential'] as number : 0;
-        ds.samples = typeof dsRec['samples'] === 'string' ? dsRec['samples'] as string : '';
-        ClashConfigGenerator.lastDropStats = ds;
-        if (ds.hasDrop()) {
-          ClashConfigGenerator.notifyDroppedNodes(ds, '生成配置时');
-        }
-      }
-      if (resp['ok'] !== true) {
-        const errText = typeof resp['error'] === 'string' ? resp['error'] as string : '生成配置失败';
-        throw new Error(errText);
-      }
-      ClashConfigGenerator.lastEffectiveNodeName =
-        typeof resp['effectiveNodeName'] === 'string' ? resp['effectiveNodeName'] as string : '';
-      ClashConfigGenerator.lastSkippedUserRules =
-        typeof resp['skippedUserRules'] === 'number' ? resp['skippedUserRules'] as number : 0;
-      ClashConfigGenerator.rawPassthroughCount =
-        typeof resp['rawPassthroughCount'] === 'number' ? resp['rawPassthroughCount'] as number : 0;
-      const psObj = resp['providerStats'];
-      if (psObj !== null && psObj !== undefined && typeof psObj === 'object') {
-        const psRec = psObj as Record<string, Object>;
-        const ps = new RawProviderStats();
-        ps.enabled = psRec['enabled'] === true;
-        ps.candidates = typeof psRec['candidates'] === 'number' ? psRec['candidates'] as number : 0;
-        ps.emitted = typeof psRec['emitted'] === 'number' ? psRec['emitted'] as number : 0;
-        ps.missingFiles = typeof psRec['missingFiles'] === 'number' ? psRec['missingFiles'] as number : 0;
-        ps.orphaned = typeof psRec['orphaned'] === 'number' ? psRec['orphaned'] as number : 0;
-        ps.nameConflicts = typeof psRec['nameConflicts'] === 'number' ? psRec['nameConflicts'] as number : 0;
-        ps.nameMismatch = typeof psRec['nameMismatch'] === 'number' ? psRec['nameMismatch'] as number : 0;
-        ps.pathMode = typeof psRec['pathMode'] === 'string' ? psRec['pathMode'] as string : 'relative';
-        ps.providerNames = typeof psRec['providerNames'] === 'string' ? psRec['providerNames'] as string : '';
-        ClashConfigGenerator.lastProviderStats = ps;
-      }
-      // Keep in-place node name deduplication side effect on valid nodes consistent with ArkTS path
-      const validNodes: ProxyNode[] = [];
-      for (const n of allNodes) {
-        if (ClashConfigGenerator.dropReasonFor(n) === ProxyDropReason.NONE) {
-          validNodes.push(n);
-        }
-      }
-      ClashConfigGenerator.ensureUniqueProxyNames(validNodes);
-      return typeof resp['yaml'] === 'string' ? resp['yaml'] as string : '';
+      return ClashConfigGenerator.applyNativeGenerateResponse(rawResp, allNodes);
     }
+    return ClashConfigGenerator.generateInArkTs(
+      selectedNode, allNodes, settings, mixedPort, apiPort, dnsPort, apiSecret,
+      useGeoip, ipv6Enabled, proxyHosts, tunEnabled, proxyGroups, ruleProviderReady,
+      subscriptionRules, subscriptionRuleProviders, subscriptionDnsUpstreams,
+      subscriptionDnsPolicies, useDefaultRouting);
+  }
+
+  private static generateInArkTs(selectedNode: ProxyNode, allNodes: ProxyNode[], settings: AppSettings,
+    mixedPort: number, apiPort: number, dnsPort: number, apiSecret: string, useGeoip: boolean = true,
+    ipv6Enabled: boolean = false, proxyHosts: Record<string, string> = {},
+    tunEnabled: boolean = true, proxyGroups: ProxyGroup[] = [],
+    ruleProviderReady: boolean = true,
+    subscriptionRules: string[] = [], subscriptionRuleProviders: string = '',
+    subscriptionDnsUpstreams: SubDnsUpstream[] = [], subscriptionDnsPolicies: string[][] = [],
+    useDefaultRouting: boolean = true): string {
     const lines: string[] = [];
 
     lines.push('mixed-port: ' + mixedPort);

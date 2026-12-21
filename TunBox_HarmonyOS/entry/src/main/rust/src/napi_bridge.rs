@@ -200,14 +200,15 @@ unsafe fn throw_error(env: napi_env, msg: &str) -> napi_value {
     ptr::null_mut()
 }
 
-type AsyncCompleteFn<T> = Box<dyn FnOnce(napi_env, napi_status, T) -> napi_value>;
+type AsyncCompleteFn<T> =
+    Box<dyn FnOnce(napi_env, napi_status, Option<T>) -> Result<napi_value, napi_value>>;
 
 /// Generic safe async work runner for Promise-returning N-API methods.
 struct GenericAsyncTask<T> {
     work: napi_async_work,
     deferred: napi_deferred,
     run: Option<Box<dyn FnOnce() -> T + Send>>,
-    complete: Option<AsyncCompleteFn<T>>,
+    complete: AsyncCompleteFn<T>,
     result: Option<T>,
 }
 
@@ -227,14 +228,11 @@ unsafe extern "C" fn generic_complete<T>(env: napi_env, status: napi_status, dat
     if data.is_null() {
         return;
     }
-    let mut task = Box::from_raw(data as *mut GenericAsyncTask<T>);
-    if let (Some(complete), Some(res)) = (task.complete.take(), task.result.take()) {
-        let js_val = complete(env, status, res);
-        napi_resolve_deferred(env, task.deferred, js_val);
-    } else {
-        let undef = make_undefined(env);
-        napi_resolve_deferred(env, task.deferred, undef);
-    }
+    let task = Box::from_raw(data as *mut GenericAsyncTask<T>);
+    match (task.complete)(env, status, task.result) {
+        Ok(value) => napi_resolve_deferred(env, task.deferred, value),
+        Err(error) => napi_reject_deferred(env, task.deferred, error),
+    };
     if !task.work.is_null() {
         napi_delete_async_work(env, task.work);
     }
@@ -247,6 +245,25 @@ unsafe fn spawn_async_promise<T: Send + 'static>(
     complete: impl FnOnce(napi_env, napi_status, T) -> napi_value + 'static,
     on_queue_fail: impl FnOnce(napi_env, napi_deferred),
 ) -> napi_value {
+    queue_async_work(
+        env, resource_name, run,
+        move |env, status, result| Ok(match result {
+            Some(value) => complete(env, status, value),
+            None => make_undefined(env),
+        }),
+        on_queue_fail,
+    )
+}
+
+// Keep queue failure separate from completion: each API has its own fallback.
+// An absent worker result resolves to undefined for ordinary jobs, but rejects decompression.
+unsafe fn queue_async_work<T: Send + 'static>(
+    env: napi_env,
+    resource_name: &str,
+    run: impl FnOnce() -> T + Send + 'static,
+    complete: impl FnOnce(napi_env, napi_status, Option<T>) -> Result<napi_value, napi_value> + 'static,
+    on_queue_fail: impl FnOnce(napi_env, napi_deferred),
+) -> napi_value {
     let mut deferred = ptr::null_mut();
     let mut promise = ptr::null_mut();
     if napi_create_promise(env, &mut deferred, &mut promise) != NAPI_OK {
@@ -256,7 +273,7 @@ unsafe fn spawn_async_promise<T: Send + 'static>(
         work: ptr::null_mut(),
         deferred,
         run: Some(Box::new(run)),
-        complete: Some(Box::new(complete)),
+        complete: Box::new(complete),
         result: None,
     });
     let raw = Box::into_raw(task);
@@ -280,6 +297,21 @@ unsafe fn spawn_async_promise<T: Send + 'static>(
         on_queue_fail(env, boxed.deferred);
     }
     promise
+}
+
+unsafe fn spawn_string_promise(
+    env: napi_env,
+    resource_name: &str,
+    run: impl FnOnce() -> String + Send + 'static,
+    queue_fallback: &str,
+) -> napi_value {
+    spawn_async_promise(
+        env, resource_name, run,
+        |env, _status, out| make_string(env, &out),
+        |env, deferred| {
+            napi_resolve_deferred(env, deferred, make_string(env, queue_fallback));
+        },
+    )
 }
 
 // ────────────────────────── Phase 1: Core Bridge Exports (18) ──────────────────────────
@@ -526,15 +558,11 @@ unsafe extern "C" fn napi_fetch_text(env: napi_env, info: napi_callback_info) ->
     if !validate_fetch_args(&url, &ua, &auth, proxy_port) {
         return throw_error(env, "Invalid fetch arguments");
     }
-    spawn_async_promise(
+    spawn_string_promise(
         env,
         "FetchText",
         move || core_ohos::execute_fetch_text(&url, &ua, &auth, proxy_port, physical_net_id),
-        |env, _status, out| make_string(env, &out),
-        |env, deferred| {
-            let val = make_string(env, "{\"body\":\"\",\"error\":\"fetch worker unavailable\"}");
-            napi_resolve_deferred(env, deferred, val);
-        },
+        "{\"body\":\"\",\"error\":\"fetch worker unavailable\"}",
     )
 }
 
@@ -582,18 +610,42 @@ unsafe extern "C" fn napi_set_physical_net_id(env: napi_env, info: napi_callback
 
 const MAX_LOGIC_STR_BYTES: usize = 32 * 1024 * 1024;
 
+unsafe fn arg_string<const N: usize>(
+    env: napi_env,
+    argc: usize,
+    argv: &[napi_value; N],
+    idx: usize,
+) -> String {
+    arg_string_limited(env, argc, argv, idx, MAX_LOGIC_STR_BYTES)
+}
+
+unsafe fn arg_string_limited(
+    env: napi_env, argc: usize, argv: &[napi_value], idx: usize, limit: usize,
+) -> String {
+    if argc > idx {
+        read_utf8_string(env, argv[idx], limit).unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+unsafe fn first_string(env: napi_env, info: napi_callback_info) -> String {
+    let (argc, argv) = get_args::<1>(env, info);
+    arg_string(env, argc, &argv, 0)
+}
+
+unsafe fn arg_number(env: napi_env, argc: usize, argv: &[napi_value], idx: usize) -> f64 {
+    if argc > idx {
+        read_f64(env, argv[idx]).unwrap_or(0.0)
+    } else {
+        0.0
+    }
+}
+
 unsafe extern "C" fn napi_backup_encrypt(env: napi_env, info: napi_callback_info) -> napi_value {
     let (argc, argv) = get_args::<2>(env, info);
-    let plain = if argc >= 1 {
-        read_utf8_string(env, argv[0], MAX_LOGIC_STR_BYTES).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let pw = if argc >= 2 {
-        read_utf8_string(env, argv[1], 4096).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let plain = arg_string(env, argc, &argv, 0);
+    let pw = arg_string_limited(env, argc, &argv, 1, 4096);
     make_string(env, &backup_crypto::encrypt_json(&plain, &pw))
 }
 
@@ -602,43 +654,20 @@ unsafe extern "C" fn napi_backup_encrypt_async(
     info: napi_callback_info,
 ) -> napi_value {
     let (argc, argv) = get_args::<2>(env, info);
-    let plain = if argc >= 1 {
-        read_utf8_string(env, argv[0], MAX_LOGIC_STR_BYTES).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let pw = if argc >= 2 {
-        read_utf8_string(env, argv[1], 4096).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    spawn_async_promise(
+    let plain = arg_string(env, argc, &argv, 0);
+    let pw = arg_string_limited(env, argc, &argv, 1, 4096);
+    spawn_string_promise(
         env,
         "BackupEncrypt",
         move || backup_crypto::encrypt_json(&plain, &pw),
-        |env, _status, out| make_string(env, &out),
-        |env, deferred| {
-            let val = make_string(
-                env,
-                "{\"ok\":false,\"text\":\"\",\"message\":\"加密失败，请重试\",\"err\":\"worker unavailable\"}",
-            );
-            napi_resolve_deferred(env, deferred, val);
-        },
+        "{\"ok\":false,\"text\":\"\",\"message\":\"加密失败，请重试\",\"err\":\"worker unavailable\"}",
     )
 }
 
 unsafe extern "C" fn napi_backup_decrypt(env: napi_env, info: napi_callback_info) -> napi_value {
     let (argc, argv) = get_args::<2>(env, info);
-    let envelope = if argc >= 1 {
-        read_utf8_string(env, argv[0], MAX_LOGIC_STR_BYTES).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let pw = if argc >= 2 {
-        read_utf8_string(env, argv[1], 4096).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let envelope = arg_string(env, argc, &argv, 0);
+    let pw = arg_string_limited(env, argc, &argv, 1, 4096);
     make_string(env, &backup_crypto::decrypt_json(&envelope, &pw))
 }
 
@@ -647,28 +676,13 @@ unsafe extern "C" fn napi_backup_decrypt_async(
     info: napi_callback_info,
 ) -> napi_value {
     let (argc, argv) = get_args::<2>(env, info);
-    let envelope = if argc >= 1 {
-        read_utf8_string(env, argv[0], MAX_LOGIC_STR_BYTES).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let pw = if argc >= 2 {
-        read_utf8_string(env, argv[1], 4096).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    spawn_async_promise(
+    let envelope = arg_string(env, argc, &argv, 0);
+    let pw = arg_string_limited(env, argc, &argv, 1, 4096);
+    spawn_string_promise(
         env,
         "BackupDecrypt",
         move || backup_crypto::decrypt_json(&envelope, &pw),
-        |env, _status, out| make_string(env, &out),
-        |env, deferred| {
-            let val = make_string(
-                env,
-                "{\"ok\":false,\"text\":\"\",\"message\":\"解密失败：密码错误或文件已损坏\",\"err\":\"worker unavailable\"}",
-            );
-            napi_resolve_deferred(env, deferred, val);
-        },
+        "{\"ok\":false,\"text\":\"\",\"message\":\"解密失败：密码错误或文件已损坏\",\"err\":\"worker unavailable\"}",
     )
 }
 
@@ -676,12 +690,7 @@ unsafe extern "C" fn napi_backup_is_encrypted(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let text = if argc >= 1 {
-        read_utf8_string(env, argv[0], MAX_LOGIC_STR_BYTES).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let text = first_string(env, info);
     make_bool(env, backup_crypto::is_encrypted(&text))
 }
 
@@ -718,16 +727,48 @@ unsafe extern "C" fn napi_http_body_decompress(
     }
 }
 
-unsafe extern "C" fn napi_body_dispatch_classify(
+unsafe extern "C" fn napi_http_body_decompress_async(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
     let (argc, argv) = get_args::<1>(env, info);
-    let body = if argc >= 1 {
-        read_utf8_string(env, argv[0], MAX_LOGIC_STR_BYTES).unwrap_or_default()
+    let bytes = if argc > 0 { read_u8_typedarray(env, argv[0]) } else { None };
+    let valid = bytes.is_some();
+    if let Some(bytes) = bytes {
+        if http_body_codec::looks_compressed(&bytes) {
+            return queue_async_work(
+                env,
+                "HttpBodyDecompress",
+                move || http_body_codec::decompress(&bytes),
+                |env, _status, result| match result {
+                    Some(Ok(out)) => Ok(make_u8_typedarray(env, &out)),
+                    Some(Err(msg)) => Err(make_string(env, &msg)),
+                    None => Err(make_string(env, "async worker failed")),
+                },
+                |env, deferred| {
+                    napi_reject_deferred(env, deferred, make_string(env, "worker unavailable"));
+                },
+            );
+        }
+    }
+    let mut deferred = ptr::null_mut();
+    let mut promise = ptr::null_mut();
+    if napi_create_promise(env, &mut deferred, &mut promise) != NAPI_OK {
+        return ptr::null_mut();
+    }
+    if valid {
+        napi_resolve_deferred(env, deferred, argv[0]);
     } else {
-        String::new()
-    };
+        napi_reject_deferred(env, deferred, make_string(env, "Expected Uint8Array"));
+    }
+    promise
+}
+
+unsafe extern "C" fn napi_body_dispatch_classify(
+    env: napi_env,
+    info: napi_callback_info,
+) -> napi_value {
+    let body = first_string(env, info);
     let res = body_dispatch::classify(&body);
     let json = serde_json::to_string(&res).unwrap_or_default();
     make_string(env, &json)
@@ -735,28 +776,37 @@ unsafe extern "C" fn napi_body_dispatch_classify(
 
 unsafe extern "C" fn napi_uri_parse(env: napi_env, info: napi_callback_info) -> napi_value {
     let (argc, argv) = get_args::<2>(env, info);
-    let uri = if argc >= 1 {
-        read_utf8_string(env, argv[0], 256 * 1024).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let sub_id = if argc >= 2 {
-        read_utf8_string(env, argv[1], 1024).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let uri = arg_string_limited(env, argc, &argv, 0, 256 * 1024);
+    let sub_id = arg_string_limited(env, argc, &argv, 1, 1024);
     let res = uri_node_parser::parse(&uri, &sub_id);
     let json = serde_json::to_string(&res).unwrap_or_default();
     make_string(env, &json)
 }
 
+unsafe extern "C" fn napi_uri_parse_batch_async(
+    env: napi_env,
+    info: napi_callback_info,
+) -> napi_value {
+    let (argc, argv) = get_args::<2>(env, info);
+    let uris_json = arg_string(env, argc, &argv, 0);
+    let sub_id = arg_string_limited(env, argc, &argv, 1, 1024);
+    spawn_string_promise(
+        env,
+        "UriParseBatch",
+        move || {
+            let uris: Vec<String> = serde_json::from_str(&uris_json).unwrap_or_default();
+            let results: Vec<_> = uris
+                .iter()
+                .map(|uri| uri_node_parser::parse(uri, &sub_id))
+                .collect();
+            serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string())
+        },
+        "[]",
+    )
+}
+
 unsafe extern "C" fn napi_uri_base64_decode(env: napi_env, info: napi_callback_info) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let input = if argc >= 1 {
-        read_utf8_string(env, argv[0], MAX_LOGIC_STR_BYTES).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let input = first_string(env, info);
     make_string(env, &uri_node_parser::base64_decode(&input))
 }
 
@@ -764,12 +814,7 @@ unsafe extern "C" fn napi_uri_is_base64_text(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let input = if argc >= 1 {
-        read_utf8_string(env, argv[0], MAX_LOGIC_STR_BYTES).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let input = first_string(env, info);
     make_bool(env, uri_node_parser::is_base64_text(&input))
 }
 
@@ -777,12 +822,7 @@ unsafe extern "C" fn napi_uri_percent_decode(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let input = if argc >= 1 {
-        read_utf8_string(env, argv[0], MAX_LOGIC_STR_BYTES).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let input = first_string(env, info);
     make_string(env, &uri_node_parser::percent_decode(&input))
 }
 
@@ -791,11 +831,7 @@ unsafe extern "C" fn napi_uri_split_port_hopping(
     info: napi_callback_info,
 ) -> napi_value {
     let (argc, argv) = get_args::<1>(env, info);
-    let input = if argc >= 1 {
-        read_utf8_string(env, argv[0], 4096).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let input = arg_string_limited(env, argc, &argv, 0, 4096);
     let (a, b) = uri_node_parser::split_port_hopping(&input);
     let json = serde_json::to_string(&[a, b]).unwrap_or_else(|_| "[\"\",\"\"]".to_string());
     make_string(env, &json)
@@ -803,53 +839,21 @@ unsafe extern "C" fn napi_uri_split_port_hopping(
 
 unsafe extern "C" fn napi_smart_score_of(env: napi_env, info: napi_callback_info) -> napi_value {
     let (argc, argv) = get_args::<3>(env, info);
-    let cand_json = if argc >= 1 {
-        read_utf8_string(env, argv[0], 65536).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let now_ms = if argc >= 2 {
-        read_f64(env, argv[1]).unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let opts_json = if argc >= 3 {
-        read_utf8_string(env, argv[2], 65536).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let cand_json = arg_string_limited(env, argc, &argv, 0, 65536);
+    let now_ms = arg_number(env, argc, &argv, 1);
+    let opts_json = arg_string_limited(env, argc, &argv, 2, 65536);
     let cand: NodeCandidate = serde_json::from_str(&cand_json).unwrap_or_default();
-    let opts: Option<SelectorOptions> = if opts_json.is_empty() {
-        None
-    } else {
-        serde_json::from_str(&opts_json).ok()
-    };
+    let opts: Option<SelectorOptions> = serde_json::from_str(&opts_json).ok();
     make_f64(env, smart_selector::score_of(&cand, now_ms, opts.as_ref()))
 }
 
 unsafe extern "C" fn napi_smart_rank_nodes(env: napi_env, info: napi_callback_info) -> napi_value {
     let (argc, argv) = get_args::<3>(env, info);
-    let list_json = if argc >= 1 {
-        read_utf8_string(env, argv[0], MAX_LOGIC_STR_BYTES).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let now_ms = if argc >= 2 {
-        read_f64(env, argv[1]).unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let opts_json = if argc >= 3 {
-        read_utf8_string(env, argv[2], 65536).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let list_json = arg_string(env, argc, &argv, 0);
+    let now_ms = arg_number(env, argc, &argv, 1);
+    let opts_json = arg_string_limited(env, argc, &argv, 2, 65536);
     let list: Vec<NodeCandidate> = serde_json::from_str(&list_json).unwrap_or_default();
-    let opts: Option<SelectorOptions> = if opts_json.is_empty() {
-        None
-    } else {
-        serde_json::from_str(&opts_json).ok()
-    };
+    let opts: Option<SelectorOptions> = serde_json::from_str(&opts_json).ok();
     let ranked = smart_selector::rank_nodes(&list, now_ms, opts.as_ref());
     let json = serde_json::to_string(&ranked).unwrap_or_else(|_| "[]".to_string());
     make_string(env, &json)
@@ -860,37 +864,17 @@ unsafe extern "C" fn napi_smart_next_best_node(
     info: napi_callback_info,
 ) -> napi_value {
     let (argc, argv) = get_args::<4>(env, info);
-    let cur_json = if argc >= 1 {
-        read_utf8_string(env, argv[0], 65536).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let list_json = if argc >= 2 {
-        read_utf8_string(env, argv[1], MAX_LOGIC_STR_BYTES).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let now_ms = if argc >= 3 {
-        read_f64(env, argv[2]).unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let opts_json = if argc >= 4 {
-        read_utf8_string(env, argv[3], 65536).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let cur_json = arg_string_limited(env, argc, &argv, 0, 65536);
+    let list_json = arg_string(env, argc, &argv, 1);
+    let now_ms = arg_number(env, argc, &argv, 2);
+    let opts_json = arg_string_limited(env, argc, &argv, 3, 65536);
     let cur: Option<NodeCandidate> = if cur_json.is_empty() || cur_json == "null" {
         None
     } else {
         serde_json::from_str(&cur_json).ok()
     };
     let list: Vec<NodeCandidate> = serde_json::from_str(&list_json).unwrap_or_default();
-    let opts: Option<SelectorOptions> = if opts_json.is_empty() {
-        None
-    } else {
-        serde_json::from_str(&opts_json).ok()
-    };
+    let opts: Option<SelectorOptions> = serde_json::from_str(&opts_json).ok();
     let next = smart_selector::next_best_node(cur.as_ref(), &list, now_ms, opts.as_ref());
     let json = serde_json::to_string(&next).unwrap_or_else(|_| "null".to_string());
     make_string(env, &json)
@@ -901,36 +885,16 @@ unsafe extern "C" fn napi_smart_failover_allowed(
     info: napi_callback_info,
 ) -> napi_value {
     let (argc, argv) = get_args::<4>(env, info);
-    let cur_json = if argc >= 1 {
-        read_utf8_string(env, argv[0], 65536).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let consec = if argc >= 2 {
-        read_f64(env, argv[1]).unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let now_ms = if argc >= 3 {
-        read_f64(env, argv[2]).unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let opts_json = if argc >= 4 {
-        read_utf8_string(env, argv[3], 65536).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let cur_json = arg_string_limited(env, argc, &argv, 0, 65536);
+    let consec = arg_number(env, argc, &argv, 1);
+    let now_ms = arg_number(env, argc, &argv, 2);
+    let opts_json = arg_string_limited(env, argc, &argv, 3, 65536);
     let cur: Option<NodeCandidate> = if cur_json.is_empty() || cur_json == "null" {
         None
     } else {
         serde_json::from_str(&cur_json).ok()
     };
-    let opts: Option<SelectorOptions> = if opts_json.is_empty() {
-        None
-    } else {
-        serde_json::from_str(&opts_json).ok()
-    };
+    let opts: Option<SelectorOptions> = serde_json::from_str(&opts_json).ok();
     make_bool(
         env,
         smart_selector::failover_allowed(cur.as_ref(), consec, now_ms, opts.as_ref()),
@@ -942,16 +906,8 @@ unsafe extern "C" fn napi_smart_mark_success(
     info: napi_callback_info,
 ) -> napi_value {
     let (argc, argv) = get_args::<2>(env, info);
-    let cand_json = if argc >= 1 {
-        read_utf8_string(env, argv[0], 65536).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let now_ms = if argc >= 2 {
-        read_f64(env, argv[1]).unwrap_or(0.0)
-    } else {
-        0.0
-    };
+    let cand_json = arg_string_limited(env, argc, &argv, 0, 65536);
+    let now_ms = arg_number(env, argc, &argv, 1);
     let cand: NodeCandidate = serde_json::from_str(&cand_json).unwrap_or_default();
     let res = smart_selector::mark_success(&cand, now_ms);
     let json = serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_string());
@@ -963,27 +919,11 @@ unsafe extern "C" fn napi_smart_mark_failure(
     info: napi_callback_info,
 ) -> napi_value {
     let (argc, argv) = get_args::<3>(env, info);
-    let cand_json = if argc >= 1 {
-        read_utf8_string(env, argv[0], 65536).unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let now_ms = if argc >= 2 {
-        read_f64(env, argv[1]).unwrap_or(0.0)
-    } else {
-        0.0
-    };
-    let opts_json = if argc >= 3 {
-        read_utf8_string(env, argv[2], 65536).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let cand_json = arg_string_limited(env, argc, &argv, 0, 65536);
+    let now_ms = arg_number(env, argc, &argv, 1);
+    let opts_json = arg_string_limited(env, argc, &argv, 2, 65536);
     let cand: NodeCandidate = serde_json::from_str(&cand_json).unwrap_or_default();
-    let opts: Option<SelectorOptions> = if opts_json.is_empty() {
-        None
-    } else {
-        serde_json::from_str(&opts_json).ok()
-    };
+    let opts: Option<SelectorOptions> = serde_json::from_str(&opts_json).ok();
     let res = smart_selector::mark_failure(&cand, now_ms, opts.as_ref());
     let json = serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_string());
     make_string(env, &json)
@@ -991,18 +931,17 @@ unsafe extern "C" fn napi_smart_mark_failure(
 
 // ────────────────────────── Phase 3: YamlMerger / SubConverter / ClashConfigGenerator ──────────────────────────
 
-unsafe fn arg_string<const N: usize>(
-    env: napi_env,
-    argc: usize,
-    argv: &[napi_value; N],
-    idx: usize,
-) -> String {
-    if argc > idx {
-        read_utf8_string(env, argv[idx], MAX_LOGIC_STR_BYTES).unwrap_or_default()
-    } else {
-        String::new()
+fn yaml_response<T: serde::Serialize>(key: &str, value: Result<T, YamlError>) -> String {
+    match value {
+        Ok(data) => json!({ "ok": true, (key): data }),
+        Err(YamlError::Node(msg)) => json!({ "ok": false, "kind": "node", "message": msg }),
+        Err(YamlError::Merge(msg)) => json!({ "ok": false, "kind": "input", "message": msg }),
     }
+    .to_string()
 }
+
+const YAML_WORKER_UNAVAILABLE: &str =
+    r#"{"ok":false,"kind":"input","message":"worker unavailable"}"#;
 
 unsafe extern "C" fn napi_yaml_sequence_item_names(
     env: napi_env,
@@ -1030,8 +969,7 @@ unsafe extern "C" fn napi_yaml_extract_dns_proxy_servers(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let dns_text = arg_string(env, argc, &argv, 0);
+    let dns_text = first_string(env, info);
     let out = yaml_merger::extract_dns_proxy_servers(&dns_text);
     let json = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
     make_string(env, &json)
@@ -1041,8 +979,7 @@ unsafe extern "C" fn napi_yaml_extract_dns_policy_pairs(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let dns_text = arg_string(env, argc, &argv, 0);
+    let dns_text = first_string(env, info);
     let out = yaml_merger::extract_dns_policy_pairs(&dns_text);
     let json = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
     make_string(env, &json)
@@ -1062,8 +999,7 @@ unsafe extern "C" fn napi_yaml_proxy_item_groups(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let yaml = arg_string(env, argc, &argv, 0);
+    let yaml = first_string(env, info);
     let groups = yaml_merger::proxy_item_groups(&yaml);
     let json = serde_json::to_string(&groups).unwrap_or_else(|_| "[]".to_string());
     make_string(env, &json)
@@ -1073,27 +1009,17 @@ unsafe extern "C" fn napi_yaml_parse_proxy_item(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let lines_json = arg_string(env, argc, &argv, 0);
+    let lines_json = first_string(env, info);
     let lines: Vec<String> = serde_json::from_str(&lines_json).unwrap_or_default();
-    let payload = match yaml_merger::parse_proxy_item(&lines) {
-        Ok(proxy) => json!({ "ok": true, "proxy": proxy }),
-        Err(YamlError::Node(msg)) => json!({ "ok": false, "kind": "node", "message": msg }),
-        Err(YamlError::Merge(msg)) => json!({ "ok": false, "kind": "input", "message": msg }),
-    };
-    make_string(env, &payload.to_string())
+    let payload = yaml_response("proxy", yaml_merger::parse_proxy_item(&lines));
+    make_string(env, &payload)
 }
 
 unsafe extern "C" fn napi_yaml_to_yaml(env: napi_env, info: napi_callback_info) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let proxies_json = arg_string(env, argc, &argv, 0);
+    let proxies_json = first_string(env, info);
     let proxies: Vec<MergedProxy> = serde_json::from_str(&proxies_json).unwrap_or_default();
-    let payload = match yaml_merger::to_yaml(&proxies) {
-        Ok(yaml) => json!({ "ok": true, "yaml": yaml }),
-        Err(YamlError::Node(msg)) => json!({ "ok": false, "kind": "node", "message": msg }),
-        Err(YamlError::Merge(msg)) => json!({ "ok": false, "kind": "input", "message": msg }),
-    };
-    make_string(env, &payload.to_string())
+    let payload = yaml_response("yaml", yaml_merger::to_yaml(&proxies));
+    make_string(env, &payload)
 }
 
 unsafe extern "C" fn napi_yaml_merge(env: napi_env, info: napi_callback_info) -> napi_value {
@@ -1102,21 +1028,63 @@ unsafe extern "C" fn napi_yaml_merge(env: napi_env, info: napi_callback_info) ->
     let source_name = arg_string(env, argc, &argv, 1);
     let previous_yaml = arg_string(env, argc, &argv, 2);
     let yamls: Vec<String> = serde_json::from_str(&yamls_json).unwrap_or_default();
-    let payload = match yaml_merger::merge(&yamls, &source_name, &previous_yaml) {
-        Ok(result) => json!({ "ok": true, "result": result }),
-        Err(YamlError::Node(msg)) => json!({ "ok": false, "kind": "node", "message": msg }),
-        Err(YamlError::Merge(msg)) => json!({ "ok": false, "kind": "input", "message": msg }),
-    };
-    let out = make_string(env, &payload.to_string());
+    let payload = yaml_response("result", yaml_merger::merge(&yamls, &source_name, &previous_yaml));
+    let out = make_string(env, &payload);
     drop(payload);
     drop(yamls);
     flush_thread_cache();
     out
 }
 
+unsafe extern "C" fn napi_yaml_parse_all_proxies_async(
+    env: napi_env,
+    info: napi_callback_info,
+) -> napi_value {
+    let yaml = first_string(env, info);
+    spawn_string_promise(
+        env,
+        "YamlParseAllProxies",
+        move || {
+            yaml_response("result", yaml_merger::parse_all_proxies(&yaml))
+        },
+        YAML_WORKER_UNAVAILABLE,
+    )
+}
+
+unsafe extern "C" fn napi_yaml_to_yaml_async(
+    env: napi_env,
+    info: napi_callback_info,
+) -> napi_value {
+    let proxies_json = first_string(env, info);
+    spawn_string_promise(
+        env,
+        "YamlToYaml",
+        move || {
+            let proxies: Vec<MergedProxy> = serde_json::from_str(&proxies_json).unwrap_or_default();
+            yaml_response("yaml", yaml_merger::to_yaml(&proxies))
+        },
+        YAML_WORKER_UNAVAILABLE,
+    )
+}
+
+unsafe extern "C" fn napi_yaml_merge_async(env: napi_env, info: napi_callback_info) -> napi_value {
+    let (argc, argv) = get_args::<3>(env, info);
+    let yamls_json = arg_string(env, argc, &argv, 0);
+    let source_name = arg_string(env, argc, &argv, 1);
+    let previous_yaml = arg_string(env, argc, &argv, 2);
+    spawn_string_promise(
+        env,
+        "YamlMerge",
+        move || {
+            let yamls: Vec<String> = serde_json::from_str(&yamls_json).unwrap_or_default();
+            yaml_response("result", yaml_merger::merge(&yamls, &source_name, &previous_yaml))
+        },
+        YAML_WORKER_UNAVAILABLE,
+    )
+}
+
 unsafe extern "C" fn napi_sub_convert(env: napi_env, info: napi_callback_info) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let text = arg_string(env, argc, &argv, 0);
+    let text = first_string(env, info);
     let out = sub_converter::convert(&text);
     let json = serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_string());
     let js_val = make_string(env, &json);
@@ -1131,8 +1099,7 @@ unsafe extern "C" fn napi_sub_convert_to_json(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let text = arg_string(env, argc, &argv, 0);
+    let text = first_string(env, info);
     let json = sub_converter::convert_to_json(&text);
     let js_val = make_string(env, &json);
     drop(json);
@@ -1141,15 +1108,39 @@ unsafe extern "C" fn napi_sub_convert_to_json(
     js_val
 }
 
+unsafe extern "C" fn napi_sub_convert_async(env: napi_env, info: napi_callback_info) -> napi_value {
+    let text = first_string(env, info);
+    spawn_string_promise(
+        env,
+        "SubConvert",
+        move || {
+            let out = sub_converter::convert(&text);
+            serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_string())
+        },
+        "{\"count\":0,\"yaml\":\"\",\"error\":\"worker unavailable\"}",
+    )
+}
+
+unsafe extern "C" fn napi_sub_convert_to_json_async(
+    env: napi_env,
+    info: napi_callback_info,
+) -> napi_value {
+    let text = first_string(env, info);
+    spawn_string_promise(
+        env,
+        "SubConvertToJson",
+        move || sub_converter::convert_to_json(&text),
+        "[]",
+    )
+}
+
 unsafe extern "C" fn napi_sub_count(env: napi_env, info: napi_callback_info) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let text = arg_string(env, argc, &argv, 0);
+    let text = first_string(env, info);
     make_i32(env, sub_converter::count(&text) as i32)
 }
 
 unsafe extern "C" fn napi_clash_generate(env: napi_env, info: napi_callback_info) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let req_json = arg_string(env, argc, &argv, 0);
+    let req_json = first_string(env, info);
     let req: GenerateRequestDto = serde_json::from_str(&req_json).unwrap_or_default();
     let resp = clash_config_generator::generate(&req);
     let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
@@ -1162,12 +1153,28 @@ unsafe extern "C" fn napi_clash_generate(env: napi_env, info: napi_callback_info
     js_val
 }
 
+unsafe extern "C" fn napi_clash_generate_async(
+    env: napi_env,
+    info: napi_callback_info,
+) -> napi_value {
+    let req_json = first_string(env, info);
+    spawn_string_promise(
+        env,
+        "ClashGenerate",
+        move || {
+            let req: GenerateRequestDto = serde_json::from_str(&req_json).unwrap_or_default();
+            let resp = clash_config_generator::generate(&req);
+            serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
+        },
+        "{\"ok\":false,\"error\":\"worker unavailable\"}",
+    )
+}
+
 unsafe extern "C" fn napi_clash_validate_yaml_override(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let text = arg_string(env, argc, &argv, 0);
+    let text = first_string(env, info);
     make_bool(env, clash_config_generator::validate_yaml_override(&text))
 }
 
@@ -1175,8 +1182,7 @@ unsafe extern "C" fn napi_clash_normalize_rule_line(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let rule = arg_string(env, argc, &argv, 0);
+    let rule = first_string(env, info);
     make_string(env, &clash_config_generator::normalize_rule_line(&rule))
 }
 
@@ -1184,8 +1190,7 @@ unsafe extern "C" fn napi_clash_safe_group_url(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let raw = arg_string(env, argc, &argv, 0);
+    let raw = first_string(env, info);
     make_string(env, &clash_config_generator::safe_group_url(&raw))
 }
 
@@ -1206,8 +1211,7 @@ unsafe extern "C" fn napi_clash_normalize_custom_rules(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let values_json = arg_string(env, argc, &argv, 0);
+    let values_json = first_string(env, info);
     let values: Vec<String> = serde_json::from_str(&values_json).unwrap_or_default();
     let out = clash_config_generator::normalize_custom_rules(&values);
     let json = serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string());
@@ -1218,8 +1222,7 @@ unsafe extern "C" fn napi_clash_validate_custom_rule_detailed(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let rule = arg_string(env, argc, &argv, 0);
+    let rule = first_string(env, info);
     make_string(
         env,
         &clash_config_generator::validate_custom_rule_detailed(&rule),
@@ -1241,8 +1244,7 @@ unsafe extern "C" fn napi_clash_proxy_yaml_line(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let node_json = arg_string(env, argc, &argv, 0);
+    let node_json = first_string(env, info);
     let node: ProxyNodeDto = serde_json::from_str(&node_json).unwrap_or_default();
     make_string(env, &clash_config_generator::proxy_yaml_line(&node))
 }
@@ -1251,8 +1253,7 @@ unsafe extern "C" fn napi_clash_escape_yaml(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let val = arg_string(env, argc, &argv, 0);
+    let val = first_string(env, info);
     make_string(env, &clash_config_generator::escape_yaml(&val))
 }
 
@@ -1260,8 +1261,7 @@ unsafe extern "C" fn napi_clash_sanitize_file_key(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let name = arg_string(env, argc, &argv, 0);
+    let name = first_string(env, info);
     make_string(env, &clash_config_generator::sanitize_file_key(&name))
 }
 
@@ -1269,8 +1269,7 @@ unsafe extern "C" fn napi_clash_sanitize_control_chars(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let (argc, argv) = get_args::<1>(env, info);
-    let val = arg_string(env, argc, &argv, 0);
+    let val = first_string(env, info);
     make_string(env, &clash_config_generator::sanitize_control_chars(&val))
 }
 
@@ -1350,8 +1349,10 @@ pub unsafe extern "C" fn tunbox_rust_napi_init(env: napi_env, exports: napi_valu
         prop(b"backupIsEncrypted\0", napi_backup_is_encrypted),
         prop(b"httpBodyLooksCompressed\0", napi_http_body_looks_compressed),
         prop(b"httpBodyDecompress\0", napi_http_body_decompress),
+        prop(b"httpBodyDecompressAsync\0", napi_http_body_decompress_async),
         prop(b"bodyDispatchClassify\0", napi_body_dispatch_classify),
         prop(b"uriParse\0", napi_uri_parse),
+        prop(b"uriParseBatchAsync\0", napi_uri_parse_batch_async),
         prop(b"uriBase64Decode\0", napi_uri_base64_decode),
         prop(b"uriIsBase64Text\0", napi_uri_is_base64_text),
         prop(b"uriPercentDecode\0", napi_uri_percent_decode),
@@ -1370,12 +1371,18 @@ pub unsafe extern "C" fn tunbox_rust_napi_init(env: napi_env, exports: napi_valu
         prop(b"yamlRemoveSection\0", napi_yaml_remove_section),
         prop(b"yamlProxyItemGroups\0", napi_yaml_proxy_item_groups),
         prop(b"yamlParseProxyItem\0", napi_yaml_parse_proxy_item),
+        prop(b"yamlParseAllProxiesAsync\0", napi_yaml_parse_all_proxies_async),
         prop(b"yamlToYaml\0", napi_yaml_to_yaml),
+        prop(b"yamlToYamlAsync\0", napi_yaml_to_yaml_async),
         prop(b"yamlMerge\0", napi_yaml_merge),
+        prop(b"yamlMergeAsync\0", napi_yaml_merge_async),
         prop(b"subConvert\0", napi_sub_convert),
+        prop(b"subConvertAsync\0", napi_sub_convert_async),
         prop(b"subConvertToJson\0", napi_sub_convert_to_json),
+        prop(b"subConvertToJsonAsync\0", napi_sub_convert_to_json_async),
         prop(b"subCount\0", napi_sub_count),
         prop(b"clashGenerate\0", napi_clash_generate),
+        prop(b"clashGenerateAsync\0", napi_clash_generate_async),
         prop(b"clashValidateYamlOverride\0", napi_clash_validate_yaml_override),
         prop(b"clashNormalizeRuleLine\0", napi_clash_normalize_rule_line),
         prop(b"clashSafeGroupUrl\0", napi_clash_safe_group_url),

@@ -96,6 +96,16 @@ struct MainPage {
     this.notifyTab(this.activeIndex);
   }
 
+  onBackPress(): boolean {
+    // 主页订阅局部节点面板展开时，系统侧滑返回优先收起面板（或退出删除选择态），不直接退回桌面
+    if (this.activeIndex === TAB_HOME && (AppStorage.get<boolean>('tb_node_panel_open') ?? false)) {
+      const seq: number = (AppStorage.get<number>('tb_node_panel_back_seq') ?? 0) + 1;
+      AppStorage.setOrCreate('tb_node_panel_back_seq', seq);
+      return true;
+    }
+    return false;
+  }
+
   private onTabChanged(): void {
     const from = this.prevTab;
     const to = this.activeIndex;

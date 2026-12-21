@@ -29,6 +29,7 @@
  */
 import { notificationManager } from '@kit.NotificationKit';
 import { UnifiedScheduler } from './UnifiedScheduler';
+import { ScreenStateWatch } from './ScreenStateWatch';
 import { AppLogger } from '../utils/AppLogger';
 import { TunBoxNotifier } from './TunBoxNotifier';
 import { SubscriptionService } from './SubscriptionService';
@@ -131,8 +132,34 @@ export class TaskProgressUpdater {
       liveLine, force).catch((): void => {});
   }
 
+  private static screenWatched: boolean = false;
+
+  /**
+   * 熄屏停 1s 时钟、亮屏先补一帧再恢复（2026-12-10）。时长精确到秒，原来熄屏后仍每秒
+   * publish 一次实况窗 / 常驻卡（UI 进程靠长时任务常驻，整夜不停）。亮屏时的显示与原来一致；
+   * 流量轮询驱动的刷新（后台 15s）不受影响。
+   */
+  private static watchScreen(): void {
+    if (TaskProgressUpdater.screenWatched) {
+      return;
+    }
+    TaskProgressUpdater.screenWatched = true;
+    ScreenStateWatch.addListener((screenOn: boolean): void => {
+      if (!screenOn) {
+        TaskProgressUpdater.stopClockTimer();
+        return;
+      }
+      if (TaskProgressUpdater.sessionStartedAt > 0) {
+        TaskProgressUpdater.refreshNow(false);
+        TaskProgressUpdater.ensureClockTimer();
+      }
+    });
+  }
+
   private static ensureClockTimer(): void {
-    if (TaskProgressUpdater.clockTimer >= 0 || TaskProgressUpdater.sessionStartedAt <= 0) {
+    TaskProgressUpdater.watchScreen();
+    if (TaskProgressUpdater.clockTimer >= 0 || TaskProgressUpdater.sessionStartedAt <= 0
+      || !ScreenStateWatch.isScreenOn()) {
       return;
     }
     TaskProgressUpdater.clockTimer = UnifiedScheduler.every((): void => {

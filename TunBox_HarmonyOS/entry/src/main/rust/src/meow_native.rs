@@ -36,7 +36,7 @@ use tracing_subscriber::layer::SubscriberExt;
 #[path = "../vendor/meow/crates/meow-app/src/ntp.rs"]
 mod ntp;
 
-pub const VERSION: &str = "meow-rs 0.30.0+6c9fc97 (TunBox Smart)";
+pub const VERSION: &str = "meow-rs 0.32.0+13c5191 (TunBox Smart)";
 /// Upper bound on synchronous startup/hot-reload waits for uncached remote
 /// providers. Cached providers load immediately from disk; any slow or
 /// unreachable feed detaches after this budget and finishes in the background
@@ -56,6 +56,7 @@ fn runtime() -> Result<&'static Runtime> {
     static RT: OnceLock<std::result::Result<Runtime, String>> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(meow_worker_threads())
             .enable_all()
             .thread_name("tunbox-meow")
             .build()
@@ -63,6 +64,18 @@ fn runtime() -> Result<&'static Runtime> {
     })
     .as_ref()
     .map_err(|error| anyhow!("Meow runtime: {error}"))
+}
+
+/// Tokio defaults to one worker per logical CPU (8-12 on current phones). The
+/// on-device core is I/O bound, and every extra worker adds a thread stack and
+/// more cross-thread wake-ups, so use half the cores, clamped to 2..=4.
+fn meow_worker_threads() -> usize {
+    const MIN_WORKERS: usize = 2;
+    const MAX_WORKERS: usize = 4;
+    std::thread::available_parallelism()
+        .map(|cores| cores.get() / 2)
+        .unwrap_or(MAX_WORKERS)
+        .clamp(MIN_WORKERS, MAX_WORKERS)
 }
 
 pub(crate) fn block_on<F: std::future::Future>(fut: F) -> Result<F::Output> {
@@ -281,6 +294,7 @@ struct Prepared {
     dns: Option<(SocketAddr, DnsServer)>,
     vpn_options: VpnOptions,
     provider_cache: PathBuf,
+    disk_baseline: Arc<meow_config::DiskConfigBaseline>,
 }
 
 fn controller_backing_path(path: &str) -> String {
@@ -312,7 +326,8 @@ impl Prepared {
         meow_config::set_provider_fetch_deadline(Some(PROVIDER_FETCH_DEADLINE));
         let provider_root = std::path::Path::new("/data/storage/el2/base/haps/entry/files/profiles/providers");
         meow_config::set_platform_provider_root(provider_root).map_err(anyhow::Error::msg)?;
-        let mut raw = meow_config::load_raw_config(path).await.context(LOAD_CONFIG)?;
+        let (mut raw, startup_disk_sha256) = meow_config::load_raw_config_with_hash(path)
+            .await.context(LOAD_CONFIG)?;
         // Third-party subscriptions frequently include benign legacy/non-ASCII rules.
         // Keep omitted `strict` lenient unless a config explicitly requests strict mode.
         if raw.strict.is_none() {
@@ -409,11 +424,17 @@ impl Prepared {
             stack: stack.as_str().to_owned(),
             ..Default::default()
         };
-        Ok(Self { config, path: path.to_owned(), api_socket, mixed, dns, vpn_options, provider_cache })
+        // Track the exact startup input. A session snapshot can differ from the
+        // controller backing file, which must then take the upstream merge path
+        // on the first write so independent ArkTS changes survive.
+        let disk_baseline = Arc::new(meow_config::DiskConfigBaseline::from_loaded(
+            config.raw.clone(), startup_disk_sha256,
+        ));
+        Ok(Self { config, path: path.to_owned(), api_socket, mixed, dns, vpn_options, provider_cache, disk_baseline })
     }
 
     async fn start(self, fd: Option<OwnedFd>) -> Result<Active> {
-        let Self { config, path, api_socket, mixed, dns, vpn_options, provider_cache } = self;
+        let Self { config, path, api_socket, mixed, dns, vpn_options, provider_cache, disk_baseline } = self;
         if config.tun.enable != fd.is_some() {
             bail!("Meow TUN configuration does not match the platform descriptor");
         }
@@ -495,10 +516,10 @@ impl Prepared {
         let controller_path = controller_backing_path(&path);
         let controller = meow_api::ApiServer::new(
             tunnel.clone(), config.api.external_controller, config.api.secret, config.api.cors,
-            Some(controller_path), Arc::clone(&raw), logs(), Arc::clone(&proxy_providers),
+            Some(controller_path), Arc::clone(&raw), disk_baseline, logs(), Arc::clone(&proxy_providers),
             Arc::clone(&rule_providers), rule_refresh, proxy_refresh,
-            config.listeners.named, None, Arc::clone(&dns), config.provider_dialer_registry,
-            Some(ntp_reconcile),
+            config.listeners.named, None, None, Arc::clone(&dns), config.provider_dialer_registry,
+            Some(ntp_reconcile), Arc::clone(&config.listeners.lan_acl_slot),
         );
         let api = tokio::spawn(async move {
             if controller.run_on(api_socket).await.is_err() { tracing::warn!("Meow controller stopped"); }
@@ -526,7 +547,7 @@ impl Prepared {
                 .with_auth(config.auth.clone())
                 .with_max_connections(spec.max_connections)
                 .with_tcp_keepalive(config.listeners.tcp_keepalive)
-                .with_lan_acl(config.listeners.lan_acl.clone())
+                .with_lan_acl_slot(Arc::clone(&config.listeners.lan_acl_slot))
                 .with_route_override(spec.route_override);
             listeners.push(tasks.spawn(async move {
                 if listener.run_on(socket).await.is_err() { tracing::warn!("Meow mixed listener stopped"); }

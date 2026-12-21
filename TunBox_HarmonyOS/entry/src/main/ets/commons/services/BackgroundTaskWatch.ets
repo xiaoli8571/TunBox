@@ -18,7 +18,7 @@
  * ── 本模块做三件事 ──────────────────────────────────────────────────────
  *   1) 分类：把 SDK 原因码翻译成「允许重挂吗 / 要退避多久 / 要不要用户显式操作」；
  *   2) 清账：进度心跳止损 + UiGuardian 记账刷新（registered / 抑制态 / 最早可重挂时间）；
- *   3) 广播：把分类结论交给监听者（QuickToggleAbility），由监听者按结论决定是否重挂。
+ *   3) 广播：通知监听者。自动重挂统一交给 UiGuardian 的看门狗。
  *
  * 本模块**不自己申请长时任务**（申请必须用 UIAbility 上下文，见
  * UiGuardian.applyContinuousTask —— 全工程唯一调用 startBackgroundRunning 的地方）。
@@ -75,8 +75,8 @@ export class ContinuousTaskVerdict {
   requireUserAction: boolean = false;
   /** 允许重挂时的最小退避时长（ms）；0 = 无需等待 */
   backoffMs: number = 0;
-  /** 取消原因是否指向 dataTransfer 低速率/无进度（重挂时优先尝试回退类型以避开同类限流） */
-  preferFallbackMode: boolean = false;
+  /** 取消原因是否指向 dataTransfer 低速率/无进度，用于单独累计取消次数 */
+  lowSpeed: boolean = false;
   /** 人类可读结论（仅用于日志，不参与判定） */
   summary: string = '';
 }
@@ -92,7 +92,7 @@ export const REARM_BACKOFF_GENERAL_MS: number = 30000;
  * dataTransfer 因低速率/无进度被系统取消后的退避时长（2 分钟）。
  *
  * VPN 隧道空闲时流量天然偏低，不可立即重申（遵守 Background Tasks Kit 规范），
- * 但也不应永久关闭看门狗导致整个会话裸奔到被杀；拉长退避并优先尝试回退类型。
+ * 但也不应永久关闭看门狗导致整个会话裸奔到被杀；拉长退避并限制单次会话的重挂次数。
  */
 export const REARM_BACKOFF_LOW_SPEED_MS: number = 120000;
 
@@ -201,11 +201,11 @@ export function classifyCancelReason(reasonCode: number, detailedReasonCode: num
   }
   if (isDataTransferLowSpeedCancel(reasonCode, detailedReasonCode)) {
     // 空闲低速率/无进度取消：严禁立即重申（2 分钟退避 + 有限重试预算），
-    // 且保持看门狗运行并在重挂时优先尝试回退类型，避免永久失去后台防挂起保护。
+    // 次数用尽后由 UiGuardian 抑制重挂，直到用户下一次显式操作。
     verdict.category = ContinuousTaskEventCategory.SYSTEM_GENERAL;
     verdict.allowAutoRearm = true;
     verdict.requireUserAction = false;
-    verdict.preferFallbackMode = true;
+    verdict.lowSpeed = true;
     verdict.backoffMs = REARM_BACKOFF_LOW_SPEED_MS;
     verdict.summary = 'system canceled dataTransfer due to low speed / no progress; backed-off re-arm allowed';
     return verdict;

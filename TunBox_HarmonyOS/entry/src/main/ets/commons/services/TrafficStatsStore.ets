@@ -109,10 +109,15 @@ export class TrafficStatsStore {
   /** 应用退后台时降频记账（累计字节仍按内核计数器做差，零漏记；显著减少后台定时开销）。 */
   private static appInBackground: boolean = false;
   private static lastBgAccountingAt: number = 0;
+  private static readonly FG_ACCOUNTING_INTERVAL_MS: number = 1000;
   private static readonly BG_ACCOUNTING_INTERVAL_MS: number = 15000;
 
   static setAppBackground(inBackground: boolean): void {
     TrafficStatsStore.appInBackground = inBackground;
+    if (TrafficStatsStore.accountingToken >= 0) {
+      UnifiedScheduler.retime(TrafficStatsStore.accountingToken,
+        inBackground ? TrafficStatsStore.BG_ACCOUNTING_INTERVAL_MS : TrafficStatsStore.FG_ACCOUNTING_INTERVAL_MS);
+    }
     if (!inBackground) {
       TrafficStatsStore.lastBgAccountingAt = 0;
       if (TrafficStatsStore.accountingToken >= 0) {
@@ -146,7 +151,9 @@ export class TrafficStatsStore {
     }
     TrafficStatsStore.accountingToken = UnifiedScheduler.every((): void => {
       TrafficStatsStore.accountingTick();
-    }, 1000);
+    }, TrafficStatsStore.appInBackground
+      ? TrafficStatsStore.BG_ACCOUNTING_INTERVAL_MS
+      : TrafficStatsStore.FG_ACCOUNTING_INTERVAL_MS);
     AppLogger.info(TAG, 'accounting started');
   }
 

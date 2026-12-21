@@ -298,6 +298,8 @@ export struct StatsPage {
 
   private orchestrator: ConnectionOrchestrator = ConnectionOrchestrator.instance();
   private tickToken: number = -1;
+  /** 应用前后台（EntryAbility 写入）：切后台停 1s 刷新（UI 进程靠长时任务常驻，原来后台也每秒刷新） */
+  @StorageProp('tb_app_foreground') @Watch('onAppForegroundChanged') appForeground: boolean = true;
   private tickCount: number = 0;
   private memoryBusy: boolean = false;
   private ipBusy: boolean = false;
@@ -413,6 +415,19 @@ export struct StatsPage {
     this.resetDay = v.resetDay;
     this.todayUp = v.todayUp;
     this.todayDown = v.todayDown;
+  }
+
+  /** 回前台先补一帧再启表，切后台停表 */
+  private onAppForegroundChanged(): void {
+    if (!this.pageMounted || !this.ready) {
+      return;
+    }
+    if (this.appForeground) {
+      this.tick();
+      this.startTick();
+    } else {
+      this.stopTick();
+    }
   }
 
   private startTick(): void {

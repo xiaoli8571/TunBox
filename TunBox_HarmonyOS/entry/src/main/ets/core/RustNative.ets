@@ -24,58 +24,15 @@ export interface RustNativeModule extends
   YamlMergerNativeBackend,
   SubConverterNativeBackend,
   ClashConfigGeneratorNativeBackend {
-  // ── Phase 2 ───────────────────────────────────────────────────────────────
-  backupEncrypt(plainJson: string, password: string): string;
-  backupEncryptAsync(plainJson: string, password: string): Promise<string>;
-  backupDecrypt(envelopeJson: string, password: string): string;
-  backupDecryptAsync(envelopeJson: string, password: string): Promise<string>;
-  backupIsEncrypted(text: string): boolean;
-
-  httpBodyLooksCompressed(bytes: Uint8Array): boolean;
-  httpBodyDecompress(bytes: Uint8Array): Uint8Array;
-
-  bodyDispatchClassify(body: string): string;
-
-  uriParse(uri: string, subscriptionId: string): string;
-  uriBase64Decode(input: string): string;
-  uriIsBase64Text(input: string): boolean;
-  uriPercentDecode(input: string): string;
-  uriSplitPortHopping(rawPortText: string): string;
-
-  smartScoreOf(candidateJson: string, nowMs: number, optsJson: string): number;
-  smartRankNodes(listJson: string, nowMs: number, optsJson: string): string;
-  smartNextBestNode(curJson: string, listJson: string, nowMs: number, optsJson: string): string;
-  smartFailoverAllowed(curJson: string, consecutiveFailures: number, nowMs: number, optsJson: string): boolean;
-  smartMarkSuccess(candidateJson: string, nowMs: number): string;
-  smartMarkFailure(candidateJson: string, nowMs: number, optsJson: string): string;
-
-  // ── Phase 3 ───────────────────────────────────────────────────────────────
-  yamlSequenceItemNames(yaml: string, section: string): string;
-  yamlExtractSection(yaml: string, sectionName: string): string;
-  yamlExtractDnsProxyServers(dnsText: string): string;
-  yamlExtractDnsPolicyPairs(dnsText: string): string;
-  yamlRemoveSection(yaml: string, sectionName: string): string;
-  yamlProxyItemGroups(yaml: string): string;
-  yamlParseProxyItem(itemLinesJson: string): string;
-  yamlToYaml(proxiesJson: string): string;
-  yamlMerge(yamlsJson: string, sourceName: string, previousYaml: string): string;
-
-  subConvert(text: string): string;
-  subConvertToJson(text: string): string;
-  subCount(text: string): number;
-
-  clashGenerate(requestJson: string): string;
-  clashValidateYamlOverride(text: string): boolean;
-  clashNormalizeRuleLine(rule: string): string;
-  clashSafeGroupUrl(raw: string): string;
-  clashClampGroupInterval(intervalSec: number): number;
-  clashNormalizeCustomRules(valuesJson: string): string;
-  clashValidateCustomRuleDetailed(rule: string): string;
-  clashDebugDomainMatch(domain: string, rulesJson: string): string;
-  clashProxyYamlLine(nodeJson: string): string;
-  clashEscapeYaml(value: string): string;
-  clashSanitizeFileKey(name: string): string;
-  clashSanitizeControlChars(value: string): string;
+  // 模块允许省略异步实现，完整原生桥要求这些方法全部可用。
+  httpBodyDecompressAsync(bytes: Uint8Array): Promise<Uint8Array>;
+  uriParseBatchAsync(urisJson: string, subscriptionId: string): Promise<string>;
+  yamlParseAllProxiesAsync(yaml: string): Promise<string>;
+  yamlToYamlAsync(proxiesJson: string): Promise<string>;
+  yamlMergeAsync(yamlsJson: string, sourceName: string, previousYaml: string): Promise<string>;
+  subConvertAsync(text: string): Promise<string>;
+  subConvertToJsonAsync(text: string): Promise<string>;
+  clashGenerateAsync(requestJson: string): Promise<string>;
 }
 
 export const rustNative: RustNativeModule = native as RustNativeModule;

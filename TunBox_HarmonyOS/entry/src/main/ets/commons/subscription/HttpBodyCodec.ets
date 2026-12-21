@@ -504,6 +504,7 @@ class Checksums {
 export interface HttpBodyCodecNativeBackend {
   httpBodyLooksCompressed(bytes: Uint8Array): boolean;
   httpBodyDecompress(bytes: Uint8Array): Uint8Array;
+  httpBodyDecompressAsync?(bytes: Uint8Array): Promise<Uint8Array>;
 }
 
 export class HttpBodyCodec {
@@ -546,6 +547,17 @@ export class HttpBodyCodec {
       return HttpBodyCodec.inflateGzip(bytes, MAX_OUTPUT_BYTES);
     }
     return HttpBodyCodec.inflateZlib(bytes, MAX_OUTPUT_BYTES);
+  }
+
+  static async decompressAsync(bytes: Uint8Array): Promise<Uint8Array> {
+    if (HttpBodyCodec.nativeBackend !== null && HttpBodyCodec.nativeBackend.httpBodyDecompressAsync !== undefined) {
+      try {
+        return await HttpBodyCodec.nativeBackend.httpBodyDecompressAsync(bytes);
+      } catch (e) {
+        throw e instanceof Error ? e : new Error(String(e));
+      }
+    }
+    return HttpBodyCodec.decompress(bytes);
   }
 
   /** zlib 头判定（RFC1950 §2.2）：CMF=0x78 且 CMF/FLG 拼成的 16 位数能被 31 整除 */

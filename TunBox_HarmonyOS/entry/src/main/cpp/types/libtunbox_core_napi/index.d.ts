@@ -37,10 +37,12 @@ export const backupIsEncrypted: (text: string) => boolean;
 
 export const httpBodyLooksCompressed: (bytes: Uint8Array) => boolean;
 export const httpBodyDecompress: (bytes: Uint8Array) => Uint8Array;
+export const httpBodyDecompressAsync: (bytes: Uint8Array) => Promise<Uint8Array>;
 
 export const bodyDispatchClassify: (body: string) => string;
 
 export const uriParse: (uri: string, subscriptionId: string) => string;
+export const uriParseBatchAsync: (urisJson: string, subscriptionId: string) => Promise<string>;
 export const uriBase64Decode: (input: string) => string;
 export const uriIsBase64Text: (input: string) => boolean;
 export const uriPercentDecode: (input: string) => string;
@@ -62,14 +64,20 @@ export const yamlExtractDnsPolicyPairs: (dnsText: string) => string;
 export const yamlRemoveSection: (yaml: string, sectionName: string) => string;
 export const yamlProxyItemGroups: (yaml: string) => string;
 export const yamlParseProxyItem: (itemLinesJson: string) => string;
+export const yamlParseAllProxiesAsync: (yaml: string) => Promise<string>;
 export const yamlToYaml: (proxiesJson: string) => string;
+export const yamlToYamlAsync: (proxiesJson: string) => Promise<string>;
 export const yamlMerge: (yamlsJson: string, sourceName: string, previousYaml: string) => string;
+export const yamlMergeAsync: (yamlsJson: string, sourceName: string, previousYaml: string) => Promise<string>;
 
 export const subConvert: (text: string) => string;
+export const subConvertAsync: (text: string) => Promise<string>;
 export const subConvertToJson: (text: string) => string;
+export const subConvertToJsonAsync: (text: string) => Promise<string>;
 export const subCount: (text: string) => number;
 
 export const clashGenerate: (requestJson: string) => string;
+export const clashGenerateAsync: (requestJson: string) => Promise<string>;
 export const clashValidateYamlOverride: (text: string) => boolean;
 export const clashNormalizeRuleLine: (rule: string) => string;
 export const clashSafeGroupUrl: (raw: string) => string;

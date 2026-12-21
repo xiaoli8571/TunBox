@@ -1059,18 +1059,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "enum-as-inner"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1e6a265c649f3f5979b601d26f1d05ada116434c87741c9493cb56218f76cbc"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "enum_dispatch"
 version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1500,12 +1488,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "heck"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
-
-[[package]]
 name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1518,7 +1500,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
 dependencies = [
  "data-encoding",
- "idna 1.1.0",
+ "idna",
  "ipnet",
  "jni",
  "once_cell",
@@ -1831,16 +1813,6 @@ dependencies = [
 
 [[package]]
 name = "idna"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d20d6b07bfbc108882d88ed8e37d39636dcc260e15e30c45e6ba089610b917c"
-dependencies = [
- "unicode-bidi",
- "unicode-normalization",
-]
-
-[[package]]
-name = "idna"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
@@ -2135,15 +2107,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lru-cache"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31e24f1ad8321ca0e8a1e0ac13f23cb668e6f5466c2c57319f6a5cf1cc8e3b1c"
-dependencies = [
- "linked-hash-map",
-]
-
-[[package]]
 name = "lru_time_cache"
 version = "0.11.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2205,12 +2168,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "md5"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2227,29 +2184,25 @@ dependencies = [
 
 [[package]]
 name = "meow-anytls"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
- "anyhow",
  "bytes",
  "libc",
- "md5",
+ "md-5 0.10.6",
  "meow-common",
- "once_cell",
  "rand 0.9.5",
  "serde",
  "sha2 0.10.9",
- "socket2 0.6.5",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
- "tracing-subscriber",
- "trust-dns-resolver",
 ]
 
 [[package]]
 name = "meow-api"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2283,7 +2236,7 @@ dependencies = [
 
 [[package]]
 name = "meow-common"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2296,7 +2249,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol_str",
- "socket2 0.5.10",
+ "socket2",
  "subtle",
  "thiserror 2.0.21",
  "time",
@@ -2307,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "meow-config"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2341,17 +2294,20 @@ dependencies = [
 
 [[package]]
 name = "meow-dns"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "async-trait",
  "boring",
  "bytes",
+ "core-foundation",
+ "core-foundation-sys",
  "dashmap",
  "futures",
  "h2",
  "hickory-proto",
  "http",
  "ipnet",
+ "libc",
  "lru 0.18.5",
  "maxminddb",
  "meow-common",
@@ -2364,48 +2320,50 @@ dependencies = [
  "serde_json",
  "smallvec",
  "smol_str",
+ "system-configuration-sys",
  "thiserror 2.0.21",
  "tokio",
  "tokio-boring",
  "tracing",
- "webpki-root-certs",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
 name = "meow-listener"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
- "anyhow",
  "base64 0.22.1",
+ "bytes",
  "libc",
  "meow-common",
+ "meow-proxy",
  "meow-trie",
  "meow-tunnel",
  "parking_lot",
  "smallvec",
  "smol_str",
- "socket2 0.5.10",
+ "socket2",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "meow-lwip"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "bindgen",
  "bytes",
  "cc",
  "futures",
  "log",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
 ]
 
 [[package]]
 name = "meow-proxy"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "aes 0.8.4",
  "argon2",
@@ -2444,7 +2402,6 @@ dependencies = [
  "smallvec",
  "smol_str",
  "smoltcp 0.13.1",
- "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -2455,7 +2412,7 @@ dependencies = [
 
 [[package]]
 name = "meow-rules"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "ipnet",
  "maxminddb",
@@ -2470,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "meow-transport"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.10.3",
@@ -2501,7 +2458,7 @@ dependencies = [
  "salsa20",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "socket2 0.5.10",
+ "socket2",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
@@ -2517,11 +2474,11 @@ dependencies = [
 
 [[package]]
 name = "meow-trie"
-version = "0.30.0"
+version = "0.32.0"
 
 [[package]]
 name = "meow-tunnel"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2538,7 +2495,7 @@ dependencies = [
  "serde",
  "smallvec",
  "smol_str",
- "socket2 0.5.10",
+ "socket2",
  "time",
  "tokio",
  "tokio-util",
@@ -2548,7 +2505,7 @@ dependencies = [
 
 [[package]]
 name = "meow-wgstack"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2557,14 +2514,15 @@ dependencies = [
  "meow-common",
  "rand 0.9.5",
  "smoltcp 0.13.1",
- "socket2 0.5.10",
+ "socket2",
  "tokio",
  "tracing",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
 name = "meow-wireguard"
-version = "0.30.0"
+version = "0.32.0"
 dependencies = [
  "aead 0.5.2",
  "base64 0.22.1",
@@ -3697,7 +3655,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "shadowsocks-crypto",
- "socket2 0.6.5",
+ "socket2",
  "spin 0.12.3",
  "thiserror 2.0.21",
  "tokio",
@@ -3850,16 +3808,6 @@ checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "socket2"
-version = "0.5.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
-dependencies = [
- "libc",
- "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "socket2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
@@ -3982,6 +3930,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "system-configuration-sys"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4089,7 +4047,7 @@ dependencies = [
  "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2 0.6.5",
+ "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
 ]
@@ -4143,7 +4101,7 @@ dependencies = [
  "log",
  "once_cell",
  "pin-project",
- "socket2 0.6.5",
+ "socket2",
  "tokio",
  "windows-sys 0.60.2",
 ]
@@ -4325,50 +4283,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "trust-dns-proto"
-version = "0.23.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3119112651c157f4488931a01e586aa459736e9d6046d3bd9105ffb69352d374"
-dependencies = [
- "async-trait",
- "cfg-if",
- "data-encoding",
- "enum-as-inner",
- "futures-channel",
- "futures-io",
- "futures-util",
- "idna 0.4.0",
- "ipnet",
- "once_cell",
- "rand 0.8.8",
- "smallvec",
- "thiserror 1.0.69",
- "tinyvec",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "trust-dns-resolver"
-version = "0.23.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10a3e6c3aff1718b3c73e395d1f35202ba2ffa847c6a62eea0db8fb4cfe30be6"
-dependencies = [
- "cfg-if",
- "futures-util",
- "lru-cache",
- "once_cell",
- "parking_lot",
- "rand 0.8.8",
- "smallvec",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
- "trust-dns-proto",
-]
-
-[[package]]
 name = "tunbox_core_napi"
 version = "0.9.3"
 dependencies = [
@@ -4486,25 +4400,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
-name = "unicode-bidi"
-version = "0.3.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
-
-[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
-
-[[package]]
-name = "unicode-normalization"
-version = "0.1.26"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
-dependencies = [
- "tinyvec",
-]
 
 [[package]]
 name = "unicode-width"
@@ -4551,7 +4450,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
- "idna 1.1.0",
+ "idna",
  "percent-encoding",
  "serde",
 ]

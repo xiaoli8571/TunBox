@@ -46,6 +46,7 @@
  */
 import { connection, vpnExtension, VpnExtensionAbility } from '@kit.NetworkKit';
 import { PersistentLogStore } from '../commons/services/PersistentLogStore';
+import { ScreenStateWatch } from '../commons/services/ScreenStateWatch';
 import { UnifiedScheduler } from '../commons/services/UnifiedScheduler';
 import { ReconnectReason } from '../commons/services/ConnectionEvents';
 import { common } from '@kit.AbilityKit';
@@ -120,6 +121,8 @@ const MEM_FILE = 'vpn_mem.json';
 const MEM_TMP_FILE = 'vpn_mem.json.tmp';
 /** 内存采样周期（ms）：10s 仍在 MemorySamplePolicy 的 15s 新鲜窗口内，比 5s 少一半 taskpool 唤醒 */
 const MEM_SAMPLE_MS = 10000;
+/** 熄屏时仅保留每分钟一次诊断采样，亮屏即补采。 */
+const SCREEN_OFF_MEM_SAMPLE_MS = 60000;
 /** 进程内存日志节流窗口（ms）与显著变化阈值（KiB），避免高频写盘刷爆持久日志 */
 const MEM_LOG_INTERVAL_MS = 60000;
 const MEM_LOG_DELTA_KB = 4096;
@@ -150,6 +153,7 @@ const CORE_PROBE_MS = 10000;
 const CORE_DEATH_CONFIRMATIONS = 2;
 /** Extension 主导的权威运行态文件（事件驱动写入，UI 打开时直接读取真实状态）。 */
 const STATUS_FILE = 'vpn_status.json';
+const STATUS_TMP_FILE = 'vpn_status.json.tmp';
 /**
  * 内核启动硬超时 = VpnRecoveryPolicy.CORE_START_TIMEOUT_MS（从 mihomo 原生常量派生）。
  *
@@ -203,10 +207,11 @@ export class VpnRuntimeStatus {
   /** 脱敏说明（绝不含 secret/订阅地址/节点口令）。 */
   public detail: string = '';
 
-  public toJson(): string {
-    return `{"phase":"${this.phase}","mtu":${this.mtu},"netType":"${this.netType}","` +
-      `"coreAlive":${this.coreAlive ? 'true' : 'false'},"recoveryAttempts":${this.recoveryAttempts},` +
-      `"rebuilds":${this.rebuilds},"seq":${this.seq},"ts":${this.ts},"detail":"${this.detail}"}`;
+  /** 重复观测不是恢复进展。序号和时间戳只在实际状态变化后生成。 */
+  sameState(other: VpnRuntimeStatus): boolean {
+    return this.phase === other.phase && this.mtu === other.mtu && this.netType === other.netType
+      && this.coreAlive === other.coreAlive && this.recoveryAttempts === other.recoveryAttempts
+      && this.rebuilds === other.rebuilds && this.detail === other.detail;
   }
 }
 
@@ -257,6 +262,8 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
   private networkUpdateFlight: Promise<void> | null = null;
   private networkUpdateTimer: number = -1;
   private networkUpdateAttempts: number = 0;
+  // 内核不可用且没有下一次恢复任务时，保留最新网络，避免 finally 立即无限重试。
+  private networkUpdateWaitingForCore: boolean = false;
   private stableSince: number = 0;
   private resetFlowsPending: boolean = false;
   private networkReady: boolean = false;
@@ -267,6 +274,11 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
   private leaseTimer: number = -1;
   /** 进程内存采样定时器（与租约独立：一个证明活着，一个采样内存） */
   private memTimer: number = -1;
+  private readonly onMemoryScreenChange = (screenOn: boolean): void => {
+    if (this.memTimer < 0 || this.cleanupPromise !== null || this.stopped) { return; }
+    UnifiedScheduler.retime(this.memTimer, screenOn ? MEM_SAMPLE_MS : SCREEN_OFF_MEM_SAMPLE_MS);
+    if (screenOn) { this.touchMemorySample(); }
+  };
   private memSampleWarned: boolean = false;
   private memSampleLogged: boolean = false;
   private memSampleBusy: boolean = false;
@@ -339,8 +351,8 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
   private tunnelRebuilds: number = 0;
   /** Extension 权威运行态序列号，事件每次递增。 */
   private statusSeq: number = 0;
-  /** 上次落盘的状态 JSON，用于事件驱动去重（无变化不写盘）。 */
-  private lastStatusJson: string = '';
+  /** 只缓存已成功发布的状态，写入失败后允许下一轮重试。 */
+  private lastStatus: VpnRuntimeStatus | null = null;
   /** 事件状态快照所在目录（cleanup 时删除兼容快照文件）。 */
   private heartbeatDir: string = '';
   /** 进程级实例序号：同一 `:vpn` 进程内快速停启时用于串行化跨实例清理并阻止旧 onDestroy 误杀新会话。 */
@@ -696,31 +708,22 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     st.coreAlive = coreAlive;
     st.recoveryAttempts = this.recoveryAttempts;
     st.rebuilds = this.tunnelRebuilds;
-    st.seq = ++this.statusSeq;
-    st.ts = Date.now();
     st.detail = detail;
-    // 存活租约**不再**由本函数维护，也**绝不**在这里删除心跳文件。
-    //
-    // 2026-10-20 自动断开整改：心跳文件的语义被收敛为「扩展进程还活着」
-    // （由独立的 LEASE_REFRESH_MS 定时器无条件刷新）。旧实现把「内核不活」编码成
-    // 「删掉心跳文件」，于是扩展侧一次探针误判就会把心跳删掉，UI 侧只看到
-    // 「心跳缺失」——**两个不同维度的问题被压成同一个信号**，且无法区分
-    // 「扩展进程死了」和「内核刚重启」，直接触发拆隧道重连。
-    // 现在内核维度的信息走 STATUS_FILE 的 coreAlive 字段（由本类的恢复编排闭环），
-    // 心跳只表示扩展进程存活。
-    const text = st.toJson();
-    if (text === this.lastStatusJson) {
-      return; // 权威态无变化不重复写 STATUS_FILE（事件驱动）
-    }
-    this.lastStatusJson = text;
+    if (this.lastStatus !== null && st.sameState(this.lastStatus)) { return; }
+    st.seq = this.statusSeq + 1;
+    st.ts = Date.now();
+    // 与独立的进程心跳一样，读者只能看到完整的上一份或下一份状态。
+    const tmp = `${this.heartbeatDir}/${STATUS_TMP_FILE}`;
     try {
-      const file = fs.openSync(`${this.heartbeatDir}/${STATUS_FILE}`,
-        fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      const file = fs.openSync(tmp, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(file.fd, text);
+        fs.writeSync(file.fd, JSON.stringify(st));
       } finally {
         fs.closeSync(file);
       }
+      fs.renameSync(tmp, `${this.heartbeatDir}/${STATUS_FILE}`);
+      this.statusSeq = st.seq;
+      this.lastStatus = st;
     } catch (e) {
       AppLogger.warn(TAG, `status write failed: ${AppLogger.errText(e)}`);
     }
@@ -1104,11 +1107,13 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     const next = snapshot === undefined ? new NetworkSnapshot() : snapshot.copy();
     next.netType = netType;
     this.lastNetworkGeneration = generation;
+    this.vpnBearerLossStrikes = 0;
     this.lastNetworkType = netType;
     this.latestNetwork = next;
     this.networkAvailable = netType !== NetTypes.NONE && netType !== NetTypes.UNKNOWN;
     this.stableSince = 0;
     this.pendingNetwork = next.copy();
+    if (this.headlessSession) { this.networkUpdateWaitingForCore = false; }
     this.networkUpdateAttempts = 0;
     if (this.networkUpdateTimer >= 0) { clearTimeout(this.networkUpdateTimer); this.networkUpdateTimer = -1; }
     if (!this.networkAvailable) {
@@ -1125,6 +1130,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
   private flushNetworkUpdate(): void {
     if (this.stopped || this.cleanupPromise !== null || !this.networkReady || !this.networkAvailable || (this.connection === null && !this.headlessSession)
       || this.recoveryRunning || this.recoveryTimer >= 0 || this.rebuilding || this.networkUpdateFlight !== null
+      || this.networkUpdateWaitingForCore
       || this.networkUpdateTimer >= 0 || this.pendingNetwork === null) { return; }
     const next = this.pendingNetwork;
     this.pendingNetwork = null;
@@ -1173,14 +1179,22 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
         }, coreRecoveryDelayMs(this.networkUpdateAttempts - 1));
       } else {
         // No restart merely because DNS changed: first require evidence that Core died.
-        const alive = await coreBridge.isCoreAlive();
-        if (generation !== this.lifecycleGeneration || this.stopped) { return; }
-        if (!alive) {
-          if (this.headlessSession) { return; }
+        let alive: boolean | null = null;
+        try {
+          alive = await coreBridge.isCoreAlive();
+        } catch (probeError) {
+          AppLogger.warn(TAG, 'network update core probe failed: ' + AppLogger.errText(probeError));
+        }
+        if (generation !== this.lifecycleGeneration || this.stopped || !this.networkAvailable
+          || this.latestNetwork.fingerprint() !== next.fingerprint()) { return; }
+        if (alive === false) {
+          if (this.headlessSession) {
+            this.networkUpdateWaitingForCore = true;
+            return;
+          }
           this.scheduleCoreRecovery(ReconnectReason.CORE_NOT_ALIVE);
-          // Retain snapshot; recoverCore finally drains it after the Core is ready.
         } else {
-          if (!this.headlessSession) { this.writeStatus('running', true, 'network-update-retry-pending'); }
+          if (alive && !this.headlessSession) { this.writeStatus('running', true, 'network-update-retry-pending'); }
           this.networkUpdateTimer = setTimeout((): void => {
             this.networkUpdateTimer = -1;
             this.flushNetworkUpdate();
@@ -1351,14 +1365,15 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       if (!Array.isArray(nets) || nets.length === 0) {
         return null;
       }
-      let inspected: number = 0;
+      // 任一未完整读取的句柄都可能是 VPN。仍继续检查其它句柄，明确的正证据优先。
+      let complete = true;
       for (const handle of nets) {
         if (handle === null || handle === undefined || handle.netId === 0) {
+          complete = false;
           continue;
         }
         try {
           const caps = connection.getNetCapabilitiesSync(handle);
-          inspected++;
           const bearers = caps.bearerTypes || [];
           for (const bearer of bearers) {
             if ((bearer as number) === 4) {
@@ -1367,20 +1382,19 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
             }
           }
         } catch (_capErr) {
-          // 忽略单个句柄查询异常
+          complete = false;
         }
         try {
           const props = connection.getConnectionPropertiesSync(handle);
-          inspected++;
           if (props.interfaceName === TUN_IFNAME) {
             this.sawVpnBearerOnce = true;
             return true;
           }
         } catch (_propErr) {
-          // 忽略单个句柄属性查询异常
+          complete = false;
         }
       }
-      if (inspected === 0) {
+      if (!complete) {
         return null;
       }
       return this.sawVpnBearerOnce ? false : null;
@@ -1402,9 +1416,9 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       const vpnActive = (this.networkUpdateFlight !== null || this.pendingNetwork !== null)
         ? null
         : this.isVpnInterfaceActive();
-      if (vpnActive === true) {
+      if (vpnActive !== false) {
         this.vpnBearerLossStrikes = 0;
-      } else if (vpnActive === false) {
+      } else {
         this.vpnBearerLossStrikes = this.vpnBearerLossStrikes + 1;
         if (this.vpnBearerLossStrikes >= CORE_DEATH_CONFIRMATIONS) {
           this.vpnBearerLossStrikes = 0;
@@ -1427,10 +1441,15 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
           `system VPN interface missing (${this.vpnBearerLossStrikes}/${CORE_DEATH_CONFIRMATIONS}), awaiting confirmation`);
       }
       coreBridge.isCoreAlive().then((alive: boolean): void => {
-        if (this.connection === null || this.recoveryRunning || this.rebuilding) {
+        if (this.connection === null || this.recoveryRunning || this.rebuilding || !this.networkAvailable
+          || this.stopped || this.cleanupPromise !== null) {
           return;
         }
         if (alive) {
+          this.networkUpdateWaitingForCore = false;
+          if (this.lastStatus && !this.lastStatus.coreAlive) {
+            this.writeStatus('running', true, 'core-alive');
+          }
           this.coreDeathStrikes = 0;
           if (this.recoveryTimer >= 0) { clearTimeout(this.recoveryTimer); this.recoveryTimer = -1; }
           const now = Date.now();
@@ -1452,7 +1471,6 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
         }
         this.coreDeathStrikes = 0;
         // 内核已死：保持 TUN（Kill Switch），进入恢复编排。
-        this.writeStatus('recovering', false, 'core-not-alive');
         this.scheduleCoreRecovery(ReconnectReason.CORE_NOT_ALIVE);
       }).catch((e: Object): void => {
         // 探针异常（原生调用失败）不是"内核已死"的证据，只告警不升级。
@@ -1483,24 +1501,26 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
    * 活着的，此时心跳必须继续刷新，否则 UI 会误以为扩展死了而拆隧道。
    */
   /**
-   * 进程内存采样：taskpool 读取 PSS，原子替换带时间戳的 JSON。
+   * 进程内存采样：异步读取 PSS，原子替换带时间戳的 JSON。
    *
    * 与租约定时器**分离**：租约回调必须极轻（历史事故：回调里做原生调用把 ArkTS
-   * 线程阻塞 → 心跳停更 → UI 判死拆隧道）。这里单独 5s 一次，失败只记一次日志。
+   * 线程阻塞 → 心跳停更 → UI 判死拆隧道）。采样策略独立于心跳，失败只记一次日志。
    */
   private startMemSampler(): void {
     this.stopMemSampler();
+    ScreenStateWatch.addListener(this.onMemoryScreenChange);
     this.touchMemorySample();
     this.memTimer = UnifiedScheduler.every((): void => {
       if (this.cleanupPromise !== null) {
         return;
       }
       this.touchMemorySample();
-    }, MEM_SAMPLE_MS);
+    }, ScreenStateWatch.isScreenOn() ? MEM_SAMPLE_MS : SCREEN_OFF_MEM_SAMPLE_MS);
   }
 
   private stopMemSampler(): void {
     if (this.memTimer >= 0) {
+      ScreenStateWatch.removeListener(this.onMemoryScreenChange);
       UnifiedScheduler.clear(this.memTimer);
       this.memTimer = -1;
     }
@@ -1594,12 +1614,24 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
 
   /** 有界指数退避恢复，只重启 Core，保持 VPN/TUN 与 Kill Switch 路由不被拆除。 */
   private scheduleCoreRecovery(reason: ReconnectReason): void {
-    if (this.recoveryRunning || this.recoveryTimer >= 0 || this.rebuilding || this.recoveryAttempts >= MAX_CORE_RECOVERY_ATTEMPTS
-      || this.connection === null || !this.networkAvailable) {
+    if (this.stopped || this.cleanupPromise !== null || this.recoveryRunning || this.recoveryTimer >= 0
+      || this.rebuilding || this.connection === null || !this.networkAvailable) {
+      return;
+    }
+    if (this.recoveryAttempts >= MAX_CORE_RECOVERY_ATTEMPTS) {
+      if (this.tunnelRebuilds < MAX_TUNNEL_REBUILDS) {
+        this.recoveryAttempts = 0;
+        this.scheduleTunnelRebuild('core-recovery-exhausted');
+      } else {
+        // 保留平台 TUN 和进程心跳。主进程复核控制接口与用户意图后才可接手。
+        this.networkUpdateWaitingForCore = true;
+        this.writeStatus('failed', false, 'core-recovery-exhausted');
+      }
       return;
     }
     const delay = coreRecoveryDelayMs(this.recoveryAttempts);
     this.recoveryAttempts = this.recoveryAttempts + 1;
+    this.writeStatus('recovering', false, 'core-not-alive');
     AppLogger.warn(TAG, `schedule extension core recovery ${this.recoveryAttempts}/${MAX_CORE_RECOVERY_ATTEMPTS} in ${delay}ms (${reason})`);
     this.recoveryTimer = setTimeout((): void => {
       this.recoveryTimer = -1;
@@ -1662,16 +1694,11 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       this.recoveryRunning = false;
       if (current()) {
         this.startCoreMonitor();
-        this.flushNetworkUpdate();
-        // Schedule only after releasing recoveryRunning; otherwise retries are dropped.
+        // 先确定恢复在途或已耗尽，再处理积压的网络切换。
         if (retry && this.networkAvailable) {
-          if (this.recoveryAttempts >= MAX_CORE_RECOVERY_ATTEMPTS && this.tunnelRebuilds < MAX_TUNNEL_REBUILDS) {
-            this.recoveryAttempts = 0;
-            this.scheduleTunnelRebuild('core-recovery-exhausted');
-          } else {
-            this.scheduleCoreRecovery(ReconnectReason.RETRY);
-          }
+          this.scheduleCoreRecovery(ReconnectReason.RETRY);
         }
+        this.flushNetworkUpdate();
       }
     }
   }
@@ -1727,7 +1754,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     // 状态文件清理：仅在仍持有进程级所有权时删除权威态与兼容心跳文件，防止同进程内
     // 晚到的旧实例 onDestroy 把新实例刚写好的心跳/状态文件删除，诱发 UI 误判内核无响应。
     if (isOwnerAtStart && this.heartbeatDir.length > 0) {
-      const stale: string[] = [HEARTBEAT_FILE, HEARTBEAT_TMP_FILE, STATUS_FILE, MEM_FILE, MEM_TMP_FILE];
+      const stale: string[] = [HEARTBEAT_FILE, HEARTBEAT_TMP_FILE, STATUS_FILE, STATUS_TMP_FILE, MEM_FILE, MEM_TMP_FILE];
       for (const name of stale) {
         try {
           fs.unlinkSync(`${this.heartbeatDir}/${name}`);

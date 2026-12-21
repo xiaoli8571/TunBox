@@ -32,53 +32,30 @@ export class ExtensionStatusView {
   ok: boolean = false;
 }
 
-/**
- * 纯函数：解析 Extension 写入的 vpn_status.json。手写解析避免 JSON.parse 的 unknown，
- * 对缺字段/脏值全部安全回落（ok=false 表示不可信）。与 VpnRuntimeStatus.toJson 对应。
- */
+// 兼容旧版 netType 后多写一个引号的文件。缺少有效相位或内核证据时不作死亡判定。
 export function parseExtensionStatus(text: string): ExtensionStatusView {
   const view = new ExtensionStatusView();
   const t = text.trim();
-  if (t.length === 0 || !t.startsWith('{') || !t.endsWith('}')) {
-    return view;
+  if (t.length === 0) { return view; }
+  try {
+    const data = JSON.parse(t.replace(',""coreAlive":', ',"coreAlive":')) as ExtensionStatusView;
+    if (data === null || typeof data.phase !== 'string' || data.phase.length === 0
+      || typeof data.coreAlive !== 'boolean' || !Number.isFinite(data.ts)) {
+      return view;
+    }
+    view.phase = data.phase;
+    view.coreAlive = data.coreAlive;
+    view.ts = data.ts;
+    view.detail = typeof data.detail === 'string' ? data.detail : '';
+    view.netType = typeof data.netType === 'string' ? data.netType : '';
+    view.mtu = data.mtu ?? 0;
+    view.recoveryAttempts = data.recoveryAttempts ?? 0;
+    view.rebuilds = data.rebuilds ?? 0;
+    view.seq = data.seq ?? 0;
+    view.ok = true;
+  } catch (_) {
+    // 文件不存在、截断或损坏时，调用方仍可用心跳和本地控制接口交叉验证。
   }
-  const strField = (key: string): string => {
-    const k = `"${key}":"`;
-    const i = t.indexOf(k);
-    if (i < 0) {
-      return '';
-    }
-    const start = i + k.length;
-    const end = t.indexOf('"', start);
-    return end < 0 ? '' : t.substring(start, end);
-  };
-  const numField = (key: string): number => {
-    const k = `"${key}":`;
-    const i = t.indexOf(k);
-    if (i < 0) {
-      return NaN;
-    }
-    const start = i + k.length;
-    let end = start;
-    while (end < t.length && (t.charAt(end) === '-' || (t.charAt(end) >= '0' && t.charAt(end) <= '9'))) {
-      end++;
-    }
-    return end === start ? NaN : Number(t.substring(start, end));
-  };
-  const phase = strField('phase');
-  if (phase.length === 0) {
-    return view;
-  }
-  view.phase = phase;
-  view.netType = strField('netType');
-  view.detail = strField('detail');
-  view.mtu = numField('mtu');
-  view.recoveryAttempts = numField('recoveryAttempts');
-  view.rebuilds = numField('rebuilds');
-  view.seq = numField('seq');
-  view.ts = numField('ts');
-  view.coreAlive = t.indexOf('"coreAlive":true') >= 0;
-  view.ok = true;
   return view;
 }
 
@@ -92,6 +69,7 @@ export function deriveUiPhase(status: ExtensionStatusView, heartbeatFresh: boole
     return heartbeatFresh ? 'connected' : 'stale';
   }
   if (status.phase === 'running') {
+    if (!status.coreAlive) { return 'recovering'; }
     return heartbeatFresh ? 'connected' : 'stale';
   }
   if (status.phase === 'recovering' || status.phase === 'leak-blocked') {
@@ -117,6 +95,8 @@ export class TunnelAuthorityState {
   desiredConnected: boolean = false;
   /** 内核存活证据：心跳新鲜或存活标记存在 */
   coreAlive: boolean = false;
+  /** 扩展正在原地恢复，需要保留会话，暂时不能当作已连通。 */
+  recovering: boolean = false;
   /** 最终权威判定：已连接 */
   connected: boolean = false;
   /** 判定原因，便于日志与排障 */

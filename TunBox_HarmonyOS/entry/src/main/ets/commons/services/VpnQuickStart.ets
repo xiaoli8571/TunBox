@@ -130,11 +130,13 @@ export class VpnQuickStart {
         return 'off';
       }
 
-      if (mode !== 'toggle' && alive) {
-        finalSnapshot = FormStateSync.connected(nodeName);
+      const recovering = authority.recovering
+        || (authority.desiredConnected && orchestrator.state === ConnState.RECOVERING);
+      if (mode !== 'toggle' && (alive || recovering)) {
+        finalSnapshot = recovering ? FormStateSync.recovering(nodeName) : FormStateSync.connected(nodeName);
         await FormStateSync.publish(context, finalSnapshot);
         // 「启动代理」在已连接状态下点击：幂等短路，不重复拉起隧道。
-        VpnQuickStart.lastReason = `already-connected(${authority.reason})`;
+        VpnQuickStart.lastReason = recovering ? 'already-recovering' : `already-connected(${authority.reason})`;
         return 'already';
       }
 

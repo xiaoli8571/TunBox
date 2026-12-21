@@ -259,6 +259,38 @@ export class ProfileRepository {
     }
   }
 
+  /** 异步读取原文（不阻塞 UI 线程）；不存在/读取失败返回空串。 */
+  static async readAsync(id: string): Promise<string> {
+    if (id.length === 0) {
+      return '';
+    }
+    const path = ProfileRepository.pathOf(id);
+    let file: fs.File | null = null;
+    try {
+      const stat = await fs.stat(path);
+      if (stat.size <= 0 || stat.size > MAX_PROFILE_BYTES) {
+        if (stat.size > MAX_PROFILE_BYTES) {
+          AppLogger.warn(TAG, `profile size out of range: ${path} size=${stat.size}`);
+        }
+        return '';
+      }
+      file = await fs.open(path, fs.OpenMode.READ_ONLY);
+      const buf = new ArrayBuffer(stat.size);
+      const read = await fs.read(file.fd, buf);
+      return ProfileRepository.decode(buf, read);
+    } catch (e) {
+      return '';
+    } finally {
+      if (file !== null) {
+        try {
+          await fs.close(file);
+        } catch (e) {
+          // 已关闭/句柄失效：忽略
+        }
+      }
+    }
+  }
+
   private static decode(buf: ArrayBuffer, bytes: number): string {
     const decoder = util.TextDecoder.create('utf-8');
     return decoder.decodeToString(new Uint8Array(buf, 0, bytes));
