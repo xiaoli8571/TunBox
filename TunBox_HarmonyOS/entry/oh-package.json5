@@ -4,7 +4,7 @@
   "description": "Nexus HarmonyOS entry module",
   "main": "",
   "author": "",
-  "license": "MIT",
+  "license": "LicenseRef-MITNC-1.0",
   "types": "./src/main/cpp/types/libtunbox_core_napi/index.d.ts",
   "dependencies": {
     "libtunbox_core_napi.so": "file:./src/main/cpp/types/libtunbox_core_napi"

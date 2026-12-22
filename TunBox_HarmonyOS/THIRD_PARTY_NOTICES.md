@@ -1,5 +1,7 @@
 # Third-Party Notices
 
+> TunBox 自有源码采用 MITNC-1.0（见仓库根目录 `LICENSE`）；本文件列出的 upstream、Meow、Paws、Mihomo、gVisor 等第三方组件仍适用其各自许可，不在 MITNC-1.0 覆盖范围内。
+
 本工程为 TunBox 的 HarmonyOS 移植。upstream 项目的第三方声明（`TunBox-upstream/third_party/THIRD_PARTY_NOTICES.md`）在此整体适用，包括其中登记的 Mihomo 内核与 GeoIP 数据的 GPL-3.0 许可与来源记录。
 
 鸿蒙移植新增/替换的第三方来源：

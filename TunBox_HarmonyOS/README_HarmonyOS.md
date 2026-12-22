@@ -47,4 +47,4 @@ powershell -ExecutionPolicy Bypass -File scripts\push-device.ps1 -CopyToDist    
 
 ## 许可
 
-本工程代码遵循 MIT（与 upstream 一致）；捆绑的 Mihomo 内核遵循 GPL-3.0，见 `THIRD_PARTY_NOTICES.md`。无遥测、无数据上传。
+TunBox 自有新增/修改代码采用 MITNC-1.0（见仓库根目录 `LICENSE`）；upstream `Elegying/TunBox` 的原始代码仍遵循 MIT，捆绑的 Mihomo 内核遵循 GPL-3.0，其他第三方组件见 `THIRD_PARTY_NOTICES.md`。无遥测、无数据上传。

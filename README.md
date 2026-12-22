@@ -93,7 +93,7 @@ docs/                        项目级文档与素材
 
 ## 许可与第三方
 
-- 本项目代码遵循 **MIT**。
+- TunBox 自有代码采用 **MITNC-1.0**（见根目录 `LICENSE`）；upstream `Elegying/TunBox` 的原始代码仍遵循 **MIT**，本项目不撤销其许可。
 - 内置/捆绑的 mihomo（Clash Meta）内核遵循 **GPL-3.0**，相关声明见 `TunBox_HarmonyOS/THIRD_PARTY_NOTICES.md`。
 - 其他第三方组件与许可证见各自目录下的说明文件。
 
