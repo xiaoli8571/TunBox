@@ -686,13 +686,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    * （即期间有更新的连接接管）就放弃写入 —— 否则旧连接的失败回滚会把新连接刚写下
    * 的 true 覆盖掉，后台自愈就再也读不到"用户仍想连着"。
    */
-  private async clearSessionIntent(expectedGeneration: number): Promise<void> {
+  private async clearSessionIntent(expectedGeneration: number): Promise<boolean> {
     try {
       const previous = await SettingsService.loadSnapshot();
       if (expectedGeneration > 0 && previous.sessionGeneration !== expectedGeneration) {
         AppLogger.info(TAG, `skip intent clear: generation moved (${previous.sessionGeneration}`
           + ` != ${expectedGeneration}); newer session owns the state`);
-        return;
+        return false;
       }
       const snap = new ConnectionSnapshot();
       snap.desiredConnected = false;
@@ -706,6 +706,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     } catch (e) {
       AppLogger.warn(TAG, `clear session intent failed: ${AppLogger.errText(e)}`);
     }
+    return true;
   }
 
   /**
@@ -3344,7 +3345,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       return false;
     }
     const deadline = Date.now() + LAUNCH_EPOCH_WAIT_MS;
-    while (Date.now() < deadline) {
+    while (true) {
       const res: SyncReadResult = privateFs.readCapped(
         `${this.context.cacheDir}/${LAUNCH_EPOCH_FILE}`, MAX_STATE_FILE_BYTES);
       if (res.ok) {
@@ -3353,9 +3354,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
           return true;
         }
       }
-      await new Promise<void>((resolve) => setTimeout(() => resolve(), LAUNCH_EPOCH_POLL_MS));
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) { return false; }
+      await new Promise<void>((resolve) => setTimeout(() => resolve(), Math.min(LAUNCH_EPOCH_POLL_MS, remainingMs)));
     }
-    return false;
   }
 
   private invalidateStateProbeCache(): void {
@@ -3472,6 +3474,16 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private readStartOk(): boolean {
     this.refreshStateProbeCache(Date.now());
     return this.stateProbeStartOk;
+  }
+
+  private readTunnelStartOk(configPath: string, launchFloorTs: number): boolean {
+    const slash = configPath.lastIndexOf('/');
+    const res = privateFs.readCapped(`${configPath.substring(0, slash)}/${START_OK_FILE}`, MAX_STATE_FILE_BYTES);
+    if (!res.ok || res.truncated) { return false; }
+    const parts = res.text.trim().split('\n');
+    const ts = Number(parts[1]);
+    return parts.length === 2 && parts[0] === configPath.substring(slash + 1)
+      && Number.isFinite(ts) && ts >= launchFloorTs;
   }
 
   /** 读取扩展进程心跳距今毫秒数；-1 = 无心跳/读取失败 */
@@ -3694,7 +3706,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         AppLogger.warn(TAG, 'latency channel recovery: no stored api secret');
         return false;
       }
+      const seq = this.connectSeq;
       const applied = await this.applyRealTunnelEndpoint(secret);
+      if (seq !== this.connectSeq) { return false; }
       if (!applied) {
         // 测速内核正在服务（未连接场景）：那它用的就是本进程持有的测速 secret
         if (this.testCoreSecret.length > 0) {
@@ -3706,8 +3720,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
           return false;
         }
       }
-      if (await api.healthProbe()) {
-        this.apiSecret = secret;
+      if (await api.healthProbe() && seq === this.connectSeq) {
         AppLogger.info(TAG, 'latency channel recovered: endpoint re-issued and probe passed');
         return true;
       }
@@ -4284,13 +4297,17 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    */
   async applyRealTunnelEndpoint(realSecret: string): Promise<boolean> {
     if (this.state === ConnState.CONNECTED || this.state === ConnState.CONNECTING) {
-      this.api.setEndpoint(this.apiPort, realSecret);
+      if (this.apiSecret.length === 0) { return false; }
+      this.api.setEndpoint(this.apiPort, this.apiSecret);
       return true;
     }
+    const seq = this.connectSeq;
+    const state = this.state;
     if (await this.isTestCoreServing()) {
       AppLogger.info(TAG, 'skip real-tunnel endpoint override: headless test core is serving');
       return false;
     }
+    if (seq !== this.connectSeq || this.state !== state || realSecret.length === 0) { return false; }
     this.api.setEndpoint(this.apiPort, realSecret);
     return true;
   }
@@ -4619,10 +4636,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
   }
 
-  private async detectForeignControllerBusy(): Promise<boolean> {
-    return OrchestratorNetChecks.detectForeignControllerBusy(this.api);
-  }
-
   async connect(node: ProxyNode, subs: SubscriptionService, modeOverride: string = ''): Promise<boolean> {
     // 先登记意图再等待任何异步读取，用户停止可以使排队请求立即失效。
     this.disconnectRequested = false;
@@ -4740,6 +4753,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     // （disconnectInternal + 置回 DISCONNECTED），否则状态永久卡在 CONNECTING，
     // 后续所有按 state 门禁的逻辑持续误判「orchestrator busy」。
     let intentGeneration: number = 0;
+    let controllerStartupFailed = false;
     try {
     // 先作废并等待测速启动/清理结算，再把共享扩展交给真实隧道。
     this.cancelTestCoreRecycle();
@@ -5093,8 +5107,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       });
 
       // 拉起 VPN 能力（首次会弹系统 VPN 授权框）；TUN 建立 + 内核启动都在扩展进程完成。
-      // 扩展进程把启动结果写入 vpn_start_error.txt（空文件/不存在 = 成功，非空 = 失败原因），
-      // 并写入 vpn_start_ok.txt 成功标记 —— UI 进程通过文件轮询确认，绕开跨进程 loopback 探测的不确定性。
+      // 扩展进程写出失败原因或本次配置的就绪回执。UI 收到回执后再验证控制接口。
       // IPv6 双栈**不走** want：扩展进程读的是这份已落盘的 YAML
       // （readTunFlagsFromConfig 解析 `ipv6:`），保证 TUN 与内核同源。
       // DNS 恒接管，不需要任何开关下发（生成器恒写 enable/dns-hijack）。
@@ -5109,143 +5122,161 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         abilityName: 'VpnExtensionAbility',
         parameters: vpnParams
       };
-      // 关键防护: startVpnExtensionAbility 的 Promise 在系统授权链路异常时
-      // (真机实证: checkVpnPermission datashare Query error → vpndialog 后无响应)
-      // 可能永不 resolve —— 加 15s 竞速超时, 保证 UI 不会无限转圈。
-      const launchFloorTs = Date.now();
-      await Promise.race([
-        (async (): Promise<void> => {
-          await SettingsService.flushNow();
-          await vpnExtension.startVpnExtensionAbility(want);
-        })(),
-        new Promise<void>((resolve, reject) => {
-          setTimeout(() => {
-            reject(new Error('VPN 扩展拉起超时（15s）：系统授权弹窗未完成或扩展无法启动，请重试'));
-          }, 15000);
-        })
-      ]);
-      // 送达确认：start 落在旧扩展进程退出窗口内会被系统静默吞并（无 onCreate、
-      // 无错误），readiness 只能干等 30s。5s 内未见 onCreate epoch → 重发一次；
-      // 仍无送达则报可行动的专属错误（不计入节点失败）。
-      if (!(await this.awaitLaunchEpoch(launchFloorTs))) {
+      // 授权弹窗无响应时仍沿用原有启动时限。每次发起前复核意图，阻止迟到的重试复活 VPN。
+      let launchFloorTs = 0;
+      const launchExtension = async (timeoutMessage: string): Promise<boolean> => {
+        let timer = -1;
+        try {
+          return await Promise.race([
+            (async (): Promise<boolean> => {
+              await SettingsService.flushNow();
+              if (!await this.isCurrentSession(intentGeneration) || seq !== this.connectSeq
+                || this.disconnectRequested || timer < 0) { return false; }
+              launchFloorTs = Date.now();
+              await vpnExtension.startVpnExtensionAbility(want);
+              return true;
+            })(),
+            new Promise<boolean>((_resolve, reject) => {
+              timer = setTimeout(() => reject(new Error(timeoutMessage)), 15000);
+            })
+          ]);
+        } finally {
+          if (timer >= 0) { clearTimeout(timer); }
+          timer = -1;
+        }
+      };
+      if (!await launchExtension('VPN 扩展拉起超时（15s）：系统授权弹窗未完成或扩展无法启动，请重试')) {
+        await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+        return false;
+      }
+      // 送达确认：旧扩展退出窗口可能吞掉系统启动请求。沿用一次重发。
+      if (!await this.awaitLaunchEpoch(launchFloorTs)) {
+        if (!await this.isCurrentSession(intentGeneration) || seq !== this.connectSeq || this.disconnectRequested) {
+          await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+          return false;
+        }
         AppLogger.warn(TAG, 'launch epoch missing (start swallowed by system exit window?); re-launching once');
         try {
-          const stopAgain: Want = {
-            bundleName: 'com.tunbox.client',
-            abilityName: 'VpnExtensionAbility'
-          };
-          await vpnExtension.stopVpnExtensionAbility(stopAgain);
+          await vpnExtension.stopVpnExtensionAbility({ bundleName: 'com.tunbox.client',
+            abilityName: 'VpnExtensionAbility' });
         } catch (stopError) {
           // 未运行时停止报错属正常
         }
         await new Promise<void>((resolve) => setTimeout(() => resolve(), 600));
+        if (!await this.isCurrentSession(intentGeneration) || seq !== this.connectSeq || this.disconnectRequested) {
+          await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+          return false;
+        }
         this.clearStartError();
-        const retryFloorTs = Date.now();
-        await Promise.race([
-          (async (): Promise<void> => {
-          await SettingsService.flushNow();
-          await vpnExtension.startVpnExtensionAbility(want);
-        })(),
-          new Promise<void>((resolve, reject) => {
-            setTimeout(() => {
-              reject(new Error('VPN 扩展重试拉起超时（15s）'));
-            }, 15000);
-          })
-        ]);
-        if (!(await this.awaitLaunchEpoch(retryFloorTs))) {
-          throw new Error('VPN 扩展进程未接收本次拉起（系统竞态，已自动重发一次仍无响应），'
-            + '请稍等几秒后再点连接；反复出现请重启手机清除驻留进程');
+        if (!await launchExtension('VPN 扩展重试拉起超时（15s）')) {
+          await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+          return false;
+        }
+        if (!await this.awaitLaunchEpoch(launchFloorTs)) {
+          throw new Error('VPN 扩展进程未接收本次拉起（系统竞态，已自动重发一次仍无响应），请稍等几秒后再点连接');
         }
       }
       tLaunch = Date.now() - connectT0;
 
       this.api.resetTrafficBaseline();
-      this.api.setEndpoint(this.apiPort, this.apiSecret);
+      const startupApi = new ClashApiService();
+      startupApi.setEndpoint(tunnelProfile.apiPort, tunnelProfile.apiSecret);
       // 就绪窗口从内核原生时限派生（旧值写死 30s）：订阅自带 provider 时内核启动期
       // 要同步加载两段（节点集 → 规则集），每段最多等 20s；扩展内 startCore 的硬超时
       // 同源（CORE_START_TIMEOUT_MS）且更短，真实失败原因会先于这里的兜底文案到达。
       const deadline = Date.now() + CORE_READY_WAIT_MS;
       const startWaitToken: number = this.beginCoreStartWait(built.providerCount ?? 0);
-      let apiReady = false;
       let readinessDelayMs = 0;
       let launchRetryDone = false;
       try {
-      while (Date.now() < deadline) {
-        if (seq !== this.connectSeq) {
-          this.endCoreStartWait(startWaitToken);
-          await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
-          return false;
-        }
-        this.announceCoreStartHint(startWaitToken);
-        // 1) 失败信号优先：扩展进程回写的错误
-        const extErr = this.readStartError();
-        if (extErr.length > 0) {
-          if (extErr.indexOf('应用分流参数缺失或冲突') >= 0 && !launchRetryDone) {
-            // want 被系统整体丢弃且参数回退文件也不可用 —— 静默重跑一次完整
-            // stop → 快照 → start：第二次要么参数完整抵达, 要么落盘文件已可用。
-            // 属系统竞态, 与节点质量无关: 不计失败、不惊动用户。
-            launchRetryDone = true;
-            AppLogger.warn(TAG, 'extension lost want params (system restart path); retrying stop→start once');
-            try {
-              const retryStop: Want = {
-                bundleName: 'com.tunbox.client',
-                abilityName: 'VpnExtensionAbility'
-              };
-              await vpnExtension.stopVpnExtensionAbility(retryStop);
-            } catch (stopError) {
-              // 扩展未运行时停止报错属正常
-            }
-            await new Promise<void>((resolve) => setTimeout(() => resolve(), 600));
-            this.writeStartParamsFile(stagedConfigPath, appRouting.mode, appRouting.needsReview, packagesJson);
-            this.clearStartError();
-            await Promise.race([
-              (async (): Promise<void> => {
-          await SettingsService.flushNow();
-          await vpnExtension.startVpnExtensionAbility(want);
-        })(),
-              new Promise<void>((resolve, reject) => {
-                setTimeout(() => {
-                  reject(new Error('VPN 扩展重试拉起超时（15s）'));
-                }, 15000);
-              })
-            ]);
-            continue;
+        while (true) {
+          if (seq !== this.connectSeq || this.disconnectRequested) {
+            await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+            return false;
           }
-          throw new Error(`Clash 内核启动失败: ${extErr}`);
+          const expired = Date.now() >= deadline;
+          this.announceCoreStartHint(startWaitToken);
+          // 1) 失败信号优先：扩展进程回写的错误
+          const extErr = this.readStartError();
+          if (extErr.length > 0) {
+            if (extErr.indexOf('应用分流参数缺失或冲突') >= 0 && !launchRetryDone && !expired) {
+              if (!await this.isCurrentSession(intentGeneration) || seq !== this.connectSeq || this.disconnectRequested) {
+                await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+                return false;
+              }
+              // want 被系统整体丢弃且参数回退文件也不可用 —— 静默重跑一次完整
+              // stop → 快照 → start：第二次要么参数完整抵达, 要么落盘文件已可用。
+              // 属系统竞态, 与节点质量无关: 不计失败、不惊动用户。
+              launchRetryDone = true;
+              AppLogger.warn(TAG, 'extension lost want params (system restart path); retrying stop→start once');
+              try {
+                const retryStop: Want = {
+                  bundleName: 'com.tunbox.client',
+                  abilityName: 'VpnExtensionAbility'
+                };
+                await vpnExtension.stopVpnExtensionAbility(retryStop);
+              } catch (stopError) {
+                // 扩展未运行时停止报错属正常
+              }
+              await new Promise<void>((resolve) => setTimeout(() => resolve(), 600));
+              if (!await this.isCurrentSession(intentGeneration) || seq !== this.connectSeq || this.disconnectRequested) {
+                await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+                return false;
+              }
+              this.writeStartParamsFile(stagedConfigPath, appRouting.mode, appRouting.needsReview, packagesJson);
+              this.clearStartError();
+              if (!await launchExtension('VPN 扩展重试拉起超时（15s）')) {
+                await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+                return false;
+              }
+              continue;
+            }
+            throw new Error(`Clash 内核启动失败: ${extErr}`);
+          }
+          // 锁屏期间 UI 的定时器可能暂停。窗口结束后也要用本次凭据核实真实结果。
+          if (expired || this.readTunnelStartOk(stagedConfigPath, launchFloorTs)) {
+            const probe = await startupApi.probeController();
+            if (!await this.isCurrentSession(intentGeneration) || seq !== this.connectSeq || this.disconnectRequested) {
+              await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+              return false;
+            }
+            const finalError = this.readStartError();
+            if (finalError.length > 0) { throw new Error(`Clash 内核启动失败: ${finalError}`); }
+            const coreStarted = this.readTunnelStartOk(stagedConfigPath, launchFloorTs);
+            if (coreStarted && probe.secretAccepted) {
+              this.api.setEndpoint(tunnelProfile.apiPort, tunnelProfile.apiSecret);
+              if (expired) {
+                AppLogger.info(TAG, `controller ready after wait: generation=${intentGeneration} port=${probe.port}`);
+              }
+              break;
+            }
+            const authRejected = probe.httpCode === 401 || probe.httpCode === 403;
+            if (expired || (coreStarted && authRejected)) {
+              controllerStartupFailed = true;
+              AppLogger.warn(TAG, `controller startup failed: generation=${intentGeneration} port=${probe.port} `
+                + `readyMarker=${coreStarted} http=${probe.httpCode} transportCode=${probe.transportCode} `
+                + `elapsedMs=${Date.now() - launchFloorTs}`);
+              if (authRejected) {
+                const detail = coreStarted ? '' : '，请检查本地端口是否被其他代理服务占用';
+                throw new Error(`本地控制接口拒绝认证（端口 ${probe.port}，HTTP ${probe.httpCode}）${detail}`);
+              }
+              if (!coreStarted) {
+                throw new Error(`VPN 扩展未确认本次内核启动（等待 ${Math.round(CORE_READY_WAIT_MS / 1000)} 秒）`);
+              }
+              if (probe.reachable) {
+                throw new Error(`本地控制接口返回异常（端口 ${probe.port}，HTTP ${probe.httpCode}）`);
+              }
+              throw new Error(`内核已启动，本地控制接口未响应（端口 ${probe.port}）`);
+            }
+          }
+          readinessDelayMs = nextReadinessDelayMs(readinessDelayMs);
+          const remainingMs = deadline - Date.now();
+          if (remainingMs > 0) {
+            await new Promise<void>((resolve) =>
+              setTimeout(() => resolve(), Math.min(readinessDelayMs, remainingMs)));
+          }
         }
-        // 2) 成功信号：扩展回写 OK 标记，且 loopback 探测通过（此时接口必然已绑定）
-        if (this.readStartOk() && await this.api.healthProbe()) {
-          apiReady = true;
-          break;
-        }
-        readinessDelayMs = nextReadinessDelayMs(readinessDelayMs);
-        const remainingMs = deadline - Date.now();
-        if (remainingMs > 0) {
-          await new Promise<void>((resolve) =>
-            setTimeout(() => resolve(), Math.min(readinessDelayMs, remainingMs)));
-        }
-      }
-      if (!apiReady) {
-        const extErr = this.readStartError();
-        if (extErr.length > 0) {
-          throw new Error(`Clash 内核启动失败: ${extErr}`);
-        }
-        // 端口上有活着的控制器、却不认我们的 secret → 是别的 Clash/mihomo 系应用在
-        // 占用（其 VPN 扩展常驻 + 自动重连会把本端挤死）。给出可行动的提示，替代
-        // 原来那句只能「反馈日志」的死胡同报错。
-        if (await this.detectForeignControllerBusy()) {
-          throw new Error(`端口 ${this.apiPort} 上检测到其他代理应用的内核在运行（如 NekoBox 等 Clash/mihomo 系`
-            + '应用）。两者不能同时工作：请先在对方应用内断开并停用其后台 VPN 扩展，或直接卸载，再重试；'
-            + '仍失败请重启手机清除驻留进程');
-        }
-        if (this.readStartOk()) {
-          throw new Error(`内核已启动但 API 探测失败（端口 ${this.apiPort} 跨进程不可达），请反馈日志`);
-        }
-        throw new Error(`Clash API 未就绪（${Math.round(CORE_READY_WAIT_MS / 1000)}s 超时）：`
-          + 'VPN 扩展未上报启动结果，请重试或反馈日志');
-      }
       } catch (startError) {
-        this.endCoreStartWait(startWaitToken);
         // 内核拒载（parse config / unmarshal）⇒ 落盘这份配置是坏的。
         // 回滚到最后一份真正连上过的配置，用户下一次点连接就能起来，
         // 而不是每次都被同一份坏配置挡住（内核对坏配置是整份拒载）。
@@ -5270,8 +5301,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
           }
         }
         throw new Error(errorText);
+      } finally {
+        this.endCoreStartWait(startWaitToken);
       }
-      this.endCoreStartWait(startWaitToken);
       tReady = Date.now() - connectT0;
       this.confirmProfileApplied('tunnel');
       // 内核已经成功吃到这份配置（含 rule-provider）→ 当前规则集记为 last-good，
@@ -5572,8 +5604,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         await this.syncLeakProtectionExit(built.leakProtectionGroupName, finalNodeName, selectionCurrent);
       }
       await this.activateAppHttpProxy('connect');
-      if (!attempt.checkpoint(this.attempts.currentGeneration()) || seq !== this.connectSeq
-        || this.disconnectRequested || !await this.isCurrentSession(intentGeneration)) {
+      if (!await this.isCurrentSession(intentGeneration) || !attempt.checkpoint(this.attempts.currentGeneration())
+        || seq !== this.connectSeq || this.disconnectRequested) {
         await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
         return false;
       }
@@ -5601,8 +5633,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       if (!committed) {
         AppLogger.warn(TAG, 'session generation moved on during connect; snapshot not overwritten');
       }
-      if (!attempt.checkpoint(this.attempts.currentGeneration()) || seq !== this.connectSeq
-        || this.disconnectRequested || !await this.isCurrentSession(intentGeneration)) {
+      if (!await this.isCurrentSession(intentGeneration) || !attempt.checkpoint(this.attempts.currentGeneration())
+        || seq !== this.connectSeq || this.disconnectRequested) {
         await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
         return false;
       }
@@ -5667,6 +5699,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       this.lastError = errorMessage;
       this.notify();
       AppLogger.error(TAG, `connect failed: ${errorMessage}`);
+      // 本地控制链路失败由既有连接恢复预算处理，不计入节点质量，也不触发换节点。
+      if (controllerStartupFailed) { return false; }
       // 集成点③：连接失败 → 累加节点连续失败统计（复用 NodeSortPersistence 记录结构）
       // want 丢参 / start 被系统竞态吞没 / 内核启动期联网下载阻塞均属拉起环节系统问题
       // （与节点质量无关），不惩罚节点 —— 否则会把可用节点误标失败并触发无谓换节点。
@@ -5909,14 +5943,18 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   /**
    * 真实断开（拆隧道 + 清工件 + 落盘"用户已断开"）。
    *
-   * @param expectedGeneration >0 时做**同代保护**：只有磁盘上的会话代次仍等于本次
-   *        连接写入的代次，才允许把 desiredConnected 写成 false。并发场景下
-   *        （旧连接失败回滚撞上新连接已写入 true）跳过写入，避免把用户"想连着"
-   *        的意图抹掉 —— 那会让后台自愈误判为"用户已断开"而不再复活隧道。
-   *        隧道拆除本身不受影响，始终照常执行。
+   * @param expectedGeneration >0 时仅回收本次启动，最新会话接管后只收敛本地状态。
    */
   private async disconnectInternal(expectedGeneration: number = 0, preserveIntent: boolean = false): Promise<void> {
     const retiredGeneration = expectedGeneration > 0 ? expectedGeneration : this.sessionGeneration;
+    const ownsTunnel = preserveIntent && expectedGeneration > 0
+      ? await this.updateSessionSnapshot(expectedGeneration, true, 'recovering', this.lastNodeName, 0)
+      : await this.clearSessionIntent(expectedGeneration);
+    if (!ownsTunnel) {
+      this.reconcileExternalStop('startup-cleanup-superseded');
+      return;
+    }
+    const teardownGeneration = this.sessionGeneration;
     this.invalidateStateProbeCache();
     this.stopMonitors();
     TaskProgressUpdater.setSessionStartedAt(0);
@@ -5930,11 +5968,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         AppLogger.warn(TAG, `test core stop during disconnect failed: ${AppLogger.errText(e)}`);
       }
     }
-    if (preserveIntent && expectedGeneration > 0) {
-      await this.updateSessionSnapshot(expectedGeneration, true, 'recovering', this.lastNodeName, 0);
-    } else {
-      await this.clearSessionIntent(expectedGeneration);
-    }
     // 内核一停，它的累计计数器就没了：先把当前增量补记并落盘，否则这段流量永久丢失。
     this.flushTrafficAccounting();
     try {
@@ -5942,7 +5975,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     } catch (e) {
       AppLogger.warn(TAG, `stopCore error: ${e}`);
     }
-    if (this.context === null) {
+    if (this.context === null) { return; }
+    if (expectedGeneration > 0 && !await this.isCurrentSession(teardownGeneration, false)) {
+      this.reconcileExternalStop('startup-cleanup-superseded');
       return;
     }
     try {
@@ -5953,6 +5988,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       await vpnExtension.stopVpnExtensionAbility(want);
     } catch (e) {
       AppLogger.warn(TAG, `stopVpnExtensionAbility error: ${e}`);
+    }
+    if (expectedGeneration > 0 && !await this.isCurrentSession(teardownGeneration, false)) {
+      this.reconcileExternalStop('startup-cleanup-superseded');
+      return;
     }
     // 立即清理心跳/启动标记文件: 否则断开后 15s 内心跳文件仍是"新鲜"的,
     // isTunnelAlive() 会把"已断开"误判为"还活着" —— 真机实证: 卡片连续

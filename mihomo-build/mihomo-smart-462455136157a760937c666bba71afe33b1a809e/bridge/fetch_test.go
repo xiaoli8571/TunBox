@@ -16,6 +16,7 @@ func TestFetchPlainHTTP(t *testing.T) {
 		w.Header().Set("Content-Type", "text/yaml")
 		w.Header().Set("Subscription-Userinfo", "upload=1;download=2;total=3;expire=999")
 		w.Header().Set("ETag", "tag")
+		w.Header().Set("Profile-Title", "base64:5rWL6K+V5py65Zy6")
 		_, _ = w.Write([]byte("proxies: []"))
 	}))
 	defer srv.Close()
@@ -23,7 +24,7 @@ func TestFetchPlainHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plain HTTP fetch: %v", err)
 	}
-	if res.Body != "proxies: []" || res.Status != 200 {
+	if res.Body != "proxies: []" || res.Status != 200 || res.ProfileTitle != "base64:5rWL6K+V5py65Zy6" {
 		t.Fatalf("unexpected result %+v", res)
 	}
 }

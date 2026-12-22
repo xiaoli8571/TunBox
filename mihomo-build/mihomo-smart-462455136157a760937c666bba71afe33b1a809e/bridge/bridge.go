@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -371,7 +372,9 @@ func Start(configPath string, tunFd int64) (result string) {
 	log.Infoln("Bridge: read %d bytes of config", len(configBytes))
 
 	cfg, err := config.Parse(configBytes)
+	configBytes = nil
 	if err != nil {
+		ReclaimMemory()
 		return fmt.Sprintf("parse config: %v", err)
 	}
 	log.Infoln(
@@ -394,6 +397,8 @@ func Start(configPath string, tunFd int64) (result string) {
 		cfg.General.Tun.FileDescriptor = int(tunFd)
 		cfg.General.Tun.DNSHijack = []string{"any:53"}
 		cfg.General.Tun.AutoRoute = false
+		// Platform VPN owns routing; kernel redirect requires kernel auto-route.
+		cfg.General.Tun.AutoRedirect = false
 		cfg.General.Tun.AutoDetectInterface = false
 		log.Infoln("Bridge: TUN descriptor attached; effective stack=%s mtu=%d congestion=%s", cfg.General.Tun.Stack.String(), cfg.General.Tun.MTU, cfg.General.Tun.CongestionController)
 	} else {
@@ -401,19 +406,23 @@ func Start(configPath string, tunFd int64) (result string) {
 	}
 
 	if !protectReadyForStart(tunFd) {
+		cfg = nil
+		ReclaimMemory()
 		return "protect monitor is unavailable"
 	}
 	if tunFd > 0 {
 		log.Infoln("Bridge: socket protect acknowledgement required (fail-closed)")
 	}
 
+	controllerAddress := cfg.Controller.ExternalController
 	hub.ApplyConfig(cfg)
+	cfg = nil
+	ReclaimMemory()
 
 	// ApplyConfig may return before the REST controller has finished binding.
 	// Do not report the core as running until the controller socket is actually
 	// accepting connections; otherwise ArkTS can observe IsRunning=true while
 	// every /version probe still races with controller startup.
-	controllerAddress := cfg.Controller.ExternalController
 	controllerDeadline := time.Now().Add(10 * time.Second)
 	var controllerErr error
 	for time.Now().Before(controllerDeadline) {
@@ -428,12 +437,20 @@ func Start(configPath string, tunFd int64) (result string) {
 	}
 	if controllerErr != nil {
 		executor.Shutdown()
+		ReclaimMemory()
 		return fmt.Sprintf("controller %s not ready: %v", controllerAddress, controllerErr)
 	}
 
 	running = true
 	log.Infoln("Bridge: started successfully, API on %s", controllerAddress)
 	return ""
+}
+
+// ReclaimMemory forces a garbage collection and immediately releases idle Go
+// heap spans back to the OS via MADV_DONTNEED so HarmonyOS does not count
+// temporary parse/apply allocations toward PSS or ZRAM SwapPss.
+func ReclaimMemory() {
+	debug.FreeOSMemory()
 }
 
 // UpdateNetwork refreshes only physical DNS and obsolete tracked flows, never TUN/config.
@@ -455,6 +472,7 @@ func UpdateNetwork(addresses []string, resetFlows bool) error {
 			return true
 		})
 	}
+	ReclaimMemory()
 	log.Infoln("Bridge: physical network updated (DNS=%d, resetFlows=%v)", len(addresses), resetFlows)
 	return nil
 }
@@ -484,6 +502,7 @@ func Stop() {
 		executor.Shutdown()
 		running = false
 	}
+	ReclaimMemory()
 	log.Infoln("Bridge: stopped")
 }
 
@@ -561,7 +580,13 @@ func SetProtectResult(_ bool) {}
 
 func init() {
 	dialer.DefaultSocketHook = protectSocket
-	runtime.GOMAXPROCS(runtime.NumCPU())
+	procs := runtime.NumCPU()
+	if procs > 4 {
+		procs = 4
+	}
+	runtime.GOMAXPROCS(procs)
+	debug.SetGCPercent(25)
+	debug.SetMemoryLimit(24 * 1024 * 1024)
 	net.DefaultResolver = &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {

@@ -131,12 +131,13 @@ export class FormStateSync {
    * 读取本地持久化节点和隧道心跳，生成真实快照。
    * 可安全用于 onAddForm/onUpdateForm/onChangeFormVisibility。
    */
-  static async calibrate(context: Context): Promise<FormStateSnapshot> {
+  static async calibrate(context: Context, displayOnly: boolean = false): Promise<FormStateSnapshot> {
     try {
       await SettingsService.init(context);
-      const subscriptions = SubscriptionService.instance();
-      await subscriptions.init(context);
-      const settings = await SettingsService.load();
+      const subscriptions = displayOnly
+        ? await SubscriptionService.readForDisplay(context) : SubscriptionService.instance();
+      if (!displayOnly) { await subscriptions.init(context); }
+      const settings = await SettingsService.load(displayOnly);
       // 作用域化：跨订阅旧偏好不再上卡片；fallbackConnectionNode 已滤信息条目。
       // 2026-10-27：name+id 双锚解析，避免连接自愈只保留 name 时卡片变空。
       const selected: ProxyNode | null = subscriptions.resolveUserPreference(
@@ -189,7 +190,7 @@ export class FormStateSync {
    * 这是卡片路径进程（QuickToggleAbility 自毁后）唯一仍能持续纠偏的通道。
    */
   static async reconcile(context: Context): Promise<FormStateSnapshot> {
-    const snapshot = await FormStateSync.calibrate(context);
+    const snapshot = await FormStateSync.calibrate(context, true);
     await FormStateSync.publish(context, snapshot);
     if (snapshot.stateCode !== FormStateCode.CONNECTED && snapshot.stateCode !== FormStateCode.RECOVERING) {
       // 隧道已不可用：撤销常驻通知，避免"卡片已断开但通知还挂着"。

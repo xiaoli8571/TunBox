@@ -17,10 +17,12 @@
  * - 刷新只走 SubscriptionService.refreshSubscriptionsConcurrently（prepare 并发 + apply
  *   串行的既有语义，见 ConcurrentRefresh.ets 顶部注释），解析/落盘/限流/诊断零改动；
  * - 只刷新 lastFetchedAt 过期的订阅（304/ETag 条件请求照常生效，未变更是零成本）；
- * - 全局单航班（running 静态闸门）：WorkScheduler 触发与前台兜底并发到达时只跑一批；
- * - 后台触发（WorkScheduler 扩展进程）不带 UI 进度，结果只写日志与订阅状态落盘。
+ * - 订阅表和原文共用写权限。UI 持有已加载的存储期间，由前台检查处理更新。
+ * - WorkScheduler 在主进程未持有存储时执行后台刷新，并在任务结束前刷盘。
  */
 import { workScheduler } from '@kit.BackgroundTasksKit';
+import { BusinessError, commonEventManager } from '@kit.BasicServicesKit';
+import { SUBSCRIPTION_BUNDLE_NAME, SUBSCRIPTION_WORK_ID, SubscriptionStorageLock } from './SubscriptionStorageLock';
 import { SettingsService } from './SettingsService';
 import {
   SubscriptionService
@@ -32,6 +34,8 @@ import { isEphemeralHost, EPHEMERAL_SUBSCRIPTION_REFRESH_MS } from './Subscripti
 import { AppLogger } from '../utils/AppLogger';
 
 const TAG = 'SubscriptionUpdateScheduler';
+const BUNDLE_NAME = SUBSCRIPTION_BUNDLE_NAME;
+const REFRESH_DUE_EVENT = `${BUNDLE_NAME}.subscription.REFRESH_DUE`;
 
 /** 订阅过期阈值（6 小时，对齐 Stash/Loon 推荐的 Update Interval）。
  *  2026-10-29：这是**默认值**。用户在「编辑订阅」里改的间隔会覆盖它，见 `staleThresholdMs()`。 */
@@ -65,9 +69,6 @@ export function staleThresholdMs(minutes: number): number {
  * （无过期订阅时不发任何网络请求），换来更贴近 6h 的真实刷新间隔。
  */
 const WORK_REPEAT_MS: number = 4 * 60 * 60 * 1000;
-
-/** WorkScheduler 任务 id（应用内唯一；stopWork/查询都用它） */
-const WORK_ID: number = 20260101;
 
 /** 前台兜底节流：同一进程存活期内至少间隔 5 分钟才再查一次（防每次切页面都查） */
 const FOREGROUND_THROTTLE_MS: number = 5 * 60 * 1000;
@@ -105,8 +106,9 @@ export class SubscriptionUpdateScheduler {
 
   /** WorkScheduler 任务是否已注册（进程内幂等闸门；isPersisted 任务重启后系统自动恢复） */
   private workRegistered: boolean = false;
-  /** 单航班闸门：任何时刻最多一个刷新批次在跑（WorkScheduler 与前台兜底共用） */
-  private static running: boolean = false;
+  private subscriber: commonEventManager.CommonEventSubscriber | null = null;
+  /** 合并 UI 进程内重复到达的自动刷新触发。后台则由存储锁和 WorkAbility 生命周期串行。 */
+  private foregroundRunning: boolean = false;
   /** 前台兜底上次运行时刻（0 = 从未） */
   private lastForegroundRunAt: number = 0;
 
@@ -117,6 +119,7 @@ export class SubscriptionUpdateScheduler {
    */
   onAppStart(context: Context): void {
     this.ensureWorkScheduled();
+    this.listenForWork(context.getApplicationContext());
     this.maybeRunExpiredRefresh(context, true)
       .catch((e: Object): void => {
         AppLogger.warn(TAG, `cold-start stale check failed: ${AppLogger.errText(e)}`);
@@ -134,17 +137,22 @@ export class SubscriptionUpdateScheduler {
       });
   }
 
-  /** 注册 WorkScheduler 周期任务（幂等；重复注册会被 startWork 覆盖同 id 任务）。 */
-  ensureWorkScheduled(): void {
+  /** 系统保留周期任务，应用进程重建后以系统队列为准。 */
+  private async ensureWorkScheduled(): Promise<void> {
     if (this.workRegistered) {
       return;
     }
     try {
+      const works = await workScheduler.obtainAllWorks();
+      if (this.workRegistered || works.some((work: workScheduler.WorkInfo): boolean => work.workId === SUBSCRIPTION_WORK_ID)) {
+        this.workRegistered = true;
+        return;
+      }
       const info: workScheduler.WorkInfo = {
-        workId: WORK_ID,
+        workId: SUBSCRIPTION_WORK_ID,
         // bundleName/abilityName 为 WorkInfo 必填字段：系统据它找到
         // workscheduler/SubscriptionWorkAbility 回调（onWorkStart/onWorkStop）
-        bundleName: 'com.tunbox.client',
+        bundleName: BUNDLE_NAME,
         abilityName: 'SubscriptionWorkAbility',
         networkType: workScheduler.NetworkType.NETWORK_TYPE_ANY,
         isRepeat: true,
@@ -154,114 +162,151 @@ export class SubscriptionUpdateScheduler {
       };
       workScheduler.startWork(info);
       this.workRegistered = true;
-      AppLogger.info(TAG, `work scheduled: id=${WORK_ID} repeat=${WORK_REPEAT_MS}ms`);
+      AppLogger.info(TAG, `work scheduled: id=${SUBSCRIPTION_WORK_ID} repeat=${WORK_REPEAT_MS}ms`);
     } catch (e) {
       // 注册失败（如系统服务未就绪）只降级为前台兜底：下一次 onAppStart 会再试
       AppLogger.warn(TAG, `startWork failed (fallback to foreground check): ${AppLogger.errText(e)}`);
     }
   }
 
-  /**
-   * 过期检查（唯一公开的刷新入口；WorkScheduler 扩展与前台兜底共用）：
-   * autoUpdateSubscription 关闭 → 跳过；无过期订阅 → 跳过；已有批次 → 跳过。
-   * 刷新走既有 refreshSubscriptionsConcurrently（并发拉取 + 串行落盘，语义零改动）。
-   */
-  async maybeRunExpiredRefresh(context: Context, force: boolean): Promise<StaleScanResult> {
-    // 闸门必须**同步 check-and-set**：下面 load/init 两个 await 之间若只检查不置位，
-    // WorkScheduler 批次与冷启动 onAppStart(force=true) 会双双通过检查 → 两个批次并发
-    // → prefetchCache 被后者清空、apply 跨批次交错（正是 ConcurrentRefresh 明文禁止的
-    // 非重入写路径）。先占坑；整个方法体包 try/finally，任何提前返回或异常都释放闸门，
-    // 避免一次 load() reject 让 running 卡死、后续批次永远 'batch already running'。
-    if (SubscriptionUpdateScheduler.running) {
-      return StaleScanResult.none('batch already running');
-    }
-    SubscriptionUpdateScheduler.running = true;
+  async listenForWork(context: Context): Promise<void> {
+    if (this.subscriber !== null) { return; }
     try {
-      if (!force && Date.now() - this.lastForegroundRunAt < FOREGROUND_THROTTLE_MS) {
-        return StaleScanResult.none('throttled');
-      }
-      this.lastForegroundRunAt = Date.now();
-      const settings = await SettingsService.load();
-      if (!settings.autoUpdateSubscription) {
-        return StaleScanResult.none('autoUpdateSubscription disabled');
-      }
-      const subs = SubscriptionService.instance();
-      await subs.init(context);
-    const now = Date.now();
-    const staleIds: string[] = [];
-    let total = 0;
-    let ephemeralCount = 0;
-    for (const s of subs.subscriptions) {
-      if (s.url.startsWith('local://')) {
-        continue; // 本地 YAML 伪订阅无远端可更新
-      }
-      if (s.legacyFormat) {
-        // 旧格式（非 Clash）订阅已停止刷新：节点照常可用，但不再自动拉取，
-        // 否则每次扫描都会重新报一次「不是 Clash 配置」。
-        continue;
-      }
-      total = total + 1;
-      if (!s.autoUpdate) {
-        // 每个订阅可以单独关掉自动更新（2026-10-30）：旧实现只有全局开关，
-        // 想停一个订阅就只能全部关掉。
-        continue;
-      }
-      // 阈值优先级：订阅自己的间隔（>0）→ 全局设置。
-      // 旧实现只读全局，导致「改一个订阅的刷新时间，全部订阅都改成一个时间」。
-      const subMinutes: number = s.updateIntervalMinutes > 0
-        ? s.updateIntervalMinutes : settings.subscriptionUpdateIntervalMinutes;
-      const subStaleMs: number = staleThresholdMs(subMinutes);
-      // 易变域名订阅（加固③）：节点 server 命中 trycloudflare 等临时隧道域名时，
-      // 隧道域名轮换后旧节点全部超时，刷新间隔压到 6h（EPHEMERAL_SUBSCRIPTION_REFRESH_MS，
-      // 与全局阈值同值 → 当前行为等价；全局阈值将来调大时易变订阅仍保持 6h）。
-      // 其它订阅的刷新行为不变（仍按 SUBSCRIPTION_STALE_MS）。
-      let ephemeral = false;
-      for (const n of subs.nodes) {
-        if (n.subscriptionId === s.id && isEphemeralHost(n.server)) {
-          ephemeral = true;
-          break;
+      const info: commonEventManager.CommonEventSubscribeInfo = {
+        events: [REFRESH_DUE_EVENT],
+        publisherBundleName: BUNDLE_NAME
+      };
+      const subscriber = await commonEventManager.createSubscriber(info);
+      if (this.subscriber !== null) { return; }
+      commonEventManager.subscribe(subscriber, (err: BusinessError, _data: commonEventManager.CommonEventData): void => {
+        if (!err) {
+          this.maybeRunExpiredRefresh(context, false).catch((e: Object): void => {
+            AppLogger.warn(TAG, `scheduled refresh in store owner failed: ${AppLogger.errText(e)}`);
+          });
         }
-      }
-      if (ephemeral) {
-        ephemeralCount = ephemeralCount + 1;
-      }
-      const staleMs = ephemeral
-        ? Math.min(subStaleMs, EPHEMERAL_SUBSCRIPTION_REFRESH_MS)
-        : subStaleMs;
-      if (s.lastFetchedAt <= 0 || now - s.lastFetchedAt > staleMs) {
-        staleIds.push(s.id);
-      }
-    }
-    if (ephemeralCount > 0) {
-      AppLogger.info(TAG, `ephemeral-domain subscriptions: ${ephemeralCount}/${total} (refresh <= 6h)`);
-    }
-    if (staleIds.length === 0) {
-      return StaleScanResult.none('no stale subscription');
-    }
-    AppLogger.info(TAG, `auto refresh start: ${staleIds.length}/${total} stale`);
-    const summary: RefreshBatchSummary = await subs.refreshSubscriptionsConcurrently(
-      staleIds, 2,
-      (progress: RefreshBatchProgress, item: RefreshItemOutcome): void => {
-        // 后台批次不带 UI：每条完成只写日志（订阅状态/lastFetchedAt 由既有路径落盘）
-        AppLogger.info(TAG, `auto refresh item ${item.id}: ok=${item.ok} `
-          + `nodes=${item.nodeCount} ${item.advice.length > 0 ? item.advice : item.message}`);
-      },
-      (): boolean => false // 无用户中止来源；批次自跑到底
-    );
-    AppLogger.info(TAG, `auto refresh done: ok=${summary.okCount} fail=${summary.failCount} `
-      + `nodes=${summary.nodeCount}`);
-    const r = new StaleScanResult();
-    r.total = total;
-    r.stale = staleIds.length;
-    r.launched = staleIds.length;
-    return r;
-    } finally {
-      SubscriptionUpdateScheduler.running = false;
+      });
+      this.subscriber = subscriber;
+    } catch (e) {
+      AppLogger.warn(TAG, `subscribe to scheduled refresh failed: ${AppLogger.errText(e)}`);
     }
   }
 
-  /** WorkScheduler 任务 id（SubscriptionWorkAbility 收尾 stopWork 用） */
-  static workId(): number {
-    return WORK_ID;
+  async runScheduledRefresh(context: Context, shouldStop: () => boolean,
+    stop: Promise<void>): Promise<StaleScanResult> {
+    const result = await SubscriptionService.withWorkStore(context, stop,
+      (load: () => Promise<SubscriptionService>): Promise<StaleScanResult> =>
+        this.maybeRunExpiredRefresh(context, true, shouldStop, load));
+    if (result !== null) { return result; }
+    if (shouldStop()) { return StaleScanResult.none('work stopped'); }
+    commonEventManager.publish(REFRESH_DUE_EVENT, { bundleName: BUNDLE_NAME }, (err: BusinessError): void => {
+      if (err) { AppLogger.warn(TAG, `notify store owner failed: ${AppLogger.errText(err)}`); }
+    });
+    return StaleScanResult.none('subscription store owned by UI');
+  }
+
+  async maybeRunExpiredRefresh(context: Context, force: boolean,
+    shouldStop: () => boolean = (): boolean => false,
+    loadSubscriptions?: () => Promise<SubscriptionService>): Promise<StaleScanResult> {
+    const foreground = loadSubscriptions === undefined;
+    if (foreground) {
+      if (this.foregroundRunning) {
+        return StaleScanResult.none('batch already running');
+      }
+      if (!force && Date.now() - this.lastForegroundRunAt < FOREGROUND_THROTTLE_MS) {
+        return StaleScanResult.none('throttled');
+      }
+      this.foregroundRunning = true;
+    }
+    try {
+      if (shouldStop()) { return StaleScanResult.none('work stopped'); }
+      if (foreground) {
+        await SubscriptionStorageLock.acquireForUi(context);
+        await SettingsService.init(context);
+      }
+      const settings = await SettingsService.load();
+      if (foreground) { this.lastForegroundRunAt = Date.now(); }
+      if (!settings.autoUpdateSubscription) {
+        return StaleScanResult.none('autoUpdateSubscription disabled');
+      }
+      if (shouldStop()) { return StaleScanResult.none('work stopped'); }
+      let subs: SubscriptionService;
+      if (loadSubscriptions === undefined) {
+        subs = SubscriptionService.instance();
+        await subs.init(context);
+      } else {
+        subs = await loadSubscriptions();
+      }
+      if (shouldStop()) { return StaleScanResult.none('work stopped'); }
+      const now = Date.now();
+      const staleIds: string[] = [];
+      let total = 0;
+      let ephemeralCount = 0;
+      for (const s of subs.subscriptions) {
+        if (s.url.startsWith('local://')) {
+          continue; // 本地 YAML 伪订阅无远端可更新
+        }
+        if (s.legacyFormat) {
+          // 旧格式（非 Clash）订阅已停止刷新：节点照常可用，但不再自动拉取，
+          // 否则每次扫描都会重新报一次「不是 Clash 配置」。
+          continue;
+        }
+        total = total + 1;
+        if (!s.autoUpdate) {
+          // 每个订阅可以单独关掉自动更新（2026-10-30）：旧实现只有全局开关，
+          // 想停一个订阅就只能全部关掉。
+          continue;
+        }
+        // 阈值优先级：订阅自己的间隔（>0）→ 全局设置。
+        // 旧实现只读全局，导致「改一个订阅的刷新时间，全部订阅都改成一个时间」。
+        const subMinutes: number = s.updateIntervalMinutes > 0
+          ? s.updateIntervalMinutes : settings.subscriptionUpdateIntervalMinutes;
+        const subStaleMs: number = staleThresholdMs(subMinutes);
+        // 易变域名订阅（加固③）：节点 server 命中 trycloudflare 等临时隧道域名时，
+        // 隧道域名轮换后旧节点全部超时，刷新间隔压到 6h（EPHEMERAL_SUBSCRIPTION_REFRESH_MS，
+        // 与全局阈值同值 → 当前行为等价；全局阈值将来调大时易变订阅仍保持 6h）。
+        // 其它订阅的刷新行为不变（仍按 SUBSCRIPTION_STALE_MS）。
+        let ephemeral = false;
+        for (const n of subs.nodes) {
+          if (n.subscriptionId === s.id && isEphemeralHost(n.server)) {
+            ephemeral = true;
+            break;
+          }
+        }
+        if (ephemeral) {
+          ephemeralCount = ephemeralCount + 1;
+        }
+        const staleMs = ephemeral
+          ? Math.min(subStaleMs, EPHEMERAL_SUBSCRIPTION_REFRESH_MS)
+          : subStaleMs;
+        if (s.lastFetchedAt <= 0 || now - s.lastFetchedAt > staleMs) {
+          staleIds.push(s.id);
+        }
+      }
+      if (ephemeralCount > 0) {
+        AppLogger.info(TAG, `ephemeral-domain subscriptions: ${ephemeralCount}/${total} (refresh <= 6h)`);
+      }
+      if (staleIds.length === 0) {
+        return StaleScanResult.none('no stale subscription');
+      }
+      AppLogger.info(TAG, `auto refresh start: ${staleIds.length}/${total} stale`);
+      const summary: RefreshBatchSummary = await subs.refreshSubscriptionsConcurrently(
+        staleIds, 2,
+        (progress: RefreshBatchProgress, item: RefreshItemOutcome): void => {
+          // 后台批次不带 UI：每条完成只写日志（订阅状态/lastFetchedAt 由既有路径落盘）
+          AppLogger.info(TAG, `auto refresh item ${item.id}: ok=${item.ok} `
+            + `nodes=${item.nodeCount} ${item.advice.length > 0 ? item.advice : item.message}`);
+        },
+        shouldStop
+      );
+      AppLogger.info(TAG, `auto refresh done: ok=${summary.okCount} fail=${summary.failCount} `
+        + `nodes=${summary.nodeCount}`);
+      const r = new StaleScanResult();
+      r.total = total;
+      r.stale = staleIds.length;
+      r.launched = summary.outcomes.length;
+      return r;
+    } finally {
+      if (foreground) { this.foregroundRunning = false; }
+    }
   }
 }

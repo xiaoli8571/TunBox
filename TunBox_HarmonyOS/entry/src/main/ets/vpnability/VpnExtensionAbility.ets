@@ -663,14 +663,15 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     }
   }
 
-  /** 写入启动成功标记（内容为时间戳，便于排查） */
+  /** 启动回执包含配置名和完成时间，用于区分隧道会话和独立测速启动。 */
   private reportStartOk(configPath: string): void {
     try {
       const dir = configPath.substring(0, configPath.lastIndexOf('/'));
       const file = fs.openSync(`${dir}/${START_OK_FILE}`,
         fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(file.fd, `${Date.now()}`);
+        const configName = configPath.substring(configPath.lastIndexOf('/') + 1);
+        fs.writeSync(file.fd, `${configName}\n${Date.now()}`);
       } finally {
         fs.closeSync(file);
       }

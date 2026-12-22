@@ -10,6 +10,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { SettingsService } from '../commons/services/SettingsService';
 import lazy { TrafficStatsStore } from '../commons/services/TrafficStatsStore';
+import { SubscriptionStorageLock } from '../commons/services/SubscriptionStorageLock';
 import { SubscriptionService } from '../commons/services/SubscriptionService';
 import lazy { ConnectionOrchestrator } from '../commons/services/ConnectionOrchestrator';
 import lazy { UiGuardian } from '../commons/services/UiGuardian';
@@ -91,9 +92,10 @@ export default class EntryAbility extends UIAbility {
     ThemeService.init(this.context).catch((e: BusinessError) => {
       AppLogger.error(TAG, `theme init failed: ${e.message}`);
     });
-    SettingsService.init(this.context).catch((e: BusinessError) => {
-      AppLogger.error(TAG, `settings init failed: ${e.message}`);
-    });
+    SubscriptionStorageLock.acquireForUi(this.context).then((): Promise<void> => SettingsService.init(this.context))
+      .catch((e: Object): void => {
+        AppLogger.error(TAG, `settings init failed: ${AppLogger.errText(e)}`);
+      });
     // 启动速度（2026-10-17）：订阅 hydrate 与页面创建并行推进；init 进程内记忆化。
     SubscriptionService.instance().init(this.context).catch((e: Object): void => {
       AppLogger.warn(TAG, `early subs init failed: ${AppLogger.errText(e)}`);

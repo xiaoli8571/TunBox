@@ -19,6 +19,9 @@
  *   任一步失败保留明文并记录，绝不丢数据。迁移幂等（重跑只重写加密层，不清明文）。
  */
 import { RawBodyCache } from './RawProxyYaml';
+import { SUBSCRIPTION_BUNDLE_NAME, SUBSCRIPTION_WORK_RELEASED_EVENT, SubscriptionStorageLock } from
+  './SubscriptionStorageLock';
+import { BusinessError, commonEventManager } from '@kit.BasicServicesKit';
 // FlClash 同构：订阅原文 = profile 文件（App 侧不再把节点当作权威来源）
 import { ProfileRepository } from '../tunbox/ProfileRepository';
 import lazy { coreBridge } from '../../core/CoreBridge';
@@ -106,6 +109,7 @@ class PrefetchedSubscription {
   url: string = '';
   headerName: string = '';
   headerValue: string = '';
+  etag: string = '';
   at: number = 0;
   /** 是否命中预取（false = 未预取，由串行阶段自行拉取） */
   hit: boolean = false;
@@ -114,12 +118,13 @@ class PrefetchedSubscription {
   fetched: SubscriptionFetchResult = new SubscriptionFetchResult();
   error: SubscriptionFetchError = new SubscriptionFetchError(SubscriptionFetchErrorKind.NETWORK, '');
 
-  static body(url: string, headerName: string, headerValue: string,
+  static body(url: string, headerName: string, headerValue: string, etag: string,
     fetched: SubscriptionFetchResult): PrefetchedSubscription {
     const p = new PrefetchedSubscription();
     p.url = url;
     p.headerName = headerName;
     p.headerValue = headerValue;
+    p.etag = etag;
     p.at = Date.now();
     p.hit = true;
     p.hasError = false;
@@ -127,12 +132,13 @@ class PrefetchedSubscription {
     return p;
   }
 
-  static failure(url: string, headerName: string, headerValue: string,
+  static failure(url: string, headerName: string, headerValue: string, etag: string,
     error: SubscriptionFetchError): PrefetchedSubscription {
     const p = new PrefetchedSubscription();
     p.url = url;
     p.headerName = headerName;
     p.headerValue = headerValue;
+    p.etag = etag;
     p.at = Date.now();
     p.hit = true;
     p.hasError = true;
@@ -195,6 +201,96 @@ export class SubscriptionService {
   }
 
   private constructor() {
+  }
+
+  private static formDisplay: Promise<SubscriptionService> | null = null;
+  private static formStoreSubscriber: commonEventManager.CommonEventSubscriber | null = null;
+
+  /** 卡片对账只读已落盘的列表，避免触发凭据迁移或持有后台任务的写权限。 */
+  static async readForDisplay(context: Context): Promise<SubscriptionService> {
+    const shared = SubscriptionService.shared;
+    if (shared !== null && shared.initPromise !== null) {
+      await shared.initPromise;
+      return shared;
+    }
+    if (SubscriptionService.formDisplay === null) {
+      const view = new SubscriptionService();
+      const pending = (async (): Promise<SubscriptionService> => {
+        if (SubscriptionService.formStoreSubscriber === null) {
+          // Register before the read so a concurrent worker commit invalidates this view.
+          const info: commonEventManager.CommonEventSubscribeInfo = {
+            events: [SUBSCRIPTION_WORK_RELEASED_EVENT],
+            publisherBundleName: SUBSCRIPTION_BUNDLE_NAME
+          };
+          try {
+            const subscriber = await commonEventManager.createSubscriber(info);
+            commonEventManager.subscribe(subscriber, (err: BusinessError): void => {
+              if (!err) { SubscriptionService.formDisplay = null; }
+            });
+            SubscriptionService.formStoreSubscriber = subscriber;
+          } catch (e) {
+            AppLogger.warn(TAG, `subscribe to work store updates failed: ${AppLogger.errText(e)}`);
+          }
+        }
+        if (!SubscriptionStorageLock.hasUiOwner()) {
+          await SettingsService.init(context, true);
+          await preferences.removePreferencesFromCache(context, PREF_NAME);
+          await ProfileRepository.init(context, true);
+        } else {
+          await ProfileRepository.init(context);
+        }
+        const store = await preferences.getPreferences(context, PREF_NAME);
+        const subsRaw = await store.get(KEY_SUBS, '[]') as string;
+        const nodesRaw = await store.get(KEY_NODES, '[]') as string;
+        view.subscriptions = SubscriptionService.mapSubs(JSON.parse(subsRaw) as Object);
+        view.nodes = SubscriptionService.mapNodes(JSON.parse(nodesRaw) as Object);
+        return view;
+      })();
+      SubscriptionService.formDisplay = pending;
+      pending.catch((): void => {
+        if (SubscriptionService.formDisplay === pending) { SubscriptionService.formDisplay = null; }
+      });
+    }
+    return await SubscriptionService.formDisplay;
+  }
+
+  private workStopping: boolean = false;
+  private workApply: Promise<void> | null = null;
+
+  static async withWorkStore<T>(context: Context, stop: Promise<void>,
+    run: (loadSubscriptions: () => Promise<SubscriptionService>) => Promise<T>): Promise<T | null> {
+    const file = await SubscriptionStorageLock.acquireForWork(context);
+    if (file === null) { return null; }
+    const service = new SubscriptionService();
+    service.workApply = Promise.resolve();
+    const stopped = stop.then((): null => {
+      service.workStopping = true;
+      return null;
+    });
+    try {
+      await SettingsService.init(context, true);
+      return await Promise.race([stopped, run(async (): Promise<SubscriptionService> => {
+        if (!service.workStopping) {
+          service.initPromise = service.doInit(context, true);
+          await service.initPromise;
+          await service.ensureCredentials();
+        }
+        return service;
+      })]);
+    } finally {
+      service.workStopping = true;
+      try {
+        // A prefetched response can finish after handoff. Only initialization
+        // and an apply that already started can still be writing.
+        await service.initPromise?.catch((): void => {});
+        await service.credentialBootstrap;
+        await service.workApply;
+        await service.quotaChecks;
+        await SettingsService.flushNow(false);
+      } finally {
+        await SubscriptionStorageLock.releaseWork(file);
+      }
+    }
   }
 
   /** 已通知过的节点集指纹（'' = 尚未通知过） */
@@ -354,13 +450,6 @@ export class SubscriptionService {
   /** 最近一次开关切换/清理的结果文案（诊断面板提示用） */
   lastRawProviderMessage: string = '';
   /**
-   * 并发批次的预取缓存（key = 订阅 id）。这是并发阶段**唯一**被写入的状态：
-   * 并发阶段只做网络拉取并暂存结果，绝不碰 this.nodes / 订阅统计 / preferences，
-   * 因此不会出现「两个刷新同时落盘互相覆盖」。串行阶段 takePrefetch 取走即删。
-   */
-  private prefetchCache: Map<string, PrefetchedSubscription> = new Map<string, PrefetchedSubscription>();
-
-  /**
    * 进程内只做一次真正的加载（initPromise 记忆化）。
    * 此前每个页面 aboutToAppear 都 await init()：清空内存数组 → 重读 preferences →
    * 重跑凭据迁移（最多 70×4 次串行 Asset IPC）→ 逐节点回填（70 次全量 query），
@@ -373,7 +462,8 @@ export class SubscriptionService {
     if (this.initPromise !== null) {
       return this.initPromise;
     }
-    const pending = this.doInit(context);
+    const pending = SubscriptionStorageLock.acquireForUi(context)
+      .then((): Promise<void> => this.doInit(context, false, SubscriptionService.formDisplay !== null));
     this.initPromise = pending;
     // 失败允许重试：清掉记忆化，下次调用重新走一遍（不吞异常，调用方仍会收到 rejection）
     pending.catch((_e: Object) => {
@@ -384,20 +474,27 @@ export class SubscriptionService {
     return pending;
   }
 
-  private async doInit(context: Context): Promise<void> {
+  private async doInit(context: Context, scheduled: boolean = false,
+    reread: boolean = scheduled): Promise<void> {
+    if (reread) {
+      // 任务进程或旧卡片从只读转写入时，读取当前落盘版本。
+      await preferences.removePreferencesFromCache(context, PREF_NAME);
+      await preferences.removePreferencesFromCache(context, CRED_PREF_NAME);
+      RawBodyCache.clear();
+    }
     // 双轨落盘仓先就位（cacheDir 与内核 HomeDir 一致，见 RawSubscriptionStore 顶部注释）
     RawSubscriptionStore.init(context.cacheDir);
     // FlClash 同构：订阅原文落盘目录（filesDir/profiles/<id>.yaml）+ 当前 profile
-    await ProfileRepository.init(context);
+    await ProfileRepository.init(context, reread);
     ProfileRepository.attachPreparer((text: string): Promise<string> => coreBridge.prepareProfile(text));
     // convertProxies 已在原生 validateProfile 内完成（bridge/profile.go ConvertsV2Ray
     // 回退，FlClash controller.validateProfile 同构）：App 侧不再注入转换器（§5.3）。
     // 本地转换订阅（设置页「订阅转换」产出的伪链接由它渲染）：必须在任何 fetch 之前就绪，
     // 否则首次刷新会读到空仓 → 被当成「一条不存在」的订阅
-    await LocalSubConverter.init(context);
+    await LocalSubConverter.init(context, reread);
     // 每订阅 Override 覆盖层（FlClash Profile.overrides 等价物）：配置生成前必须就绪，
     // 否则冷启动第一次生成读不到覆盖层，表现为「重启后覆盖失效一次」。
-    await ProfileOverrideStore.init(context);
+    await ProfileOverrideStore.init(context, reread);
     this.store = await preferences.getPreferences(context, PREF_NAME);
     this.subscriptions = [];
     this.nodes = [];
@@ -481,7 +578,7 @@ export class SubscriptionService {
     // ── 原文透传：把已落盘的订阅原文装进进程内缓存 ────────────────────
     // 与三家一致：订阅原文（profile 文件）落在应用私有目录，冷启动直接读文件，
     // 不联网、不依赖用户先刷新一次。读失败就退回解析发射，不会让配置变坏。
-    this.loadRawBodiesIntoCache();
+    this.loadRawBodiesIntoCache(!scheduled);
     // ── current profile 自愈（2026-10-22 真机）──────────────────────────
     // 刷新失败/写盘中断会让 current 指向一个**没有 profile 文件**的订阅，
     // 此时生成配置拿不到基底、回落到「全部订阅合并」，界面顶部却写着这个订阅名，
@@ -737,7 +834,7 @@ export class SubscriptionService {
   }
 
   /** 把私有目录里已落盘的订阅原文读进内存缓存（冷启动用；失败静默跳过）。 */
-  private loadRawBodiesIntoCache(): void {
+  private loadRawBodiesIntoCache(allowBackfill: boolean): void {
     let loaded = 0;
     for (const s of this.subscriptions) {
       if (s.id.length === 0) {
@@ -754,7 +851,7 @@ export class SubscriptionService {
     }
     // 缺原文的订阅：后台补拉一次（三家都是「导入即落盘」，用户不该为此手动刷新）。
     // 只在启动后跑一次、串行、失败静默；不影响首屏，也不触发重连。
-    if (loaded < this.subscriptions.length && !SubscriptionService.rawBackfillDone) {
+    if (allowBackfill && loaded < this.subscriptions.length && !SubscriptionService.rawBackfillDone) {
       SubscriptionService.rawBackfillDone = true;
       const missing: string[] = [];
       for (const s of this.subscriptions) {
@@ -790,6 +887,13 @@ export class SubscriptionService {
 
   /** 凭据引导链（一次性）：迁移 → 订阅 header 回填 → 节点凭据回填。 */
   private credentialBootstrap: Promise<void> | null = null;
+  private quotaChecks: Promise<void> = Promise.resolve();
+
+  private scheduleQuotaCheck(): void {
+    this.quotaChecks = this.quotaChecks
+      .then((): Promise<void> => SubscriptionQuotaService.run(this.subscriptions))
+      .catch((e: Object): void => { AppLogger.warn(TAG, `quota check failed: ${AppLogger.errText(e)}`); });
+  }
 
   /**
    * 启动后台凭据引导（幂等）。失败不抛给调用方：引导链自己 warn 并继续，
@@ -2077,7 +2181,8 @@ export class SubscriptionService {
    * 所以多条订阅同时预取不会互相覆盖。失败（含 429/403）也存进缓存，交给串行阶段复用
    * **同一条**错误 —— 不重试、不对同一面板再打一次请求（限流风暴的主要来源）。
    */
-  async prefetchSubscription(id: string): Promise<RefreshPrepOutcome> {
+  private async prefetchSubscription(id: string,
+    cache: Map<string, PrefetchedSubscription>): Promise<RefreshPrepOutcome> {
     const sub = this.subscriptions.find((s) => s.id === id);
     if (sub === undefined) {
       return RefreshPrepOutcome.skipped(id);
@@ -2090,16 +2195,17 @@ export class SubscriptionService {
       // 地址非法交给串行阶段按原样报错（提示文案与单条刷新逐字一致），这里不预取
       return RefreshPrepOutcome.skipped(id);
     }
+    const url = sub.url;
+    const headerName = sub.headerName;
+    const headerValue = sub.headerValue;
+    const etag = sub.etag;
     try {
-      const fetched = await SubscriptionFetchPolicy.fetch(sub.url, sub.headerName, sub.headerValue,
-        sub.etag);
-      this.prefetchCache.set(id,
-        PrefetchedSubscription.body(sub.url, sub.headerName, sub.headerValue, fetched));
+      const fetched = await SubscriptionFetchPolicy.fetch(url, headerName, headerValue, etag);
+      cache.set(id, PrefetchedSubscription.body(url, headerName, headerValue, etag, fetched));
       return RefreshPrepOutcome.prefetched(id);
     } catch (e) {
       if (e instanceof SubscriptionFetchError) {
-        this.prefetchCache.set(id,
-          PrefetchedSubscription.failure(sub.url, sub.headerName, sub.headerValue, e));
+        cache.set(id, PrefetchedSubscription.failure(url, headerName, headerValue, etag, e));
         AppLogger.warn(TAG, `prefetch ${id} failed: ${e.message}`);
         return RefreshPrepOutcome.failed(id, e.message, e.isRateLimited());
       }
@@ -2109,26 +2215,14 @@ export class SubscriptionService {
     }
   }
 
-  /**
-   * 取走某条订阅的预取结果（取走即删）。
-   * 只有 url / 自定义 UA 与当前订阅完全一致、且未过期才复用：
-   * 批次中断后残留的旧内容宁可丢掉重拉，也绝不能写错数据。
-   */
-  private takePrefetch(sub: Subscription): PrefetchedSubscription {
-    const miss = new PrefetchedSubscription();
-    if (!this.prefetchCache.has(sub.id)) {
-      return miss;
-    }
-    const cached = this.prefetchCache.get(sub.id) as PrefetchedSubscription;
-    this.prefetchCache.delete(sub.id);
-    if (cached.url !== sub.url || cached.headerName !== sub.headerName) {
-      return miss;
-    }
-    if (cached.headerValue !== sub.headerValue) {
-      return miss;
-    }
-    if (Date.now() - cached.at > PREFETCH_TTL_MS) {
-      return miss;
+  /** 取走本批次的预取结果。请求参数或 ETag 已更新时，用当前订阅重新拉取。 */
+  private takePrefetch(sub: Subscription, cache?: Map<string, PrefetchedSubscription>): PrefetchedSubscription {
+    const cached = cache?.get(sub.id);
+    cache?.delete(sub.id);
+    if (cached === undefined || cached.url !== sub.url || cached.headerName !== sub.headerName
+      || cached.headerValue !== sub.headerValue || cached.etag !== sub.etag
+      || Date.now() - cached.at > PREFETCH_TTL_MS) {
+      return new PrefetchedSubscription();
     }
     return cached;
   }
@@ -2143,22 +2237,22 @@ export class SubscriptionService {
   async refreshSubscriptionsConcurrently(ids: string[], lanes: number,
     onProgress: (progress: RefreshBatchProgress, item: RefreshItemOutcome) => void,
     shouldStop: () => boolean): Promise<RefreshBatchSummary> {
-    // 批次开始先清空可能残留的预取：上一次中断的批次不得影响这一次
-    this.prefetchCache.clear();
-    try {
-      return await ConcurrentRefresh.run(ids, lanes,
-        (id: string): Promise<RefreshPrepOutcome> => this.prefetchSubscription(id),
-        (id: string): Promise<RefreshItemOutcome> => this.applyRefreshedSubscription(id),
-        onProgress, shouldStop);
-    } finally {
-      // 批次结束不留任何 body / 错误残片（并发期的额外内存峰值 = lanes 份响应体）
-      this.prefetchCache.clear();
-    }
+    // 自动刷新与手动刷新可以同时存在，每批只消费自己的响应。
+    const cache = new Map<string, PrefetchedSubscription>();
+    return await ConcurrentRefresh.run(ids, lanes,
+      (id: string): Promise<RefreshPrepOutcome> => this.prefetchSubscription(id, cache),
+      (id: string): Promise<RefreshItemOutcome> => this.applyRefreshedSubscription(id, cache),
+      onProgress, shouldStop);
   }
 
-  /** 串行阶段：走既有的 refreshSubscription（解析/合并/限流/诊断/落盘语义零改动） */
-  private async applyRefreshedSubscription(id: string): Promise<RefreshItemOutcome> {
-    const result = await this.refreshSubscription(id);
+  private async applyRefreshedSubscription(id: string,
+    cache: Map<string, PrefetchedSubscription>): Promise<RefreshItemOutcome> {
+    if (this.workStopping) {
+      return RefreshItemOutcome.failure(id, 'work stopped before apply', false);
+    }
+    const apply = this.refreshSubscription(id, undefined, cache);
+    if (this.workApply !== null) { this.workApply = apply.then((): void => {}, (): void => {}); }
+    const result = await apply;
     const ok = result.status === SubscriptionRefreshStatus.OK
       || result.status === SubscriptionRefreshStatus.NOT_MODIFIED;
     if (ok) {
@@ -2216,7 +2310,8 @@ export class SubscriptionService {
     }
   }
 
-  async refreshSubscription(id: string, requestAgeKey?: () => Promise<string>): Promise<SubscriptionRefreshResult> {
+  async refreshSubscription(id: string, requestAgeKey?: () => Promise<string>,
+    cache?: Map<string, PrefetchedSubscription>): Promise<SubscriptionRefreshResult> {
     const sub = this.subscriptions.find((s) => s.id === id);
     if (sub === undefined) {
       return SubscriptionRefreshResult.fail(SubscriptionRefreshStatus.HTTP_ERROR, 'subscription not found');
@@ -2234,7 +2329,7 @@ export class SubscriptionService {
       // 并发批次（refreshSubscriptionsConcurrently）已在网络阶段拉过这条订阅时直接复用：
       // 不重复打同一面板（429 风险），失败也复用**同一条**错误 → 状态分类 / 订阅状态落盘 /
       // 诊断与串行路径完全一致（下面统一 catch 里走 RATE_LIMITED 等既有分支）。
-      const prefetched = this.takePrefetch(sub);
+      const prefetched = this.takePrefetch(sub, cache);
       if (prefetched.hit && prefetched.hasError) {
         throw prefetched.error;
       }
@@ -2258,10 +2353,7 @@ export class SubscriptionService {
         }
         AppLogger.info(TAG, `subscription ${id} not modified (304)`);
         // 配额提醒（fire-and-forget）：304 时 userinfo 沿用既有值，也值得复查阈值
-        SubscriptionQuotaService.run(this.subscriptions)
-          .catch((quotaError: Object): void => {
-            AppLogger.warn(TAG, `quota check failed: ${String(quotaError)}`);
-          });
+        this.scheduleQuotaCheck();
         return SubscriptionRefreshResult.ok(sub.nodeCount, diagnostics);
       }
       const body = fetched.body;
@@ -2482,10 +2574,7 @@ export class SubscriptionService {
       }
       this.noteConfigDrops(diagnostics);
       // 配额提醒（fire-and-forget）：userinfo 已随本次刷新更新
-      SubscriptionQuotaService.run(this.subscriptions)
-        .catch((quotaError: Object): void => {
-          AppLogger.warn(TAG, `quota check failed: ${String(quotaError)}`);
-        });
+      this.scheduleQuotaCheck();
       // current profile 失效（被删/写盘失败）时回落到本次刷新成功的订阅
       const currentId = ProfileRepository.currentId();
       if (currentId.length === 0 || !ProfileRepository.exists(currentId)) {
@@ -3793,6 +3882,7 @@ export class ManualNodeStore {
   private static listeners: (() => void)[] = [];
 
   static async init(context: Context): Promise<void> {
+    await SubscriptionStorageLock.acquireForUi(context);
     ManualNodeStore.store = await preferences.getPreferences(context, PREF_NAME);
     if (ManualNodeStore.credStore === null) {
       ManualNodeStore.credStore = await preferences.getPreferences(context, CRED_PREF_NAME);

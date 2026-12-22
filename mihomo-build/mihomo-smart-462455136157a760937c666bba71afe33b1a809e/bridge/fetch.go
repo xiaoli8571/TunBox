@@ -33,13 +33,14 @@ const (
 
 // FetchResult is the JSON payload consumed by the App layer.
 type FetchResult struct {
-	Status     int               `json:"status"`
-	Body       string            `json:"body"`
-	ETag       string            `json:"etag"`
-	UserInfo   string            `json:"userInfo"`
-	Dispos     string            `json:"disposition"`
-	ContentTyp string            `json:"contentType"`
-	Headers    map[string]string `json:"-"`
+	Status       int               `json:"status"`
+	Body         string            `json:"body"`
+	ETag         string            `json:"etag"`
+	UserInfo     string            `json:"userInfo"`
+	Dispos       string            `json:"disposition"`
+	ProfileTitle string            `json:"profileTitle"`
+	ContentTyp   string            `json:"contentType"`
+	Headers      map[string]string `json:"-"`
 }
 
 var errFetchRedirect = errors.New("stopped after 5 redirects")
@@ -119,6 +120,7 @@ func fetchWithProxy(rawURL, userAgent, authHeader string, timeout time.Duration,
 	out.ETag = resp.Header.Get("ETag")
 	out.UserInfo = resp.Header.Get("Subscription-Userinfo")
 	out.Dispos = resp.Header.Get("Content-Disposition")
+	out.ProfileTitle = resp.Header.Get("Profile-Title")
 	out.ContentTyp = resp.Header.Get("Content-Type")
 	out.Headers = make(map[string]string, len(resp.Header))
 	for k, v := range resp.Header {

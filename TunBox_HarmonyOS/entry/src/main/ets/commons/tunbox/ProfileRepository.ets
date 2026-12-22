@@ -151,9 +151,13 @@ export class ProfileRepository {
     return id.length === 0 ? '' : ProfileRepository.fingerprint(ProfileRepository.read(id));
   }
 
-  static async init(context: Context): Promise<void> {
-    if (ProfileRepository.loaded) {
+  static async init(context: Context, reread: boolean = false): Promise<void> {
+    if (ProfileRepository.loaded && !reread) {
       return;
+    }
+    if (reread) {
+      await preferences.removePreferencesFromCache(context, PREF_NAME);
+      ProfileRepository.currentProfileId = '';
     }
     ProfileRepository.dirPath = `${context.filesDir}/${DIR_NAME}`;
     ProfileRepository.ensureDir(ProfileRepository.dirPath);

@@ -4,7 +4,6 @@
  */
 import { http, connection } from '@kit.NetworkKit';
 import { LocalPortProbe } from './LocalPortProbe';
-import { ClashApiService } from './ClashApiService';
 import { AppLogger } from '../utils/AppLogger';
 import { LatencyTestUrl } from '../latency/LatencyTestUrl';
 
@@ -52,17 +51,6 @@ export class OrchestratorNetChecks {
       }
     }
     throw new Error('本地内核端口均被占用，请关闭其他代理后重试');
-  }
-
-  /** Detect whether another core owns the controller port (reachable with 401/403). */
-  static async detectForeignControllerBusy(api: ClashApiService): Promise<boolean> {
-    try {
-      const probe = await api.probeController(1500);
-      return probe.reachable && !probe.secretAccepted
-        && (probe.httpCode === 401 || probe.httpCode === 403);
-    } catch (_e) {
-      return false;
-    }
   }
 
   /** Verify DNS resolution through the OS resolver (which routes via TUN hijack when connected). */

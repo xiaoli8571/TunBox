@@ -5,6 +5,7 @@
  * 真实最终状态，避免多个卡片或连续点击重复拉起、停止 VPN。
  */
 import { SettingsService } from './SettingsService';
+import { SubscriptionStorageLock } from './SubscriptionStorageLock';
 import { SubscriptionService } from './SubscriptionService';
 import { ConnectionOrchestrator, ConnState } from './ConnectionOrchestrator';
 import { FormStateSync, FormStateSnapshot } from './FormStateSync';
@@ -37,7 +38,7 @@ export class VpnQuickStart {
     return VpnQuickStart.lastReason;
   }
 
-  static run(mode: string, context: Context): Promise<string> {
+  static run(mode: string, context: Context, legacyCard: boolean = false): Promise<string> {
     if (VpnQuickStart.operation !== null) {
       const orchestrator = ConnectionOrchestrator.instance();
       orchestrator.init(context);
@@ -56,7 +57,7 @@ export class VpnQuickStart {
       VpnQuickStart.lastReason = 'joined-inflight-operation';
       return VpnQuickStart.operation;
     }
-    const task = VpnQuickStart.runExclusive(mode, context);
+    const task = VpnQuickStart.runExclusive(mode, context, legacyCard);
     VpnQuickStart.operation = task;
     task.finally((): void => {
       if (VpnQuickStart.operation === task) {
@@ -68,10 +69,11 @@ export class VpnQuickStart {
     return task;
   }
 
-  private static async runExclusive(mode: string, context: Context): Promise<string> {
+  private static async runExclusive(mode: string, context: Context, legacyCard: boolean): Promise<string> {
     let finalSnapshot: FormStateSnapshot = FormStateSync.disconnected();
     try {
-      await SettingsService.init(context);
+      await SubscriptionStorageLock.acquireForUi(context);
+      await SettingsService.init(context, legacyCard);
       const subscriptions = SubscriptionService.instance();
       await subscriptions.init(context);
       const orchestrator = ConnectionOrchestrator.instance();

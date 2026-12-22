@@ -36,9 +36,12 @@ export class ProfileOverrideStore {
     return ProfileOverrideStore.loaded;
   }
 
-  static async init(context: Context): Promise<void> {
-    if (ProfileOverrideStore.loaded) {
+  static async init(context: Context, reread: boolean = false): Promise<void> {
+    if (ProfileOverrideStore.loaded && !reread) {
       return;
+    }
+    if (reread) {
+      await preferences.removePreferencesFromCache(context, PREF_NAME);
     }
     try {
       const store = await preferences.getPreferences(context, PREF_NAME);

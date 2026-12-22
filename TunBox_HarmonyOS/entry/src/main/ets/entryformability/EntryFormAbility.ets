@@ -94,7 +94,7 @@ export default class EntryFormAbility extends FormExtensionAbility {
         return;
       }
       FormInfoMetrics.refreshPublicIp(this.context, true).then((): Promise<FormStateSnapshot> => {
-        return FormStateSync.calibrate(this.context);
+        return FormStateSync.calibrate(this.context, true);
       }).then((snapshot: FormStateSnapshot): Promise<void> => {
         return FormStateSync.updateRegisteredOne(this.context, formId, snapshot);
       }).catch((): void => {
@@ -113,7 +113,7 @@ export default class EntryFormAbility extends FormExtensionAbility {
     // toggle 必须始终交给 VpnQuickStart。连接操作进行中再次收到 toggle 时，
     // VpnQuickStart 会记录 pending disconnect 并使旧 connect 代际失效；
     // 不能在 FormExtensionAbility 这一层用 busy 判断吞掉用户的断开意图。
-    VpnQuickStart.run('toggle', this.context).then((): Promise<FormStateSnapshot> => {
+    VpnQuickStart.run('toggle', this.context, true).then((): Promise<FormStateSnapshot> => {
       // 操作结束立即按权威状态对账一次，杜绝"操作完成但卡片仍是旧状态"。
       return FormStateSync.reconcile(this.context);
     }).catch((): void => {
@@ -136,7 +136,7 @@ export default class EntryFormAbility extends FormExtensionAbility {
   }
 
   onConfigurationUpdate(config: Record<string, Object>): void {
-    FormStateSync.calibrate(this.context).then((snapshot: FormStateSnapshot): Promise<void> => {
+    FormStateSync.calibrate(this.context, true).then((snapshot: FormStateSnapshot): Promise<void> => {
       return FormStateSync.publish(this.context, snapshot);
     }).catch((): void => {
       hilog.warn(0x5256, TAG, 'configuration refresh failed');
@@ -144,7 +144,7 @@ export default class EntryFormAbility extends FormExtensionAbility {
   }
 
   private calibrateOne(formId: string): void {
-    FormStateSync.calibrate(this.context).then((snapshot: FormStateSnapshot): Promise<void> => {
+    FormStateSync.calibrate(this.context, true).then((snapshot: FormStateSnapshot): Promise<void> => {
       return FormStateSync.updateRegisteredOne(this.context, formId, snapshot);
     }).catch((): void => {
       hilog.warn(0x5256, TAG, `calibrate failed formId=${formId}`);

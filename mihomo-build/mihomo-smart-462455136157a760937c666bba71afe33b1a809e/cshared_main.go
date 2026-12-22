@@ -29,8 +29,16 @@ package main
 /*
 #include <stdlib.h>
 #include <stdint.h>
+#include <malloc.h>
 static int tunbox_call_socket_binder(uintptr_t callback, int fd) {
     return ((int (*)(int))callback)(fd);
+}
+static void tunbox_flush_thread_cache(void) {
+#ifdef M_FLUSH_THREAD_CACHE
+    mallopt(M_FLUSH_THREAD_CACHE, 0);
+#else
+    mallopt(-1002, 0);
+#endif
 }
 */
 import "C"
@@ -55,8 +63,14 @@ import (
 	"github.com/metacubex/mihomo/constant"
 )
 
+func reclaimCsharedMemory() {
+	bridge.ReclaimMemory()
+	C.tunbox_flush_thread_cache()
+}
+
 //export TunBoxPrepareProfile
 func TunBoxPrepareProfile(text *C.char) *C.char {
+	defer reclaimCsharedMemory()
 	yaml, err := config.PrepareProfile([]byte(C.GoString(text)))
 	reply := struct {
 		YAML  string `json:"yaml"`
@@ -77,6 +91,7 @@ func TunBoxPrepareProfile(text *C.char) *C.char {
 //
 //export TunBoxValidateProfile
 func TunBoxValidateProfile(text *C.char, ageSecretKey *C.char, profilePath *C.char) *C.char {
+	defer reclaimCsharedMemory()
 	reply := struct {
 		Error string `json:"error"`
 	}{}
@@ -94,6 +109,7 @@ func TunBoxValidateProfile(text *C.char, ageSecretKey *C.char, profilePath *C.ch
 //
 //export TunBoxGetProfileOutbounds
 func TunBoxGetProfileOutbounds(path *C.char) *C.char {
+	defer reclaimCsharedMemory()
 	reply := struct {
 		Proxies     []bridge.ProfileOutbound `json:"proxies"`
 		ProxyGroups []bridge.ProfileOutbound `json:"proxy-groups"`
@@ -128,6 +144,7 @@ func TunBoxFreeString(text *C.char) { C.free(unsafe.Pointer(text)) }
 //
 //export TunBoxGetProfileBase
 func TunBoxGetProfileBase(path *C.char) *C.char {
+	defer reclaimCsharedMemory()
 	reply := struct {
 		Config      map[string]any `json:"config"`
 		Digest      string         `json:"digest"`
@@ -187,6 +204,7 @@ func TunBoxGetProfileBase(path *C.char) *C.char {
 //
 //export TunBoxDecodeYaml
 func TunBoxDecodeYaml(text *C.char) *C.char {
+	defer reclaimCsharedMemory()
 	reply := struct {
 		Map   map[string]any `json:"map"`
 		Error string         `json:"error"`
@@ -207,6 +225,7 @@ func TunBoxDecodeYaml(text *C.char) *C.char {
 //
 //export TunBoxFetchText
 func TunBoxFetchText(rawURL *C.char, userAgent *C.char, authHeader *C.char, proxyPort C.int) *C.char {
+	defer reclaimCsharedMemory()
 	proxy := ""
 	if proxyPort > 0 && proxyPort <= 65535 {
 		proxy = fmt.Sprintf("http://127.0.0.1:%d", int(proxyPort))
@@ -271,6 +290,7 @@ func TunBoxInit(homeDir *C.char, configFile *C.char) {
 
 //export TunBoxStart
 func TunBoxStart(configPath *C.char, tunFd C.longlong) C.int {
+	defer C.tunbox_flush_thread_cache()
 	path := C.GoString(configPath)
 	// Init is not called by the NAPI start path. Establish logging before parsing;
 	// bridge.Start initializes the home/config under its lifecycle mutex.
@@ -335,6 +355,7 @@ func TunBoxUpdateNetwork(payload *C.char, resetFlows C.int) C.int {
 
 //export TunBoxStop
 func TunBoxStop() {
+	defer C.tunbox_flush_thread_cache()
 	bridge.Stop()
 }
 

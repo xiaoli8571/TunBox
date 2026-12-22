@@ -52,14 +52,18 @@ func startResourceSampler() {
 		for {
 			var mem runtime.MemStats
 			runtime.ReadMemStats(&mem)
+			if mem.HeapIdle > mem.HeapReleased && (mem.HeapIdle-mem.HeapReleased) > 512*1024 {
+				ReclaimMemory()
+				runtime.ReadMemStats(&mem)
+			}
 			s := resourceSnapshot{SampledAt: time.Now().UnixMilli(), PID: os.Getpid(), HeapAlloc: mem.HeapAlloc, HeapInuse: mem.HeapInuse, HeapSys: mem.HeapSys, HeapReleased: mem.HeapReleased, Sys: mem.Sys, NumGC: mem.NumGC, Goroutines: runtime.NumGoroutine(), FDCount: -1, ProtectRequired: protectRequired.Load(), ProtectFailures: protectFailures.Load(), ProtectSuccesses: protectSuccesses.Load()}
 			if m, err := memory.GetMemoryInfo(int32(s.PID)); err == nil {
 				s.RSSBytes = m.RSS
 			}
 			if f, err := os.Open("/proc/self/fd"); err == nil {
-				entries, _ := f.ReadDir(4096)
-				s.FDCount = len(entries)
-				s.FDCountCapped = len(entries) == 4096
+				names, _ := f.Readdirnames(4096)
+				s.FDCount = len(names)
+				s.FDCountCapped = len(names) == 4096
 				_ = f.Close()
 			}
 			statistic.DefaultManager.Range(func(_ statistic.Tracker) bool { s.Connections++; return true })

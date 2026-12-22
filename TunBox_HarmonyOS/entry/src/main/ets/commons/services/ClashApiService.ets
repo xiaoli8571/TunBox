@@ -6,6 +6,7 @@
  * 对应 Android 端 MihomoApiWaiter / MihomoApiHealthProbe / MihomoProxySelection 的职责。
  */
 import { http } from '@kit.NetworkKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { AppLogger } from '../utils/AppLogger';
 import { LatencyPolicy } from './LatencyState';
@@ -100,6 +101,7 @@ export class ControllerProbe {
   reachable: boolean = false;
   /** HTTP 状态码（0 = 无响应） */
   httpCode: number = 0;
+  transportCode: number = 0;
   /** secret 是否被内核接受（200 才算） */
   secretAccepted: boolean = false;
   /** 脱敏诊断信息 */
@@ -952,9 +954,8 @@ export class ClashApiService {
       out.secretAccepted = resp.responseCode === 200;
       out.detail = `http=${resp.responseCode}`;
     } catch (e) {
-      out.reachable = false;
-      out.httpCode = 0;
-      out.secretAccepted = false;
+      const code = (e as BusinessError).code;
+      out.transportCode = typeof code === 'number' ? code : 0;
       out.detail = this.errText(e);
     } finally {
       req.destroy();

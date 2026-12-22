@@ -13,6 +13,8 @@ import { AppLogger } from '../utils/AppLogger';
 import { RawSubscriptionStore } from './RawSubscriptionStore';
 import { NodeLatencyRecord, NodeSortModes, NodeSortSnapshot } from './NodeSortPersistence';
 
+import { SubscriptionStorageLock } from './SubscriptionStorageLock';
+
 const TAG = 'SettingsService';
 const PREF_NAME = 'tunbox_settings';
 const KEY_SETTINGS = 'app_settings_json';
@@ -141,10 +143,16 @@ export class SettingsService {
   private static cache: AppSettings | null = null;
   private static pending: AppSettings | null = null;
   private static flushTimer: number = -1;
+  private static flushWrites: Promise<void> = Promise.resolve();
   /** 防抖窗口：UI 连点/批量开关只落一次盘；进后台/退出前由 flushNow 强制刷。 */
   private static readonly FLUSH_DELAY_MS: number = 300;
 
-  static async init(context: Context): Promise<void> {
+  static async init(context: Context, reread: boolean = false): Promise<void> {
+    await SubscriptionStorageLock.waitForUiOwner();
+    if (reread) {
+      await preferences.removePreferencesFromCache(context, PREF_NAME);
+      SettingsService.cache = null;
+    }
     SettingsService.store = await preferences.getPreferences(context, PREF_NAME);
     if (context !== null && context !== undefined
       && typeof context.filesDir === 'string' && context.filesDir.length > 0) {
@@ -158,20 +166,21 @@ export class SettingsService {
     return c === null ? null : AppSettings.fromJson(c.toJson());
   }
 
-  static async load(): Promise<AppSettings> {
+  static async load(displayOnly: boolean = false): Promise<AppSettings> {
     if (SettingsService.store === null) {
       throw new Error('设置服务尚未初始化，已拒绝使用默认应用分流');
     }
     const cached = SettingsService.cache;
     if (cached !== null) {
       const settings = AppSettings.fromJson(cached.toJson());
+      if (displayOnly) { return settings; }
       settings.nodeSortSnapshot = await SettingsService.loadNodeSortSnapshot();
       SettingsService.syncRawProviderGate(settings.useRawProviderConfig);
       return settings;
     }
     const raw = await SettingsService.store.get(KEY_SETTINGS, '') as string;
     if (raw.length === 0) {
-      SettingsService.cache = new AppSettings();
+      if (!displayOnly) { SettingsService.cache = new AppSettings(); }
       return new AppSettings();
     }
     try {
@@ -180,6 +189,7 @@ export class SettingsService {
         throw new Error('设置格式无效');
       }
       const settings = AppSettings.fromJson(j);
+      if (displayOnly) { return settings; }
       // 测速快照**不再**以整单 JSON 里的 nodeSortSnapshot 字段为真源：
       // 它被拆成两个「字段级」分片（测速结论 / 记账），各自只有一个写者。
       // 这里给调用方的仍是**合并视图**（旧形状），所以所有既有读点零改动。
@@ -196,7 +206,7 @@ export class SettingsService {
       const invalid = new AppSettings();
       invalid.appRoutingMode = '';
       invalid.appRoutingNeedsReview = true;
-      SettingsService.cache = AppSettings.fromJson(invalid.toJson());
+      if (!displayOnly) { SettingsService.cache = AppSettings.fromJson(invalid.toJson()); }
       return invalid;
     }
   }
@@ -261,16 +271,28 @@ export class SettingsService {
    * 立即落盘。关键点（进后台 / 退出 / 连接成功）必须显式调用，
    * 保证防抖窗口内不丢用户意图。
    */
-  static async flushNow(): Promise<void> {
+  static async flushNow(retainOnFailure: boolean = true): Promise<void> {
     if (SettingsService.flushTimer >= 0) {
       clearTimeout(SettingsService.flushTimer);
       SettingsService.flushTimer = -1;
     }
-    const p = SettingsService.pending;
-    if (p === null || SettingsService.store === null) { return; }
-    SettingsService.pending = null;
-    await SettingsService.store.put(KEY_SETTINGS, JSON.stringify(p.toJson()));
-    await SettingsService.store.flush();
+    const task = SettingsService.flushWrites.then(async (): Promise<void> => {
+      const pending = SettingsService.pending;
+      const store = SettingsService.store;
+      if (pending === null || store === null) { return; }
+      SettingsService.pending = null;
+      try {
+        await store.put(KEY_SETTINGS, JSON.stringify(pending.toJson()));
+        await store.flush();
+      } catch (e) {
+        // The scheduled writer gives up ownership after this flush. Its old snapshot
+        // must never be retried after a different process has written newer settings.
+        if (retainOnFailure && SettingsService.pending === null) { SettingsService.pending = pending; }
+        throw new Error(AppLogger.errText(e));
+      }
+    });
+    SettingsService.flushWrites = task.then((): void => {}, (): void => {});
+    await task;
   }
 
   /**

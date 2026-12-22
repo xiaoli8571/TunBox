@@ -34,6 +34,7 @@ import { window } from '@kit.ArkUI';
 import { TrafficStatsStore } from '../commons/services/TrafficStatsStore';
 import { TaskProgressUpdater } from '../commons/services/TaskProgressUpdater';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { SubscriptionUpdateScheduler } from '../commons/services/SubscriptionUpdateScheduler';
 import { VpnQuickStart } from '../commons/services/VpnQuickStart';
 import { VpnGuardianPolicy } from '../commons/services/VpnGuardianPolicy';
 import { UiGuardian, CONTINUOUS_TASK_DISABLED_DETAIL } from '../commons/services/UiGuardian';
@@ -91,6 +92,7 @@ export default class QuickToggleAbility extends UIAbility {
     initRustNativeBackends();
     StageSessionRecovery.noteUiLaunch();
     PersistentLogStore.init(this.context, 'quick');
+    SubscriptionUpdateScheduler.instance().listenForWork(this.context.getApplicationContext());
     this.armLifetimeGuard();
     AppLogger.info(TAG, 'headless host created (no page loaded by design)');
     // 取消与暂停由 UiGuardian 的同一个看门狗处理，快捷宿主不单独安排重试。

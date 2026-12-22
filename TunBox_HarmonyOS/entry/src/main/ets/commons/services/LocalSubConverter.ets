@@ -247,7 +247,10 @@ export class LocalSubConverter {
 
   // ── 存储与渲染 ────────────────────────────────────────────────────────
 
-  static async init(context: Context): Promise<void> {
+  static async init(context: Context, reread: boolean = false): Promise<void> {
+    if (reread) {
+      await preferences.removePreferencesFromCache(context, PREF_NAME);
+    }
     try {
       LocalSubConverter.store = await preferences.getPreferences(context, PREF_NAME);
       LocalSubConverter.load();
