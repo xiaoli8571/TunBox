@@ -3224,6 +3224,11 @@ export class ClashConfigGenerator {
       if (!ClashConfigGenerator.isSafeText(value)) {
         continue;
       }
+      // 空值不回写：旧订阅已存的 extraOpts 里可能已有 `h2-opts: ""`（issue #7），
+      // 空串对 map 型键会被内核拒载，对标量键也无语义，直接跳过。
+      if (value.length === 0) {
+        continue;
+      }
       if (value.startsWith('{') || value.startsWith('[')
         || value === 'true' || value === 'false' || /^-?[0-9]+(\.[0-9]+)?$/.test(value)) {
         fields.push(`${key}: ${value}`);
