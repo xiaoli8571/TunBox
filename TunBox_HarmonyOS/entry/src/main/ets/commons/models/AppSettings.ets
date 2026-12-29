@@ -12,7 +12,7 @@ import { ImportFilePolicy } from '../services/ImportFilePolicy';
 export class AutoSelectModes {
   /** 手动：使用用户在上一次连接/偏好中固定的节点（默认） */
   static readonly MANUAL: string = 'manual';
-  /** 自动：按 SmartSelector 评分自动选点，失败达阈值时自动切换 */
+  /** 自动：由当前订阅的 Concord Smart 组自动选点 */
   static readonly AUTO: string = 'auto';
 
   /** 归一化任意输入为合法模式，未知/缺省值一律回退 MANUAL */
@@ -113,13 +113,7 @@ export class AppSettingsJson {
   /** 各订阅代理组当前策略选择（JSON 对象：稳定组键 -> 成员名）；旧配置缺失时为空串。 */
   proxyGroupSelections: string = '';
   // ── 第二阶段新增（旧版本配置缺这些字段时由 fromJson 取默认值） ──
-  /** 是否启用连续失败自动切换节点 */
-  failoverEnabled: boolean = true;
-  /** 触发切换的连续失败阈值（1..10） */
-  failoverFailureThreshold: number = 3;
-  /** 故障切换冷却秒数（0..3600） */
-  failoverCooldownSec: number = 60;
-  /** 自动选点模式：'manual'（默认，用户固定） / 'auto'（按评分自动选点） */
+  /** 自动选点模式：'manual'（默认，用户固定） / 'auto'（由 Concord Smart 组选点） */
   autoSelectMode: string = 'manual';
   /** 是否启用链路自检与有限自动修复 */
   healthCheckEnabled: boolean = true;
@@ -324,13 +318,7 @@ export class AppSettings {
   nodeSortSnapshot: string = '';
 
   // ── 第二阶段新增设置 ────────────────────────────────────────────────
-  /** 是否启用「连续失败→自动切换节点」。默认 true */
-  failoverEnabled: boolean = true;
-  /** 触发自动切换的连续失败阈值，范围 1..10，默认 3 */
-  failoverFailureThreshold: number = 3;
-  /** 故障切换冷却秒数，范围 0..3600，默认 60（冷却期内禁止再次切换，防切换风暴） */
-  failoverCooldownSec: number = 60;
-  /** 自动选点模式：'manual'（默认，维持用户固定节点）/ 'auto'（按 SmartSelector 评分自动选点并允许切换） */
+  /** 自动选点模式：'manual'（默认，维持用户固定节点）/ 'auto'（由当前订阅的 Concord Smart 组选点） */
   autoSelectMode: string = 'manual';
   /** 是否启用链路自检与有限自动修复。默认 true */
   healthCheckEnabled: boolean = true;
@@ -428,9 +416,6 @@ export class AppSettings {
     j.nodeListSortMode = this.nodeListSortMode;
     j.nodeSortSnapshot = this.nodeSortSnapshot;
     j.proxyGroupSelections = this.proxyGroupSelections;
-    j.failoverEnabled = this.failoverEnabled;
-    j.failoverFailureThreshold = this.failoverFailureThreshold;
-    j.failoverCooldownSec = this.failoverCooldownSec;
     j.autoSelectMode = this.autoSelectMode;
     j.healthCheckEnabled = this.healthCheckEnabled;
     j.healthRepairMaxSteps = this.healthRepairMaxSteps;
@@ -650,9 +635,6 @@ export class AppSettings {
     s.nodeSortSnapshot = typeof j.nodeSortSnapshot === 'string' ? j.nodeSortSnapshot : '';
     s.proxyGroupSelections = typeof j.proxyGroupSelections === 'string' ? j.proxyGroupSelections : '';
     // 旧版本配置缺字段 → 取默认值；非法值 → 回落/夹取（加载不炸、保存幂等）
-    s.failoverEnabled = typeof j.failoverEnabled === 'boolean' ? j.failoverEnabled : true;
-    s.failoverFailureThreshold = clampInt(j.failoverFailureThreshold, 3, 1, 10);
-    s.failoverCooldownSec = clampInt(j.failoverCooldownSec, 60, 0, 3600);
     s.autoSelectMode = AutoSelectModes.normalize(j.autoSelectMode);
     s.healthCheckEnabled = typeof j.healthCheckEnabled === 'boolean' ? j.healthCheckEnabled : true;
     s.healthRepairMaxSteps = clampInt(j.healthRepairMaxSteps, 2, 0, 3);

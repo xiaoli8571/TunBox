@@ -46,7 +46,8 @@ export class VpnQuickStart {
       // 已有存活证据，就必须记为 pendingDisconnect 并让旧代际失效。
       // （不看持久化意图：意图读取是异步的，这里要的是"当前是否正在往连接方向走"。）
       if (mode === 'toggle' && (orchestrator.state === ConnState.CONNECTING ||
-        orchestrator.state === ConnState.RECOVERING || orchestrator.isTunnelAlive())) {
+        orchestrator.state === ConnState.RECOVERING || orchestrator.isConnectionVerificationPending()
+        || orchestrator.isTunnelAlive())) {
         VpnQuickStart.pendingDisconnect = true;
         orchestrator.requestDisconnect();
         AppLogger.info(TAG, 'disconnect requested while connect operation is in progress');
@@ -162,9 +163,16 @@ export class VpnQuickStart {
         VpnQuickStart.lastReason = 'disconnect-requested-during-connect';
         return 'off';
       }
-      finalSnapshot = ok ? FormStateSync.connected(node.name) : FormStateSync.failed(node.name);
+      if (orchestrator.state === ConnState.RECOVERING || orchestrator.isConnectionVerificationPending()) {
+        await FormStateSync.publish(context, FormStateSync.recovering(node.name));
+        VpnQuickStart.lastReason = 'already-recovering';
+        return 'already';
+      }
+      const connected = ok && orchestrator.state === ConnState.CONNECTED;
+      finalSnapshot = connected ? FormStateSync.connected(node.name) : FormStateSync.failed(node.name);
       await FormStateSync.publish(context, finalSnapshot);
-      if (ok) {
+      if (connected && orchestrator.state === ConnState.CONNECTED && !orchestrator.isDisconnectRequested()
+        && !orchestrator.isConnectionVerificationPending()) {
         // 卡片路径保活：QuickToggleAbility 随后 terminateSelf，UI 进程的通知/监控
         // 会随之消失。这里立即拉起常驻通知（配合 VpnExtensionAbility 的长时任务），
         // 保证用户能看到"已连接"前台凭证；内核死亡由 EntryFormAbility 的
@@ -177,9 +185,9 @@ export class VpnQuickStart {
         await TunBoxNotifier.update(`TunBox · ${node.name}`, node.name, '↓0B/s ↑0B/s', true);
         FormInfoMetrics.refreshAfterVpnTransition(context);
       }
-      AppLogger.info(TAG, `quick ${mode} => ${ok ? 'on' : 'failed'} (node=${node.name})`);
-      VpnQuickStart.lastReason = ok ? 'connect-ok' : 'connect-failed';
-      return ok ? 'on' : 'failed';
+      AppLogger.info(TAG, `quick ${mode} => ${connected ? 'on' : 'failed'} (node=${node.name})`);
+      VpnQuickStart.lastReason = connected ? 'connect-ok' : 'connect-failed';
+      return connected ? 'on' : 'failed';
     } catch (error) {
       const message = AppLogger.errText(error);
       AppLogger.error(TAG, `quick start failed: ${message}`);

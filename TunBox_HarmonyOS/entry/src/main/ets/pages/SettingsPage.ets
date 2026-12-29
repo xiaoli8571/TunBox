@@ -15,7 +15,6 @@
  *
  * 2026-10-18 用户要求：简化设置，不要让用户选择复杂的配置项
  * - 网络重连 → 默认开启，完全隐藏
- * - 故障切换 → 默认开启，完全隐藏（3 次失败即切换、60 秒冷却为最优值）
  * - 诊断自检 → 默认开启，完全隐藏（自动修复、最多 2 步）
  * 用户感知：无感保障连接质量，无需任何配置。
  */
@@ -32,10 +31,7 @@ import { AppSettings, AutoSelectModes } from '../commons/models/AppSettings';
 import { ConnectionOrchestrator } from '../commons/services/ConnectionOrchestrator';
 import { SubscriptionService } from '../commons/services/SubscriptionService';
 import { GeoAssetStatus } from '../commons/services/ConnectionOrchestrator';
-import { LocalSubConverter } from '../commons/services/LocalSubConverter';
-// 订阅转换：URL 拉取 + 与订阅解析同一条转换实现（SubConverter = mihomo ConvertsV2Ray 移植）
 import { SubscriptionFetchPolicy } from '../commons/services/SubscriptionFetchPolicy';
-import { SubConverter } from '../commons/tunbox/SubConverter';
 import { ProfileConfigMerger } from '../commons/tunbox/ProfileConfigMerger';
 import { AppLogger } from '../commons/utils/AppLogger';
 import { DiagnosticExportService } from '../commons/services/DiagnosticExportService';
@@ -76,9 +72,6 @@ export struct SettingsView {
   // ── 选点 ──
   @State autoSelectMode: string = AutoSelectModes.MANUAL;
   @State currentNodeName: string = '';
-  @State switchReason: string = '';
-  @State switchFrom: string = '';
-  @State switchTo: string = '';
   // ── 数据与规则（geo 资产） ──
   @State geoAssets: GeoAssetStatus[] = [];
   @State assetSource: string = 'auto';
@@ -210,9 +203,6 @@ export struct SettingsView {
     } else {
       this.currentNodeName = this.subs.nodes.length > 0 ? this.subs.nodes[0].name : '';
     }
-    this.switchReason = this.orchestrator.autoSwitchReason();
-    this.switchFrom = this.orchestrator.lastFailoverFromName();
-    this.switchTo = this.orchestrator.lastFailoverToName();
   }
 
 
@@ -487,26 +477,6 @@ export struct SettingsView {
                       .margin({ left: 48 })
 
                     Row({ space: 12 }) {
-                      this.NavIcon($r('app.media.ic_chart'))
-                      Column({ space: 2 }) {
-                        Text('DNS 查询')
-                          .fontSize(15).fontWeight(FontWeight.Medium)
-                          .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-                        Text('查询域名并查看 DNS 日志。')
-                          .fontSize(12).fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
-                          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                      this.ArrowIcon()
-                    }
-                    .width('100%').padding({ top: 10, bottom: 10 }).alignItems(VerticalAlign.Center)
-                    .onClick(() => router.pushUrl({ url: 'pages/DnsQueryPage' }))
-
-                    Divider()
-                      .strokeWidth(0.5)
-                      .color(TunBoxColors.dividerLine(this.themeRevision))
-                      .margin({ left: 48 })
-
-                    Row({ space: 12 }) {
                       this.NavIcon($r('app.media.ic_shield'))
                       Column({ space: 2 }) {
                         Text('路由与规则')
@@ -591,6 +561,7 @@ export struct SettingsView {
                         .selectedColor(TunBoxColors.primaryFor(this.themeRevision))
                         .onChange((v: boolean): void => this.setWebRtcLeakProtectionEnabled(v))
                     }.width('100%').padding({ top: 10, bottom: 2 }).alignItems(VerticalAlign.Center)
+
                   }
                   .width('100%').padding(TunBoxGeometry.cardPadding)
                   .borderRadius(TunBoxGeometry.cardRadius)

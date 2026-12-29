@@ -273,10 +273,9 @@ export class LatencyProbe {
    * @param body 响应体（完整）
    * @param transportError 传输层异常文案（非空 = 压根没拿到 HTTP 响应）
    * @param dns 可选 DNS 预检结论
-   * @param probeError 可选 `X-Meow-Probe-Error` 诊断头（如 `unexpected_status:200`）
    */
   static classify(httpCode: number, body: string, transportError: string,
-    dns: LatencyDnsVerdict | null = null, probeError: string = ''): LatencyFailureClass {
+    dns: LatencyDnsVerdict | null = null): LatencyFailureClass {
     const out = new LatencyFailureClass();
     // ① DNS 预检已经判定「域名解析不出来」⇒ 最高优先级。
     //    不管内核回的是 503 还是别的，都**不能**写成 network_unreachable：
@@ -319,12 +318,6 @@ export class LatencyProbe {
       return out;
     }
     if (httpCode === 503) {
-      if (probeError.startsWith('unexpected_status:')) {
-        out.kind = LatencyProbeKind.UNEXPECTED_STATUS;
-        out.isVerdict = true;
-        out.detail = `http=503 状态码不匹配 (${probeError}) body=${LatencyProbe.bodyForLog(body)}`;
-        return out;
-      }
       // mihomo 的 /delay 只在 err!=null 或 delay==0 时返回 503（hub/route/proxies.go:135-143）
       // ⇒ 503 **就是**「这个节点的探测失败」。有 dial 细节时写进 detail；
       // 只有通用文案时注明「内核未回传 dial 细节，看内核日志」。

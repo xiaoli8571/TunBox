@@ -15,12 +15,10 @@ const TAG = 'SubscriptionFetchPolicy';
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_FIELD_LENGTH = 4096;
 
-// 保留首位产品和版本。部分面板只按首个产品标识决定下发协议。
-// 只请求一次，切换 UA 无法解决同一地址在设备上返回 403 的情况。
+// 部分面板按首个产品和版本选择协议集。旧版 v2.4.2 会漏发 Mieru，
+// 保留后面的应用和平台信息，订阅下载与 provider 共用同一默认值。
 export function tunboxUserAgent(): string {
-  // Lead with the mature Clash-Verge token: some panels parse the first product/version pair.
-  // Keeping TunBox metadata after it avoids being classified as an obsolete client.
-  return `clash-verge/v2.4.2 TunBox/v${AppInfo.version()} Platform/OpenHarmony`;
+  return `clash-verge/v2.6.0 TunBox/v${AppInfo.version()} Platform/OpenHarmony`;
 }
 
 /**

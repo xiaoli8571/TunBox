@@ -98,8 +98,7 @@ export class FormStateSync {
   /**
    * 为 onAddForm 的同步返回提供即时状态。只读取进程状态和本地心跳，
    * 不执行异步初始化；完整权威判定由随后的 calibrate()/reconcile() 回填。
-   * 注意：这里绝不凭进程内 state 报"已连接" —— 新进程 state 恒为 DISCONNECTED，
-   * 唯一可信证据是心跳新鲜/存活标记。
+   * 新进程可能读到已退出扩展的最近一次心跳，首帧先等待异步核验。
    */
   static immediate(context: Context): FormStateSnapshot {
     const orchestrator = ConnectionOrchestrator.instance();
@@ -110,7 +109,7 @@ export class FormStateSync {
     if (orchestrator.state === ConnState.DISCONNECTING) {
       return FormStateSync.disconnecting('');
     }
-    if (orchestrator.state === ConnState.RECOVERING) {
+    if (orchestrator.state === ConnState.RECOVERING || orchestrator.isConnectionVerificationPending()) {
       return FormStateSync.recovering('');
     }
     // 同步首帧也要尊重扩展的负面证据，随后由 calibrate 复核意图和控制接口。
@@ -119,7 +118,8 @@ export class FormStateSync {
       if (status.ok && !status.coreAlive) {
         return status.phase === 'recovering' ? FormStateSync.recovering('') : FormStateSync.disconnected();
       }
-      return FormStateSync.connected('');
+      // 同步首帧拿不到控制器响应，防止旧心跳在进程退出后仍点亮卡片。
+      return FormStateSync.recovering('');
     }
     if (orchestrator.lastError.length > 0) {
       return FormStateSync.failed('');
@@ -154,7 +154,7 @@ export class FormStateSync {
       if (orchestrator.state === ConnState.DISCONNECTING) {
         return FormStateSync.disconnecting(nodeName);
       }
-      if (orchestrator.state === ConnState.RECOVERING) {
+      if (orchestrator.state === ConnState.RECOVERING || orchestrator.isConnectionVerificationPending()) {
         return FormStateSync.recovering(nodeName);
       }
       // 权威判定：持久化意图 ∧ 内核存活证据。内核退出/心跳超时 → 立即已断开。

@@ -1,8 +1,8 @@
 {
   "modelVersion": "5.0.0",
   "name": "nexus_client",
-  "version": "0.9.3",
-  "description": "Nexus - Mihomo (Clash Meta) VPN client for HarmonyOS.",
+  "version": "1.0.0",
+  "description": "TunBox VPN client for HarmonyOS using Concord.",
   "license": "LicenseRef-MITNC-1.0",
   "dependencies": {},
   "devDependencies": {

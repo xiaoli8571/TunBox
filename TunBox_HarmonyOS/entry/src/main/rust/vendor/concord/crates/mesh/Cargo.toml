@@ -1,0 +1,43 @@
+[package]
+name = "concord-mesh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The networks a device joins: what each holds and what it takes before the rules"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+test-support = ["concord-tsnet/test-support"]
+
+[dependencies]
+concord-common = { workspace = true, features = ["io"] }
+concord-config = { workspace = true }
+concord-net = { workspace = true }
+concord-platform = { workspace = true }
+concord-proxy = { workspace = true }
+concord-tsnet = { workspace = true }
+arc-swap = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+gotatun = { workspace = true }
+hickory-proto = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+concord-netstack = { workspace = true }
+concord-proxy = { workspace = true, features = ["testing"] }
+concord-tsnet = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[lints]
+workspace = true

@@ -136,20 +136,13 @@ export class TunBoxLatencySession {
     // 真机表现就是「20 个节点测完，13 个失败的全部显示 --，不是超时/拨号失败」。
     if (!LatencyStrategy.isValidDelay(result.value)) {
       // 404 = 内核里没有这个名字；其它 = 拨了没通（含非 204 劫持页）。用户报障排查需要名字+码+原因。
-      const errDetail: string = result.probeError.length > 0 ? ` err=${result.probeError}` : '';
-      AppLogger.warn(TAG, `delay failed: ${result.proxyName} http=${result.httpCode} value=${result.value}${errDetail}`);
+      AppLogger.warn(TAG, `delay failed: ${result.proxyName} http=${result.httpCode} value=${result.value}`);
     }
     let failKind: string = LatencyProbeKind.TIMEOUT;
     if (result.value !== TUNBOX_DELAY_TIMED_OUT) {
       // 404 = 内核里没有这个节点（名字对不上/没进配置）→「未生效」，不是节点坏；
-      // X-Meow-Probe-Error=unexpected_status:* = generate_204 收到非 204（疑似劫持/过期页）→「不可用」；
-      // X-Meow-Probe-Error=dns = 域名解析失败；其余 503/400/200-但-delay<=0 →「拨号失败」。
       if (result.httpCode === 404) {
         failKind = LatencyProbeKind.SWITCH_FAILED;
-      } else if (result.probeError.startsWith('unexpected_status:')) {
-        failKind = LatencyProbeKind.UNEXPECTED_STATUS;
-      } else if (result.probeError === 'dns') {
-        failKind = LatencyProbeKind.DNS_UNRESOLVED;
       } else {
         failKind = LatencyProbeKind.NETWORK_UNREACHABLE;
       }

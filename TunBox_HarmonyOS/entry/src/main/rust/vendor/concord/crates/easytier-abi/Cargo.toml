@@ -1,0 +1,15 @@
+[package]
+name = "concord-easytier-abi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The C ABI between Concord and the EasyTier library it loads on demand"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true

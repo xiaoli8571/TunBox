@@ -29,7 +29,7 @@
  * 规则语义：附加规则不设目标白名单，全部保留前置；仅 target=MATCH 的项替换为
  * 选定 matchTarget（缺省 = 最后 profile MATCH），no-resolve 等参数原样。
  * DNS 来源开关 → 用户按键覆盖 → system DNS → 鸿蒙 IPv6 地址池兼容约束。
- * TunBox 的可选 Smart 增强在同一 map 上执行，仅在当前订阅明确选中 AUTO 且模型就绪时启用。
+ * TunBox 的可选 Smart 增强在同一 map 上执行，仅在当前订阅明确选中 AUTO 时启用。
  */
 import lazy { coreBridge } from '../../core/CoreBridge';
 import { fileIo as fs } from '@kit.CoreFileKit';
@@ -117,8 +117,10 @@ export class TunBoxProfileResult {
   ok: boolean = false;
   smartGroupName: string = '';
   smartParentGroupName: string = '';
-  /** 最终配置文本（JSON 形态，可直接落盘交给内核）。 */
-  yaml: string = '';
+  /** 构建阶段持有同一份配置。最终保护策略生效后再序列化，预览按需读取。 */
+  config: Record<string, Object> = {} as Record<string, Object>;
+  hasProxyProviders: boolean = false;
+  get yaml(): string { return this.ok ? JSON.stringify(this.config) : ''; }
   error: string = '';
   /** patch 链落过的键（诊断日志用，逗号分隔）。 */
   applied: string = '';
@@ -163,11 +165,9 @@ export class TunBoxBaseData {
   config: Record<string, Object> = {} as Record<string, Object>;
   /** 无 native 默认填充的 DNS；null 表示调用方只提供了原始 map。 */
   profileDns: Record<string, Object> | null = null;
-  digest: string = '';
   proxies: number = 0;
   proxyGroups: number = 0;
   rules: number = 0;
-  matchRules: string[] = [];
 }
 
 /** UTF-8 编码（纯 ArkTS；md5Hex 自包含，不依赖 kit——门禁在 Node 里真跑同一实现）。 */
@@ -506,7 +506,7 @@ export class TunBoxProfileBuilder {
   }
 
   private static protectedDnsUpstream(groupName: string): string {
-    return `tls://1.1.1.1:853?proxy=${encodeURIComponent(groupName)}`;
+    return `tls://1.1.1.1:853#${encodeURIComponent(groupName)}`;
   }
 
   /** 恢复会话时从已应用的配置认定保护组，不另存运行模式标记。 */
@@ -544,8 +544,7 @@ export class TunBoxProfileBuilder {
     const input = new TunBoxProfileInput();
     input.useSmart = true;
     const result = new TunBoxProfileResult();
-    const copy = JSON.parse(JSON.stringify(config)) as Record<string, Object>;
-    TunBoxProfileBuilder.addSmart(copy, input, result);
+    TunBoxProfileBuilder.addSmart(config, input, result, true);
     return result.error.length === 0 && result.smartGroupName.length > 0;
   }
 
@@ -601,7 +600,7 @@ export class TunBoxProfileBuilder {
   }
 
   private static addSmart(raw: Record<string, Object>, input: TunBoxProfileInput,
-    result: TunBoxProfileResult): void {
+    result: TunBoxProfileResult, checkOnly: boolean = false): void {
     if (!input.useSmart) { return; }
     const names: Set<string> = new Set<string>(['GLOBAL', 'DIRECT', 'REJECT', 'PASS']);
     const candidates: string[] = [];
@@ -635,7 +634,8 @@ export class TunBoxProfileBuilder {
       names.add(group['name'] as string);
       if (primary === null && group['type'] === 'select' && group['name'] !== 'GLOBAL') { primary = group; }
     }
-    const catchall = TunBoxProfileBuilder.lastMatchTarget(stringListOf(raw['rules']));
+    const rules = stringListOf(raw['rules']);
+    const catchall = TunBoxProfileBuilder.lastMatchTarget(rules);
     if (catchall.length > 0 && !['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'].includes(catchall)) {
       primary = null;
       for (const item of groups) {
@@ -655,11 +655,11 @@ export class TunBoxProfileBuilder {
     smart['exclude-filter'] = ClashConfigGenerator.SMART_INFO_NODE_FILTER;
     if (input.smartPolicyPriority.length > 0) { smart['policy-priority'] = input.smartPolicyPriority; }
     if (primary !== null) {
+      if (checkOnly) { result.smartGroupName = smartName; return; }
       primary['proxies'] = [smartName, ...stringListOf(primary['proxies'])];
       result.smartParentGroupName = primary['name'] as string;
     } else {
-      const rules = stringListOf(raw['rules']);
-      let target = TunBoxProfileBuilder.lastMatchTarget(rules);
+      let target = catchall;
       if (target.length === 0 && groups.length > 0) {
         const first = mapOf(groups[0]);
         if (first !== null && typeof first['name'] === 'string') { target = first['name'] as string; }
@@ -670,6 +670,7 @@ export class TunBoxProfileBuilder {
         result.error = '本订阅没有可用于智能选择的代理出口';
         return;
       }
+      if (checkOnly) { result.smartGroupName = smartName; return; }
       const parentName = TunBoxProfileBuilder.uniqueGroupName('TunBox 代理选择', names);
       const parent: Record<string, Object> = {};
       parent['name'] = parentName;
@@ -715,14 +716,10 @@ export class TunBoxProfileBuilder {
       return empty;
     }
     // ① 内核解析 profile（FlClash getConfig；解析失败 = 订阅坏，如实上抛）
-    const base = await coreBridge.getProfileBase(input.profilePath);
+    const base = await coreBridge.getProfileBase(input.profilePath, input.overrideYaml);
     // ② overlay（生成器产物）→ map：本仓 patchClashConfig 等价物
     const overlay = await coreBridge.decodeYaml(input.overlayYaml);
-    // 每 profile 覆盖层（FlClash generalOverrideJson 语义：先于显式 patch 键）
-    let overrides: Record<string, Object> | null = null;
-    if (input.overrideYaml.trim().length > 0) {
-      overrides = await coreBridge.decodeYaml(input.overrideYaml);
-    }
+    const overrides = base.platformOverrides ?? null;
     const data = new TunBoxBaseData();
     data.config = base.config;
     if (input.profileYaml.trim().length > 0) {
@@ -736,11 +733,9 @@ export class TunBoxProfileBuilder {
         data.profileDns = {} as Record<string, Object>;
       }
     }
-    data.digest = base.digest;
     data.proxies = base.proxies;
     data.proxyGroups = base.proxyGroups;
     data.rules = base.rules;
-    data.matchRules = base.matchRules;
     const result = TunBoxProfileBuilder.compose(data, overlay, overrides, input);
     // legacy provider 缓存迁移（FlClash `_migrateLegacyProviderFile`：best-effort，
     // 失败只留文件下次重下；新路径已存在或源不存在都跳过）。
@@ -780,22 +775,7 @@ export class TunBoxProfileBuilder {
     out.profileGroups = base.proxyGroups;
     out.profileRules = base.rules;
     const applied: string[] = [];
-    // overrides 顶层键先进 raw（FlClash generalOverrideJson 语义）；
-    // dns/tun/sniffer/ntp 四段**按按键合并**（同 mergeDnsOverride/mergeSnifferOverride，
-    // 不能整段替换），各在本段处理时读 overrides，不在这里整段铺。
-    if (overrides !== null) {
-      const top: Record<string, Object> = {};
-      for (const key of Object.keys(overrides)) {
-        if (key === 'dns' || key === 'tun' || key === 'sniffer' || key === 'ntp') {
-          continue;
-        }
-        const value = overrides[key];
-        if (value !== undefined && value !== null) {
-          top[key] = value;
-        }
-      }
-      TunBoxProfileBuilder.setAll(raw, top);
-    }
+    // Concord compose 已应用通用覆写。仅系统 VPN、DNS、嗅探和 NTP 需要与本机设置按项合并。
     // ③ patch 链（upstream _makeRealProfileTask 逐键顺序）
     // 3.1 控制器 / 端口 / 杂项运行期键（overlay 值 + FlClash 清零默认）
     for (const key of ['external-controller', 'secret', 'mixed-port', 'mode', 'log-level',
@@ -841,18 +821,11 @@ export class TunBoxProfileBuilder {
     if (raw['tcp-concurrent'] === undefined || raw['tcp-concurrent'] === null) {
       raw['tcp-concurrent'] = true;
     }
-    // meow-rs Issue #1062 将未声明 strict 时的 rules 准入改为了默认严格模式，
-    // 导致机场订阅中常见的非 ASCII 域名等规则直接阻断启动或热重载；
-    // 除非订阅或用户覆盖层显式声明 strict，否则默认按宽容模式加载。
-    if (raw['strict'] === undefined || raw['strict'] === null) {
-      raw['strict'] = false;
-    }
     raw['geo-auto-update'] = false;
     raw['geo-update-interval'] = 24;
 
     // 3.2 tun（FlClash task.dart:214-227）：{...profile tun, dns-hijack: default,
-    //     ...overrides.tun 按键, ...patch tun coreJson, auto-detect-interface: true}
-    //     —— dns-hijack 在 overrides 之前，用户可改；auto-detect-interface 恒 true 压轴。
+    //     ...overrides.tun 按键, ...patch tun coreJson}。鸿蒙由 NetConn 绑定物理网，内核不按网卡名猜测。
     const tunPatch = mapOf(overlay['tun']);
     const tun: Record<string, Object> = {};
     const rawTun = mapOf(raw['tun']);
@@ -868,7 +841,7 @@ export class TunBoxProfileBuilder {
       TunBoxProfileBuilder.setAll(tun, tunPatch);
     }
     tun['enable'] = input.tunEnabled;
-    tun['auto-detect-interface'] = true;
+    tun['auto-detect-interface'] = false;
     if (input.mtu > 0) {
       tun['mtu'] = input.mtu;
     }
@@ -1201,11 +1174,6 @@ export class TunBoxProfileBuilder {
     raw['rules'] = [...finalAddedRules, ...profileRules, ...bareFallback];
     applied.push('rules');
 
-    // Meow's top-level `lan-*-ips` accepts only a CIDR list. mihomo configs
-    // commonly carry `lan-allowed-ips: null` / `lan-disallowed-ips: null`,
-    // which the kernel rejects ("lan-*-ips must be a list of CIDRs, not
-    // null"). A null value means unset, so drop the key instead of guessing
-    // a range and silently widening inbound access.
     TunBoxProfileBuilder.addSmart(raw, input, out);
     // 3.11 为用户自定义规则 / 规则集引用的「自定义策略组」（如 AI 服务、流媒体、Telegram）
     //      按需自动合成 select 策略组，保证跨订阅导入规则不会触发内核 "proxy not found"。
@@ -1228,9 +1196,7 @@ export class TunBoxProfileBuilder {
         const info = new TunBoxGroupInfo();
         info.name = group['name'];
         info.type = typeof group['type'] === 'string' ? group['type'] : '';
-        for (const member of stringListOf(group['proxies'])) {
-          info.members.push(member);
-        }
+        info.members = stringListOf(group['proxies']);
         groupInfos.push(info);
       }
     }
@@ -1248,23 +1214,10 @@ export class TunBoxProfileBuilder {
     }
     out.proxyNames = proxyNames;
 
-    // ⑤ dump：JSON（JSON ⊂ YAML；内核同一解析器加载，mihomo -t 实测通过）
-    try {
-      // Meow 的顶层 `lan-*-ips` 只接受 CIDR 列表；mihomo 配置常见
-      // `lan-allowed-ips: null` / `lan-disallowed-ips: null`，内核直接拒绝。
-      // null 即未设置，序列化时丢键（ArkTS 禁用 delete）。
-      const dump: Record<string, Object> = {};
-      for (const name of Object.keys(raw)) {
-        if ((name === 'lan-allowed-ips' || name === 'lan-disallowed-ips') && raw[name] === null) {
-          continue;
-        }
-        dump[name] = raw[name];
-      }
-      out.yaml = JSON.stringify(dump);
-      out.ok = true;
-    } catch (e) {
-      out.error = `配置序列化失败：${String(e)}`;
-    }
+    const providers = mapOf(raw['proxy-providers']);
+    out.hasProxyProviders = providers !== null && Object.keys(providers).length > 0;
+    out.config = raw;
+    out.ok = true;
     return out;
   }
 

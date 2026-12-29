@@ -74,7 +74,7 @@ export class TaskProgressUpdater {
   private static sessionStartedAt: number = 0;
   /** 最近一次内容（节点名 / 速率 / 时长），断连重连时用于首帧补齐 */
   private static lastNodeText: string = 'TunBox';
-  private static lastSpeedLine: string = '隧道已连接 · 持续保护中';
+  private static lastSpeedLine: string = '正在连接 VPN';
   private static lastDurationText: string = '';
   /** 圆环进度：订阅配额已用比例 0~1；-1 表示没有配额信息（圆环留空） */
   private static quotaRatio: number = -1;
@@ -112,6 +112,7 @@ export class TaskProgressUpdater {
     } else {
       TaskProgressUpdater.stopClockTimer();
       TaskProgressUpdater.lastDurationText = '';
+      TaskProgressUpdater.lastSpeedLine = '正在连接 VPN';
     }
   }
 

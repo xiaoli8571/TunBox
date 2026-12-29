@@ -1,28 +1,6 @@
 /**
- * 节点国家识别策略 + 公网 IP 服务
- * 移植自 upstream: packages/tunbox_shared/lib/utils/node_country_policy.dart
- *                packages/tunbox_shared/lib/services/public_ip_info_service.dart
- *
- * ## 2026-10-19 稳定性加固（0.4.0「取不到公网 IP」复盘的直接产物）
- *
- * 0.4.0 的失败不是"端点挂了"，而是**这条链路没有任何容错**：
- *   · 单端点 `http://ip-api.com`，明文 HTTP（免费版 HTTPS 是付费端点，403 实证）；
- *   · 免费版限流是 **45 次/分钟按出口 IP** 计，超限返回 **HTTP 200 +
- *     `{"status":"fail","message":"..."}`** —— 旧实现只判 `responseCode === 200`
- *     且不读 `status`，于是把"被限流/内网地址/保留地址"全当成成功再判空 IP；
- *   · 失败无重试、无备用端点、无日志 → UI 只能显示「获取公网 IPv4 失败」，
- *     而排查时日志里**一条痕迹都没有**。
- *
- * 现在的策略（顺序固定，逐级降级，全部失败才返回空）：
- *   1. `ip-api.com`（明文，带 status 解析）：拿到 IP + 国家/城市/ISP（UI 需要）；
- *   2. 失败 → 退避重试一次（仅网络类失败；`status=fail` 的限流/内网不重试，
- *      重试只会让限流更久）；
- *   3. 仍失败 → 备用端点 `https://api64.ipify.org?format=json`（HTTPS、无字段、
- *      只给 IP）——**IP 显示优先**，宁可没有国家信息也不能显示"获取失败"；
- *   4. 全失败 → 返回空对象，由 UI 显示失败并允许点击重试。
- *
- * 每次查询都记一行**不含 IP 本身**的日志（trigger/端点/耗时/结果类别），
- * 供用户反馈日志时定案。
+ * 出口探测与归属查询分开：先显示已确认的 IP，再按同一地址补齐缺失字段。
+ * 连接态所有请求固定使用本次会话的代理端口，切换会话后丢弃旧结果。
  */
 import { http } from '@kit.NetworkKit';
 import { AppProxyRoute } from './AppProxyRoute';
@@ -35,6 +13,8 @@ const TAG = 'PublicIp';
 /** 单次请求预算：连接 5s / 读 8s（0.3.3 口径，未改）。 */
 const CONNECT_TIMEOUT_MS = 5000;
 const READ_TIMEOUT_MS = 8000;
+const META_CONNECT_TIMEOUT_MS = 2500;
+const META_READ_TIMEOUT_MS = 3500;
 /** 响应体上限：正常应答 <1KB，超过即视为异常（防解析大对象）。 */
 const MAX_RESPONSE_BYTES = 64 * 1024;
 /** 网络类失败（超时/断连）的重试间隔；`status=fail` 不重试（见文件头）。 */
@@ -162,7 +142,8 @@ export class PublicIpService {
    * @param trigger 触发来源（只用于日志定位：home-bootstrap / after-connect / retry …）
    */
   static async query(trigger: string = 'unknown', requireProxy: boolean = true,
-    isCurrent: () => boolean = (): boolean => true, ipv6?: ExitIpv6Query): Promise<PublicIpInfo> {
+    isCurrent: () => boolean = (): boolean => true, ipv6?: ExitIpv6Query,
+    onIp?: (address: string) => void): Promise<PublicIpInfo> {
     const revision = AppProxyRoute.revision();
     const port = requireProxy ? AppProxyRoute.activePort() : 0;
     const key = requireProxy ? (ipv6?.key ?? '') : '';
@@ -178,68 +159,151 @@ export class PublicIpService {
     }
     if (!current()) { return PublicIpInfo.empty(); }
     if (requireProxy && ipv6 !== undefined) {
-      const address = await ipv6.query();
+      const started = Date.now();
+      const address = (await ipv6.query()).trim();
       if (!current()) { return PublicIpInfo.empty(); }
-      if (address.length > 0) {
-        const info = await PublicIpService.enrichIpv6Metadata(trigger, port, address);
+      const found = PublicIpService.normalizeIpv6(address).length > 0;
+      AppLogger.info(TAG, `exit IPv6 probe: trigger=${trigger} found=${found} elapsed=${Date.now() - started}ms`);
+      if (found) {
+        const info = PublicIpInfo.empty();
+        info.ip = address;
+        info.queryTime = Date.now();
+        onIp?.(address);
+        const enriched = await PublicIpService.enrich(trigger, port, info, current, true);
         if (!current()) { return PublicIpInfo.empty(); }
-        PublicIpService.cache.store(revision, true, Date.now(), info, key);
-        return info;
+        PublicIpService.cache.store(revision, true, Date.now(), enriched, key);
+        return enriched;
       }
     }
+
     const first = await PublicIpService.queryPrimary(trigger, port);
     if (!current()) { return PublicIpInfo.empty(); }
-    if (first.info.ip.length > 0) {
-      if (requireProxy) { PublicIpService.cache.store(revision, true, Date.now(), first.info, key); }
-      return first.info;
-    }
-    // 网络类失败才重试：限流/内网地址重试只会加剧限流，且必定同样失败。
+    let result = first;
+    // 明确拒绝（例如限流）不重试。
     if (first.outcome === IpQueryOutcome.NETWORK) {
       await PublicIpService.delay(RETRY_DELAY_MS);
       if (!current()) { return PublicIpInfo.empty(); }
-      const retry = await PublicIpService.queryPrimary(`${trigger}/retry`, port);
+      result = await PublicIpService.queryPrimary(`${trigger}/retry`, port);
       if (!current()) { return PublicIpInfo.empty(); }
-      if (retry.info.ip.length > 0) {
-        if (requireProxy) { PublicIpService.cache.store(revision, true, Date.now(), retry.info, key); }
-        return retry.info;
-      }
     }
-    // 备用端点：只保证「有 IP 可显示」，不带国家/城市/ISP。
-    if (!current()) { return PublicIpInfo.empty(); }
-    const fallback = await PublicIpService.queryFallback(trigger, port);
-    if (!current()) { return PublicIpInfo.empty(); }
-    if (fallback.info.ip.length > 0) {
-      if (requireProxy) { PublicIpService.cache.store(revision, true, Date.now(), fallback.info, key); }
-      return fallback.info;
+    if (result.info.ip.length === 0) {
+      result = await PublicIpService.queryFallback(trigger, port);
+      if (!current()) { return PublicIpInfo.empty(); }
     }
-    AppLogger.warn(TAG, `ip query exhausted: trigger=${trigger} `
-      + `primary=${first.outcome}/${first.endpoint}(${first.elapsedMs}ms) `
-      + `fallback=${fallback.outcome}(${fallback.elapsedMs}ms)`);
-    return PublicIpInfo.empty();
+    if (result.info.ip.length === 0) {
+      AppLogger.warn(TAG, `ip query exhausted: trigger=${trigger} primary=${first.outcome} fallback=${result.outcome}`);
+      return PublicIpInfo.empty();
+    }
+    if (!requireProxy) { return result.info; }
+    onIp?.(result.info.ip);
+    const info = await PublicIpService.enrich(trigger, port, result.info, current, false);
+    if (!current()) { return PublicIpInfo.empty(); }
+    PublicIpService.cache.store(revision, true, Date.now(), info, key);
+    return info;
   }
 
-  /**
-   * 按已核验的出口 IPv6 显式查询归属地/ISP/ASN/时区（不回退 IPv4 出口元数据）。
-   * 仅当响应里的 query 归一化后与同一 IPv6 完全一致时才写入字段；失败仍保留已核验 IPv6。
-   */
-  private static async enrichIpv6Metadata(trigger: string, proxyPort: number, address: string): Promise<PublicIpInfo> {
-    const info = PublicIpInfo.empty();
-    info.ip = address;
-    info.queryTime = Date.now();
-    const meta = await PublicIpService.queryPrimary(`${trigger}/ipv6-meta`, proxyPort, address);
-    if (meta.outcome === IpQueryOutcome.OK && PublicIpService.sameIpv6(meta.info.ip, address)) {
-      info.country = meta.info.country;
-      info.countryCode = meta.info.countryCode;
-      info.city = meta.info.city;
-      info.isp = meta.info.isp;
-      info.asn = meta.info.asn;
-      info.timezone = meta.info.timezone;
-      info.queryTime = meta.info.queryTime;
+  /** 查归属失败不等于出口失效。只合并同一 IP 的结果，不覆盖已有字段。 */
+  private static async enrich(trigger: string, port: number, info: PublicIpInfo,
+    current: () => boolean, tryLegacy: boolean): Promise<PublicIpInfo> {
+    if (!current() || PublicIpService.hasFullMetadata(info)) { return info; }
+    const meta = await PublicIpService.queryMetadata(`${trigger}/meta`, port, info.ip);
+    if (!current()) { return info; }
+    PublicIpService.mergeMetadata(info, meta.info);
+    // IPv6 已由内核确认，之前没有查过 ip-api；仅在 HTTPS 来源不完整时使用旧来源。
+    if (tryLegacy && !PublicIpService.hasFullMetadata(info)) {
+      const legacy = await PublicIpService.queryPrimary(`${trigger}/ipv6-meta`, port, info.ip);
+      if (current()) { PublicIpService.mergeMetadata(info, legacy.info); }
     }
     return info;
   }
 
-  /** 主端点：ip-api（免费版仅 HTTP；HTTPS 是付费 pro 端点，实测 403）。 */
+  private static hasFullMetadata(info: PublicIpInfo): boolean {
+    return info.country.length > 0 && info.countryCode.length > 0 && info.city.length > 0
+      && info.isp.length > 0 && info.asn.length > 0 && info.timezone.length > 0;
+  }
+
+  private static mergeMetadata(info: PublicIpInfo, meta: PublicIpInfo): void {
+    if (!PublicIpService.sameIp(info.ip, meta.ip)) { return; }
+    const sameRegion = info.countryCode.length === 0 || meta.countryCode.length === 0
+      || info.countryCode === meta.countryCode;
+    if (sameRegion) {
+      if (info.country.length === 0) { info.country = meta.country; }
+      if (info.countryCode.length === 0) { info.countryCode = meta.countryCode; }
+      if (info.city.length === 0) { info.city = meta.city; }
+      if (info.timezone.length === 0) { info.timezone = meta.timezone; }
+    }
+    if (info.isp.length === 0) { info.isp = meta.isp; }
+    if (info.asn.length === 0) { info.asn = meta.asn; }
+  }
+
+  private static async queryMetadata(trigger: string, proxyPort: number, targetIp: string): Promise<IpQueryResult> {
+    const result = new IpQueryResult();
+    result.proxyPort = proxyPort;
+    result.endpoint = 'ipwho.is';
+    const started = Date.now();
+    const req = http.createHttp();
+    try {
+      const resp = await req.request(
+        `https://ipwho.is/${encodeURIComponent(targetIp)}?fields=success,ip,country,country_code,city,connection,timezone`, {
+          method: http.RequestMethod.GET,
+          connectTimeout: META_CONNECT_TIMEOUT_MS,
+          readTimeout: META_READ_TIMEOUT_MS,
+          usingCache: false,
+          usingProxy: PublicIpService.proxyOption(proxyPort)
+        });
+      if (resp.responseCode !== 200) {
+        result.outcome = IpQueryOutcome.HTTP;
+        return result;
+      }
+      let json: Record<string, Object>;
+      try {
+        json = JSON.parse(PublicIpService.bodyText(resp.result)) as Record<string, Object>;
+      } catch (_e) {
+        result.outcome = IpQueryOutcome.MALFORMED;
+        return result;
+      }
+      if (json === null || json['success'] !== true) {
+        result.outcome = IpQueryOutcome.REJECTED;
+        return result;
+      }
+      const ip = PublicIpService.field(json, 'ip');
+      if (!PublicIpService.sameIp(targetIp, ip)) {
+        result.outcome = IpQueryOutcome.MALFORMED;
+        return result;
+      }
+      result.info.ip = ip;
+      result.info.country = PublicIpService.field(json, 'country');
+      result.info.countryCode = PublicIpService.field(json, 'country_code').toUpperCase();
+      result.info.city = PublicIpService.field(json, 'city');
+      const connection = json['connection'] as Record<string, Object> | undefined;
+      if (connection !== undefined && connection !== null) {
+        result.info.isp = PublicIpService.field(connection, 'isp');
+        const asn = connection['asn'];
+        if (typeof asn === 'number' && Number.isInteger(asn) && asn > 0) {
+          const org = PublicIpService.field(connection, 'org');
+          result.info.asn = org.length > 0 ? `AS${asn} ${org}` : `AS${asn}`;
+        }
+      }
+      const timezone = json['timezone'] as Record<string, Object> | undefined;
+      if (timezone !== undefined && timezone !== null) {
+        result.info.timezone = PublicIpService.field(timezone, 'id');
+      }
+      result.outcome = IpQueryOutcome.OK;
+      return result;
+    } catch (_e) {
+      return result;
+    } finally {
+      result.elapsedMs = Date.now() - started;
+      PublicIpService.log(trigger, result, PublicIpService.hasFullMetadata(result.info) ? 'metadata=full' : 'metadata=incomplete');
+      req.destroy();
+    }
+  }
+
+  private static field(json: Record<string, Object>, key: string): string {
+    return typeof json[key] === 'string' ? (json[key] as string).trim() : '';
+  }
+
+  /** 主端点：ip-api（免费版仅 HTTP）。带地址时只查该地址的归属。 */
   private static async queryPrimary(trigger: string, proxyPort: number, targetIp: string = ''): Promise<IpQueryResult> {
     const result = new IpQueryResult();
     result.proxyPort = proxyPort;
@@ -250,8 +314,8 @@ export class PublicIpService {
     try {
       const resp = await req.request(`http://ip-api.com/json/${targetPath}?fields=status,message,query,country,countryCode,city,isp,as,timezone`, {
         method: http.RequestMethod.GET,
-        connectTimeout: CONNECT_TIMEOUT_MS,
-        readTimeout: READ_TIMEOUT_MS,
+        connectTimeout: targetIp.length > 0 ? META_CONNECT_TIMEOUT_MS : CONNECT_TIMEOUT_MS,
+        readTimeout: targetIp.length > 0 ? META_READ_TIMEOUT_MS : READ_TIMEOUT_MS,
         usingCache: false,
         // 出口 IP 必须经由隧道查询，否则拿到的是本机物理出口（或直接失败）
         usingProxy: PublicIpService.proxyOption(proxyPort)
@@ -293,16 +357,17 @@ export class PublicIpService {
         return result;
       }
       result.info.ip = ip;
-      result.info.country = typeof json['country'] === 'string' ? json['country'] as string : '';
-      result.info.countryCode = typeof json['countryCode'] === 'string' ? json['countryCode'] as string : '';
-      result.info.city = typeof json['city'] === 'string' ? json['city'] as string : '';
-      result.info.isp = typeof json['isp'] === 'string' ? json['isp'] as string : '';
+      result.info.country = PublicIpService.field(json, 'country');
+      result.info.countryCode = PublicIpService.field(json, 'countryCode').toUpperCase();
+      result.info.city = PublicIpService.field(json, 'city');
+      result.info.isp = PublicIpService.field(json, 'isp');
       // 数据页「出口 IP」卡片需要 ASN 与时区（对齐 ClashPlus _IpInfoContent 的四行信息）
-      result.info.asn = typeof json['as'] === 'string' ? json['as'] as string : '';
-      result.info.timezone = typeof json['timezone'] === 'string' ? json['timezone'] as string : '';
+      result.info.asn = PublicIpService.field(json, 'as');
+      result.info.timezone = PublicIpService.field(json, 'timezone');
       result.info.queryTime = Date.now();
       result.outcome = IpQueryOutcome.OK;
-      PublicIpService.log(trigger, result, '');
+      PublicIpService.log(trigger, result,
+        PublicIpService.hasFullMetadata(result.info) ? 'metadata=full' : 'metadata=incomplete');
       return result;
     } catch (e) {
       result.elapsedMs = Date.now() - t0;
@@ -426,7 +491,8 @@ export class PublicIpService {
     return out.join(':');
   }
 
-  private static sameIpv6(a: string, b: string): boolean {
+  private static sameIp(a: string, b: string): boolean {
+    if (!a.includes(':')) { return a.length > 0 && a === b; }
     const na = PublicIpService.normalizeIpv6(a);
     return na.length > 0 && na === PublicIpService.normalizeIpv6(b);
   }

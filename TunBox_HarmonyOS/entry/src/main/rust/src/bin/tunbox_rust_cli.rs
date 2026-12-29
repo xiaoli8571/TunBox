@@ -17,7 +17,6 @@ use tunbox_core_napi::clash_config_generator::{
     self, GenerateRequestDto, ProxyGroupDto, ProxyNodeDto, SubDnsUpstreamDto,
 };
 use tunbox_core_napi::http_body_codec;
-use tunbox_core_napi::smart_selector::{self, NodeCandidate, SelectorOptions};
 use tunbox_core_napi::sub_converter;
 use tunbox_core_napi::uri_node_parser;
 use tunbox_core_napi::yaml_merger::{self, MergedProxy, YamlError};
@@ -74,11 +73,9 @@ fn dispatch(req: Request) -> Result<Value, String> {
         }
 
         // ── Phase 2: BodyDispatch ──
-        "bodyDispatchClassify" => {
-            let res = body_dispatch::classify(arg_str(a, 0));
-            let s = serde_json::to_string(&res).map_err(|e| e.to_string())?;
-            Ok(Value::String(s))
-        }
+        "bodyDispatchClassify" => Ok(Value::String(body_dispatch::classify_json(
+            arg_str(a, 0), a.get(1).and_then(Value::as_bool).unwrap_or(false),
+        ))),
 
         // ── Phase 2: UriNodeParser ──
         "uriParse" => {
@@ -92,83 +89,6 @@ fn dispatch(req: Request) -> Result<Value, String> {
         "uriSplitPortHopping" => {
             let (p1, p2) = uri_node_parser::split_port_hopping(arg_str(a, 0));
             let s = serde_json::to_string(&[p1, p2]).map_err(|e| e.to_string())?;
-            Ok(Value::String(s))
-        }
-
-        // ── Phase 2: SmartSelector ──
-        "smartScoreOf" => {
-            let cand: NodeCandidate = serde_json::from_str(arg_str(a, 0)).unwrap_or_default();
-            let now_ms = arg_f64(a, 1);
-            let opts: Option<SelectorOptions> = {
-                let s = arg_str(a, 2);
-                if s.is_empty() { None } else { serde_json::from_str(s).ok() }
-            };
-            Ok(json!(smart_selector::score_of(&cand, now_ms, opts.as_ref())))
-        }
-        "smartRankNodes" => {
-            let list: Vec<NodeCandidate> = serde_json::from_str(arg_str(a, 0)).unwrap_or_default();
-            let now_ms = arg_f64(a, 1);
-            let opts: Option<SelectorOptions> = {
-                let s = arg_str(a, 2);
-                if s.is_empty() { None } else { serde_json::from_str(s).ok() }
-            };
-            let ranked = smart_selector::rank_nodes(&list, now_ms, opts.as_ref());
-            let s = serde_json::to_string(&ranked).map_err(|e| e.to_string())?;
-            Ok(Value::String(s))
-        }
-        "smartNextBestNode" => {
-            let cur_s = arg_str(a, 0);
-            let cur: Option<NodeCandidate> = if cur_s.is_empty() || cur_s == "null" {
-                None
-            } else {
-                serde_json::from_str(cur_s).ok()
-            };
-            let list: Vec<NodeCandidate> = serde_json::from_str(arg_str(a, 1)).unwrap_or_default();
-            let now_ms = arg_f64(a, 2);
-            let opts: Option<SelectorOptions> = {
-                let s = arg_str(a, 3);
-                if s.is_empty() { None } else { serde_json::from_str(s).ok() }
-            };
-            let next = smart_selector::next_best_node(cur.as_ref(), &list, now_ms, opts.as_ref());
-            let s = serde_json::to_string(&next).map_err(|e| e.to_string())?;
-            Ok(Value::String(s))
-        }
-        "smartFailoverAllowed" => {
-            let cur_s = arg_str(a, 0);
-            let cur: Option<NodeCandidate> = if cur_s.is_empty() || cur_s == "null" {
-                None
-            } else {
-                serde_json::from_str(cur_s).ok()
-            };
-            let consec = arg_f64(a, 1);
-            let now_ms = arg_f64(a, 2);
-            let opts: Option<SelectorOptions> = {
-                let s = arg_str(a, 3);
-                if s.is_empty() { None } else { serde_json::from_str(s).ok() }
-            };
-            Ok(Value::Bool(smart_selector::failover_allowed(
-                cur.as_ref(),
-                consec,
-                now_ms,
-                opts.as_ref(),
-            )))
-        }
-        "smartMarkSuccess" => {
-            let cand: NodeCandidate = serde_json::from_str(arg_str(a, 0)).unwrap_or_default();
-            let now_ms = arg_f64(a, 1);
-            let out = smart_selector::mark_success(&cand, now_ms);
-            let s = serde_json::to_string(&out).map_err(|e| e.to_string())?;
-            Ok(Value::String(s))
-        }
-        "smartMarkFailure" => {
-            let cand: NodeCandidate = serde_json::from_str(arg_str(a, 0)).unwrap_or_default();
-            let now_ms = arg_f64(a, 1);
-            let opts: Option<SelectorOptions> = {
-                let s = arg_str(a, 2);
-                if s.is_empty() { None } else { serde_json::from_str(s).ok() }
-            };
-            let out = smart_selector::mark_failure(&cand, now_ms, opts.as_ref());
-            let s = serde_json::to_string(&out).map_err(|e| e.to_string())?;
             Ok(Value::String(s))
         }
 
@@ -265,6 +185,9 @@ fn dispatch(req: Request) -> Result<Value, String> {
         }
 
         // ── Phase 3: SubConverter ──
+        "decodeYaml" => Ok(Value::String(tunbox_core_napi::profile_compat::decode_yaml(arg_str(a, 0)))),
+        "validateRuntime" => Ok(Value::String(tunbox_core_napi::profile_compat::prepare_profile(arg_str(a,0), true))),
+        "profileWithOverrides" => Ok(Value::String(tunbox_core_napi::profile_compat::get_profile_with_overrides(arg_str(a,0),arg_str(a,1)))),
         "subConvert" => {
             let out = sub_converter::convert(arg_str(a, 0));
             let s = serde_json::to_string(&out).map_err(|e| e.to_string())?;

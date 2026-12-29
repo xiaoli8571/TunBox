@@ -9,7 +9,7 @@
 //! - IPv6 dual-stack is gated solely by `ipv6_enabled` (`ipv6: true/false`, `dns.ipv6: true/false`,
 //!   and `fake-ip-range6: fdfe:dcba:9876::/64` emitted iff `ipv6_enabled == true`).
 //! - `external-controller` binds strictly to `127.0.0.1:<api_port>`.
-//! - TUN uses `stack: mips`, `mtu: 1360`, `congestion-controller: bbr3`, `udp-timeout: 300`,
+//! - TUN uses Concord’s native userspace stack with a platform-owned interface,
 //!   `auto-route: false`, `auto-detect-interface: false`.
 //! - `unified-delay: true`, `tcp-concurrent: true`, `keep-alive-idle: 30`,
 //!   `keep-alive-interval: 15`, `find-process-mode: "off"`.
@@ -1162,14 +1162,11 @@ pub fn generate(req: &GenerateRequestDto) -> GenerateResponseDto {
         "  enable: {}",
         if req.tun_enabled { "true" } else { "false" }
     ));
-    lines.push("  stack: mips".to_string());
     lines.push("  dns-hijack:".to_string());
     lines.push("    - any:53".to_string());
     lines.push("  auto-route: false".to_string());
     lines.push("  auto-detect-interface: false".to_string());
     lines.push(format!("  mtu: {}", BASE_MTU));
-    lines.push("  congestion-controller: bbr3".to_string());
-    lines.push("  udp-timeout: 300".to_string());
     lines.push(String::new());
 
     // hosts: fixed DoH pre-resolution, suppressed when covered by subscription private DoH policies.
@@ -4313,10 +4310,7 @@ mod tests {
         assert!(resp.yaml.contains("ipv6: true\n"));
         assert!(resp.yaml.contains("  ipv6: true\n"));
         assert!(resp.yaml.contains("  fake-ip-range6: fdfe:dcba:9876::/64\n"));
-        assert!(resp.yaml.contains("  stack: mips\n"));
         assert!(resp.yaml.contains("  mtu: 1360\n"));
-        assert!(resp.yaml.contains("  congestion-controller: bbr3\n"));
-        assert!(resp.yaml.contains("  udp-timeout: 300\n"));
         assert!(resp.yaml.contains("  proxy-server-nameserver-policy:\n"));
         // node1.airport.example.com must NOT be pinned in hosts: because covered by private DoH policy
         assert!(!resp.yaml.contains("\"node1.airport.example.com\": \"1.2.3.4\""));

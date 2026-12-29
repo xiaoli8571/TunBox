@@ -108,6 +108,9 @@ export class UiGuardian {
   private static watchdogTimer: number = -1;
   private static watchdogContext: Context | null = null;
   private static sessionCheck: (() => Promise<boolean>) | null = null;
+  // 主窗口和快捷窗口可能共存。另一个窗口只在原宿主销毁后才可接续任务。
+  private static standbyContext: Context | null = null;
+  private static standbyCheck: (() => Promise<boolean>) | null = null;
   private static watchdogBusy: boolean = false;
   private static watchdogCheckId: number = 0;
   private static watchdogAttempts: number = 0;
@@ -368,8 +371,12 @@ export class UiGuardian {
   /** A process-local check, not an OS wakeup or a promise to restart a killed process. */
   static watchSession(context: Context, sessionCheck: () => Promise<boolean>): void {
     if (UiGuardian.autoEngageSuppressed) { return; }
-    if (UiGuardian.taskOwner !== null && UiGuardian.taskOwner !== context) { return; }
-    if (UiGuardian.watchdogContext !== null && UiGuardian.watchdogContext !== context) { return; }
+    const owner = UiGuardian.taskOwner ?? UiGuardian.watchdogContext;
+    if (owner !== null && owner !== context) {
+      UiGuardian.standbyContext = context;
+      UiGuardian.standbyCheck = sessionCheck;
+      return;
+    }
     UiGuardian.watchdogContext = context;
     UiGuardian.sessionCheck = sessionCheck;
     if (UiGuardian.watchdogTimer >= 0) { return; }
@@ -384,6 +391,19 @@ export class UiGuardian {
     return UiGuardian.watchdogTimer >= 0;
   }
 
+  /** 前后台交接时核对系统任务。复用周期检查的暂停、退避和取消规则。 */
+  static async reconcileSession(context: Context, check: () => Promise<boolean>): Promise<void> {
+    if (UiGuardian.autoEngageSuppressed || UiGuardian.engaging || UiGuardian.watchdogBusy) { return; }
+    const generation = UiGuardian.generation;
+    if (!await check() || generation !== UiGuardian.generation || UiGuardian.autoEngageSuppressed) { return; }
+    UiGuardian.watchSession(context, check);
+    if (UiGuardian.hasTask() || UiGuardian.missingSince > 0) {
+      await UiGuardian.checkBackgroundTask();
+    } else {
+      await UiGuardian.engage(context, check);
+    }
+  }
+
   private static stopWatchdog(): void {
     UiGuardian.watchdogCheckId++;
     UiGuardian.watchdogBusy = false;
@@ -391,6 +411,8 @@ export class UiGuardian {
     UiGuardian.watchdogTimer = -1;
     UiGuardian.watchdogContext = null;
     UiGuardian.sessionCheck = null;
+    UiGuardian.standbyContext = null;
+    UiGuardian.standbyCheck = null;
   }
 
   private static async checkBackgroundTask(): Promise<void> {
@@ -576,8 +598,37 @@ export class UiGuardian {
     AppLogger.info(TAG, `guardian resumed: type=${UiGuardian.currentKind} (accounting restored)`);
   }
 
-  /** 宿主销毁只撤销自己的守护，不能影响另一个 UIAbility 持有的任务。 */
+  /** 两个窗口共享一项任务。销毁时只允许仍有效的正常登记交接，暂停和退避期间不重挂。 */
+  static async onHostDestroyed(context: Context): Promise<void> {
+    if (UiGuardian.standbyContext === context) {
+      UiGuardian.standbyContext = null;
+      UiGuardian.standbyCheck = null;
+      return;
+    }
+    if ((UiGuardian.taskOwner ?? UiGuardian.watchdogContext) !== context) { return; }
+    const next = UiGuardian.standbyContext;
+    const check = UiGuardian.standbyCheck;
+    const transfer = UiGuardian.registered && !UiGuardian.suspended && !UiGuardian.autoEngageSuppressed
+      && UiGuardian.missingSince === 0 && UiGuardian.backoffElapsed();
+    const stopped = UiGuardian.release();
+    if (!transfer || next === null || check === null) { await stopped; return; }
+    // release 同步作废旧代次。先记下新宿主，等系统注销返回后再核验，便于期间取消。
+    const generation = UiGuardian.generation;
+    UiGuardian.watchSession(next, check);
+    await stopped;
+    if (generation !== UiGuardian.generation) { return; }
+    const active = await check();
+    if (generation !== UiGuardian.generation || UiGuardian.autoEngageSuppressed) { return; }
+    if (active) { await UiGuardian.engage(next, check); }
+    else if (!UiGuardian.hasTask() && !UiGuardian.engaging) { UiGuardian.stopWatchdog(); }
+  }
+
+  /** 取消准备或主动结束时只撤销自己的守护，不能影响另一个 UIAbility 持有的任务。 */
   static async releaseIfOwned(context: Context): Promise<void> {
+    if (UiGuardian.standbyContext === context) {
+      UiGuardian.standbyContext = null;
+      UiGuardian.standbyCheck = null;
+    }
     if ((UiGuardian.taskOwner ?? UiGuardian.watchdogContext) === context) {
       await UiGuardian.release();
     }

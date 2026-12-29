@@ -1,0 +1,10 @@
+# Real hosts the MITM and module sources may name: `<path> <host> # why`.
+# A host passes with its subdomains, in that path only.
+crates/config/src/mitm/module/rule.rs apple.com # Surge's built-in SYSTEM rule set, which modules name.
+crates/config/src/mitm/module/rule.rs apple.cn # Surge's built-in SYSTEM rule set, which modules name.
+crates/config/src/mitm/module/rule.rs push-apple.com.akadns.net # Surge's built-in SYSTEM rule set, which modules name.
+crates/config/src/mitm/module/requirement.rs manual.nssurge.com # The specification the requirement parser follows.
+.agents/reference-choices/tunables/mitm.md manual.nssurge.com # The Surge manual, cited as the basis of MITM values.
+.agents/reference-choices/tunables/mitm.md nsloonbid.pages.dev # Loon's script API manual, cited for the unit of a script's timeout.
+.agents/reference-choices/tunables/mitm.md support.apple.com # Apple's certificate lifetime limits, cited for the CA and leaf validity.
+.agents/reference-choices/tunables/mitm.md fetch.spec.whatwg.org # The Fetch standard, cited as the basis of a MITM value.

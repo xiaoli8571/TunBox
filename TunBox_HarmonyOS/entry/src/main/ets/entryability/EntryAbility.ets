@@ -71,6 +71,22 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  private removeRetiredAdBlockFiles(): void {
+    // Only the former in-app CA and trust marker; system trust is user-managed.
+    const paths: string[] = [
+      `${this.context.cacheDir}/.concord-mitm-ca-trust`,
+      '/data/storage/el2/base/haps/entry/mitm/ca.key',
+      '/data/storage/el2/base/haps/entry/mitm/ca.crt'
+    ];
+    for (const path of paths) {
+      try {
+        fs.unlinkSync(path);
+      } catch (_e) {
+        // The old feature usually never created these files.
+      }
+    }
+  }
+
   private scheduleAfterLaunch(delayMs: number, fn: () => void): void {
     const id = setTimeout((): void => {
       const idx = this.deferredInitTimers.indexOf(id);
@@ -119,6 +135,7 @@ export default class EntryAbility extends UIAbility {
     GeoDataInstaller.ensureDeferred(this.context, 1800);
     this.scheduleAfterLaunch(2400, (): void => {
       this.sweepLegacyGoCache();
+      this.removeRetiredAdBlockFiles();
       SubscriptionUpdateScheduler.instance().onAppStart(this.context);
     });
     // Entry 冷启动不再预热测速核；保留既有按需入口和订阅变更处理，避免与首屏争抢资源。
@@ -147,6 +164,8 @@ export default class EntryAbility extends UIAbility {
   onForeground(): void {
     // 界面组件据此停/启前台专用的周期刷新（启动按钮动画、数据页 1s 刷新）
     const wasBackground = AppStorage.get<boolean>('tb_app_foreground') === false;
+    // 先标记核验，避免界面收到前台事件时用旧连接状态补画一帧。
+    if (this.hasBeenBackground) { this.scheduleSelfHeal('foreground'); }
     AppStorage.setOrCreate('tb_app_foreground', true);
     this.applyMotionFloorByScreenSize();
     const win = AppStorage.get<window.Window>('main_window');
@@ -172,7 +191,6 @@ export default class EntryAbility extends UIAbility {
     // 订阅自动刷新的前台兜底（双轨触发之二，5 分钟节流）：
     // WorkScheduler 实际触发时机受系统调度影响，回前台立刻补一次过期检查。
     SubscriptionUpdateScheduler.instance().onForeground(this.context);
-    this.scheduleSelfHeal('foreground');
   }
 
   /**
@@ -187,6 +205,21 @@ export default class EntryAbility extends UIAbility {
     this.applyMotionFloorByScreenSize();
     ThemeService.onSystemColorModeChanged(newConfig.colorMode).catch((e: Object): void => {
       AppLogger.warn(TAG, `theme system bar sync failed: ${AppLogger.errText(e)}`);
+    });
+  }
+
+  /** Defer UI tree release until after the system memory callback returns. */
+  onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    if (level !== AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW
+      && level !== AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL
+      && level !== AbilityConstant.MemoryLevel.MEMORY_LEVEL_UI_HIDDEN
+      && level !== AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW
+      && level !== AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL) {
+      return;
+    }
+    this.scheduleAfterLaunch(0, (): void => {
+      const pressureSeq = (AppStorage.get<number>('tb_ui_memory_pressure_seq') ?? 0) + 1;
+      AppStorage.setOrCreate('tb_ui_memory_pressure_seq', pressureSeq);
     });
   }
 
@@ -228,6 +261,9 @@ export default class EntryAbility extends UIAbility {
       .restoreKilledSession(this.context)
       .then((reason: string): string => {
         AppLogger.info(TAG, `self-heal(${trigger}): ${reason}`);
+        this.reengageGuardian().catch((e: Error): void => {
+          AppLogger.warn(TAG, `session guardian check failed: ${e.message}`);
+        });
         return reason;
       })
       .catch((e: Error): string => {
@@ -242,18 +278,13 @@ export default class EntryAbility extends UIAbility {
     this.healTask = task;
   }
 
-  /** 仅在"权威状态确实已连接"时补驻留凭证，避免断开后残留空耗电。 */
+  /** 系统可能已暂停或取消了本地仍标为 registered 的任务。 */
   private async reengageGuardian(): Promise<void> {
-    if (UiGuardian.isRegistered()) {
-      return;
-    }
-    const authority = await ConnectionOrchestrator.instance().authorityState();
-    if (authority.connected) {
-      await UiGuardian.engage(this.context, async (): Promise<boolean> => {
-        const current = await ConnectionOrchestrator.instance().authorityState();
-        return (current.connected || current.recovering) && current.desiredConnected;
-      });
-    }
+    if (this.destroyed) { return; }
+    const orchestrator = ConnectionOrchestrator.instance();
+    await UiGuardian.reconcileSession(this.context, async (): Promise<boolean> => {
+      return await orchestrator.shouldKeepSessionGuard() && !this.destroyed;
+    });
   }
 
   /**
@@ -487,6 +518,9 @@ export default class EntryAbility extends UIAbility {
 
   onDestroy(): void {
     this.destroyed = true;
+    UiGuardian.onHostDestroyed(this.context).catch((e: Error): void => {
+      AppLogger.warn(TAG, `guardian owner cleanup failed: ${e.message}`);
+    });
     for (const id of this.deferredInitTimers) {
       clearTimeout(id);
     }

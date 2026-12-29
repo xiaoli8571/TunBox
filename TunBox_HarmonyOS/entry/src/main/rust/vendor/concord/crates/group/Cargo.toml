@@ -1,0 +1,44 @@
+[package]
+name = "concord-group"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Proxy groups, providers and health checks for Concord"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+concord-common = { workspace = true, features = ["io"] }
+concord-config = { workspace = true }
+concord-download = { workspace = true }
+concord-platform = { workspace = true }
+concord-proxy = { workspace = true }
+concord-tls = { workspace = true }
+tokio = { workspace = true, features = ["time", "io-util", "macros", "rt", "sync"] }
+tokio-util = { workspace = true }
+futures-util = { workspace = true }
+async-trait = { workspace = true }
+arc-swap = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+indexmap = { workspace = true }
+md-5 = { workspace = true }
+sha2 = { workspace = true }
+serde_json = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+concord-test-support = { workspace = true }
+idna = { workspace = true }
+psl = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

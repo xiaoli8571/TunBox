@@ -11,7 +11,8 @@ import { LatencyTestUrl } from '../latency/LatencyTestUrl';
  *   → VpnExtensionAbility：create() 得到 TUN fd → coreBridge.attachTun + startCore
  *   → 本编排器轮询 Clash API 就绪 → selectNode → CONNECTED
  */
-import { vpnExtension, webSocket } from '@kit.NetworkKit';
+import { appManager } from '@kit.AbilityKit';
+import { connection, vpnExtension, webSocket } from '@kit.NetworkKit';
 import { isNonRetryableStartupError, CORE_READY_WAIT_MS } from './VpnRecoveryPolicy';
 import { GeoAssetManager, GeoAssetStatus, AssetMirror, AssetDownloadFn } from './GeoAssetManager';
 import lazy { GeoDataInstaller } from './GeoDataInstaller';
@@ -61,9 +62,6 @@ import {
 } from './LinkHealthChecker';
 import { OrchestratorHealthProbes, OrchestratorHealthView } from './OrchestratorHealthProbes';
 import { NodeSortSnapshot, NodeLatencyRecord } from './NodeSortPersistence';
-import {
-  NodeCandidate, SelectorOptions, nextBestNode, failoverAllowed, LATENCY_UNTESTED, LATENCY_FAILED
-} from './SmartSelector';
 import { AppSettings, AutoSelectModes } from '../models/AppSettings';
 import { AppRoutingPolicy, AppRoutingRuntime } from './AppRoutingPolicy';
 import { ProxyNode } from '../models/ProxyNode';
@@ -111,6 +109,7 @@ export enum NodeSwitchOutcome {
   DEFERRED = 'deferred'
 }
 
+const LATENCY_UNTESTED: number = -2;
 const TAG = 'ConnectionOrchestrator';
 const MIXED_PORT = 7890;
 const API_PORT = 9090;
@@ -155,14 +154,15 @@ const HEARTBEAT_TMP_FILE = 'vpn_heartbeat.txt.tmp';
  * coreAlive 字段表达。两个维度混成一个信号，正是假判死的源头。
  */
 const HEARTBEAT_STALE_MS = 15000;
+const LEASE_REFRESH_MS = 5000; // 与扩展写心跳的周期一致
 /**
  * 连续多少次「非存活」观测才升级为内核死亡并触发自愈。
  *
  * 观测分两档：
- *  - STALE / UNKNOWN 都必须先复探真实 controller，再跨至少 6s 连续确认 3 次。
+ *  - STALE / UNKNOWN 都必须先复探真实 controller，再跨至少 9s 连续确认 4 次。
  *    锁屏可能暂停 ArkTS 的租约定时器，而原生代理仍在转发；旧心跳不是死亡证明。
  */
-const CORE_DEATH_CONFIRMATIONS = 3;
+const CORE_DEATH_CONFIRMATIONS = 4;
 const CORE_LIVENESS_POLL_MS = 3000;
 const CORE_DEATH_CONFIRM_MS = (CORE_DEATH_CONFIRMATIONS - 1) * CORE_LIVENESS_POLL_MS;
 /**
@@ -516,19 +516,15 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private coreDeathStrikes: number = 0;
   private coreDeathFirstAt: number = 0;
   private coreDeathLastAt: number = 0;
-  /**
-   * 「心跳新鲜但内核已死」（终态黑洞）观测票（2026-10-24 P1 修复，独立于上面的
-   * 心跳死亡三票）：扩展侧恢复预算（3 热恢复 + 2 重建）耗尽后 scheduleCoreRecovery/
-   * scheduleTunnelRebuild 静默 no-op，TUN 因 Kill Switch 保留、租约定时器照刷 ——
-   * UI 停在 CONNECTED、流量黑洞、健康自检永不触发（它只由心跳丢失唤醒）。
-   * 凭 vpn_status.json 的 coreAlive=false + 本地 API 探针确认后，走既有 handleCoreLoss
-   * 自愈（disconnect+connect），把黑洞变成可恢复。
-   */
-  private coreDownStrikes: number = 0;
-  private coreDownFirstAt: number = 0;
-  private coreDownLastAt: number = 0;
+  private sawVpnProcess: boolean = false;
+  private sawVpnBearer: boolean = false;
+  private vpnBearerMissing: boolean = false;
+  private bearerMissingSince: number = 0;
+  private runtimeProbeId: number = 0;
   private monitorGeneration: number = 0;
   private livenessPollRunning: boolean = false;
+  /** 前台核验期间保留会话，界面暂不显示已连接。 */
+  private connectionVerificationPending: boolean = false;
   /** 仅观察扩展的原地恢复时继续探活。主进程接手重连后由 ReconnectManager 驱动。 */
   private observingExtensionRecovery: boolean = false;
   /** 冷启动时扩展可能尚未写好配置，待其完成后再接管认证端口。 */
@@ -536,13 +532,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private trafficConsecutiveFailures: number = 0;
   private verifiedTrafficFailures: number = 0;
   private inRepairConnect: boolean = false;
-
-  // ── 第二阶段：连续失败 → 自动切换节点 ──────────────────────────────
-  private failoverRunning: boolean = false;
-  private lastFailoverAt: number = 0;
-  private lastFailoverFrom: string = '';
-  private lastFailoverTo: string = '';
-  private autoSwitchReasonText: string = '';
 
   listeners: (() => void)[] = [];
   addListener(listener: () => void): void {
@@ -613,6 +602,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
   requestDisconnect(preserveRestart: boolean = false): void {
     this.automaticRecoveryActive = false;
+    this.connectionVerificationPending = false;
     if (!preserveRestart) {
       this.restartRevision++;
       this.restarting = false;
@@ -649,6 +639,11 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return next.sessionGeneration;
   }
 
+  private hasActiveIntent(snap: ConnectionSnapshot): boolean {
+    if (snap.phase !== 'connecting' && snap.phase !== 'connected' && snap.phase !== 'recovering') { return false; }
+    return snap.desiredConnected;
+  }
+
   /** 仅当持久化用户意图和会话代次仍属于本次连接时，异步结果才允许提交。 */
   private async isCurrentSession(generation: number, requireConnectedIntent: boolean = true): Promise<boolean> {
     try {
@@ -656,7 +651,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       if (snap.sessionGeneration !== generation) {
         return false;
       }
-      return !requireConnectedIntent || snap.desiredConnected;
+      return !requireConnectedIntent || this.hasActiveIntent(snap);
     } catch (e) {
       return false;
     }
@@ -719,46 +714,69 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     if (this.restoreTask !== null) { return this.restoreTask; }
     const task = this.restoreKilledSessionExclusive(context);
     this.restoreTask = task;
+    if (this.state === ConnState.CONNECTED && !this.disconnectRequested) {
+      this.setConnectionVerificationPending(true);
+    }
     try { return await task; } finally {
-      if (this.restoreTask === task) { this.restoreTask = null; }
+      if (this.restoreTask === task) {
+        this.restoreTask = null;
+        this.setConnectionVerificationPending(false);
+      }
     }
   }
 
   private async restoreKilledSessionExclusive(context: Context): Promise<string> {
     const seq = this.connectSeq;
+    const generation = this.monitorGeneration;
     try {
       await SettingsService.init(context);
+      if (seq !== this.connectSeq || generation !== this.monitorGeneration) { return 'session-changed'; }
       this.init(context);
       const snap = await SettingsService.loadSnapshot();
+      if (seq !== this.connectSeq || generation !== this.monitorGeneration) { return 'session-changed'; }
       if (!snap.desiredConnected) {
         if (this.state === ConnState.CONNECTED || this.state === ConnState.RECOVERING) {
           const view = this.extensionStatus();
           this.reconcileExternalStop('restore-no-intent',
-            view.ok && view.phase === 'failed' ? view.detail : '');
+            view.ok && view.phase === 'failed' ? view.detail : '', snap);
         }
         return 'no-intent';
       }
-      if (snap.phase !== 'connecting' && snap.phase !== 'connected' && snap.phase !== 'recovering') {
+      if (!this.hasActiveIntent(snap)) {
         if (this.state === ConnState.CONNECTED || this.state === ConnState.RECOVERING) {
           const view = this.extensionStatus();
           this.reconcileExternalStop(`restore-phase-${snap.phase}`,
-            view.ok && view.phase === 'failed' ? view.detail : '');
+            view.ok && view.phase === 'failed' ? view.detail : '', snap);
         }
         AppLogger.info(TAG, `restore skipped: snapshot phase=${snap.phase}`);
         return `phase-${snap.phase}`;
       }
       if (seq !== this.connectSeq || this.disconnectRequested) { return 'session-changed'; }
-      if (this.state === ConnState.CONNECTING || this.state === ConnState.RECOVERING
+      if (this.state === ConnState.CONNECTING || (this.state === ConnState.RECOVERING && !this.observingExtensionRecovery)
         || this.state === ConnState.DISCONNECTING) {
         return 'operation-in-flight';
       }
-      const authority = await this.authorityState();
-      const controllerReady = (authority.connected || authority.recovering)
-        && await this.restoreTunnelController(snap, !authority.recovering, !authority.recovering);
-      if (authority.recovering || controllerReady) {
+      // 已经接管的会话复用现有认证端点，避免重新解析整份配置或重复安装代理路由。
+      if (this.monitoringRuntime() && this.monitorTimer >= 0 && this.sessionGeneration === snap.sessionGeneration) {
+        await this.verifyMonitoredRuntime(generation, seq, true);
+        if (seq !== this.connectSeq || generation !== this.monitorGeneration) { return 'session-changed'; }
+        if (this.state === ConnState.CONNECTED) { return 'already-connected'; }
+        if (!this.observingExtensionRecovery) { return 'recovery-scheduled'; }
+        return this.extensionRecoveryInProgress(this.extensionStatus()) ? 'extension-recovering' : 'runtime-unconfirmed';
+      }
+      const view = this.extensionStatus();
+      const fresh = await this.probeLivenessAsync() === LivenessVerdict.ALIVE;
+      const running = await this.vpnExtensionProcessRunning();
+      if (seq !== this.connectSeq || generation !== this.monitorGeneration || this.disconnectRequested) {
+        return 'session-changed';
+      }
+      const extensionRecovering = fresh && running !== false && this.extensionRecoveryInProgress(view);
+      const controllerReady = (extensionRecovering || !this.extensionUnavailable(view))
+        && await this.restoreTunnelController(snap, !extensionRecovering, !extensionRecovering);
+      if (extensionRecovering || controllerReady) {
         // UI 进程重建只接管仍在运行的会话，不调用 connect()，不刷新 startedAt。
-        if (seq !== this.connectSeq || this.disconnectRequested
-          || !await this.isCurrentSession(snap.sessionGeneration)) {
+        if (!await this.isCurrentSession(snap.sessionGeneration) || seq !== this.connectSeq
+          || this.disconnectRequested || generation !== this.monitorGeneration) {
           return 'session-changed';
         }
         const changedSession = this.sessionGeneration !== snap.sessionGeneration;
@@ -768,33 +786,41 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         this.lastNodeName = snap.nodeName;
         this.lastSubs = SubscriptionService.instance();
         this.lastNode = this.lastSubs.nodes.find((node: ProxyNode): boolean => node.name === snap.nodeName) ?? null;
-        TaskProgressUpdater.setSessionStartedAt(this.startedAt);
+        TaskProgressUpdater.setSessionStartedAt(extensionRecovering ? 0 : this.startedAt);
         if (this.state === ConnState.DISCONNECTED || this.state === ConnState.ERROR) {
           this.setState(ConnState.RECOVERING);
         }
         if (changedSession || this.monitorTimer < 0) { this.startMonitors(); }
         this.pendingControllerSnapshot = controllerReady ? null : snap;
-        this.observingExtensionRecovery = authority.recovering;
-        this.setState(authority.recovering ? ConnState.RECOVERING : ConnState.CONNECTED);
+        this.observingExtensionRecovery = extensionRecovering;
+        this.setState(extensionRecovering ? ConnState.RECOVERING : ConnState.CONNECTED);
         this.notify();
-        return authority.recovering ? 'extension-recovering' : 'already-connected';
+        return extensionRecovering ? 'extension-recovering' : 'already-connected';
       }
       if (seq !== this.connectSeq || this.disconnectRequested
         || !await this.isCurrentSession(snap.sessionGeneration)) { return 'session-changed'; }
-      // 已有监控必须先完成间隔确认，避免唤醒后瞬时探测失败就拆正常隧道。
-      if (this.state === ConnState.CONNECTED && this.monitorTimer >= 0) { return 'runtime-unconfirmed'; }
+      if (generation !== this.monitorGeneration || seq !== this.connectSeq || this.disconnectRequested) {
+        return 'session-changed';
+      }
       const subs = SubscriptionService.instance();
       await subs.init(context);
+      if (generation !== this.monitorGeneration || seq !== this.connectSeq || this.disconnectRequested) {
+        return 'session-changed';
+      }
       await this.restoreTunnelController(snap, false, false);
-      if (seq !== this.connectSeq || this.disconnectRequested
-        || !await this.isCurrentSession(snap.sessionGeneration)) { return 'session-changed'; }
+      if (!await this.isCurrentSession(snap.sessionGeneration) || seq !== this.connectSeq
+        || generation !== this.monitorGeneration || this.disconnectRequested) { return 'session-changed'; }
       this.lastSubs = subs;
       this.lastNodeName = snap.nodeName;
       this.lastNode = this.findNodeByName(subs, snap.nodeName);
-      if (this.lastNode === null) { return 'no-recovery-target'; }
+      if (this.lastNode === null) {
+        this.reconcileExternalStop('no-recovery-target', '找不到上次连接的节点，请重新选择');
+        return 'no-recovery-target';
+      }
       this.sessionGeneration = snap.sessionGeneration;
       this.startedAt = snap.startedAt;
       this.automaticRecoveryActive = true;
+      AppProxyRoute.clear();
       this.setState(ConnState.RECOVERING);
       this.notify();
       await this.reconnectManager().requestAsync(ReconnectReason.CORE_KILLED_BY_SYSTEM);
@@ -802,6 +828,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       return 'recovery-scheduled';
     } catch (e) {
       AppLogger.warn(TAG, `self-heal error: ${AppLogger.errText(e)}`);
+      this.markRuntimeUnconfirmed(generation, seq);
       return 'error';
     }
   }
@@ -810,11 +837,40 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     return this.disconnectRequested;
   }
 
+  isConnectionVerificationPending(): boolean {
+    return this.connectionVerificationPending;
+  }
+
+  private setConnectionVerificationPending(pending: boolean): void {
+    if (this.connectionVerificationPending === pending) { return; }
+    this.connectionVerificationPending = pending;
+    this.notify();
+  }
+
+  private markRuntimeUnconfirmed(generation: number, seq: number): void {
+    if (!this.isCurrentMonitor(generation, seq) || this.state !== ConnState.CONNECTED) { return; }
+    if (this.monitorTimer < 0) { this.reconcileExternalStop('restore-unverified'); return; }
+    this.observingExtensionRecovery = true;
+    this.setState(ConnState.RECOVERING);
+  }
+
+  /** 守护覆盖当前会话的核验、等待联网和有限重试，无需每次探活都重读控制接口。 */
+  async shouldKeepSessionGuard(): Promise<boolean> {
+    const seq = this.connectSeq;
+    if (this.disconnectRequested) { return false; }
+    const snapshot = await SettingsService.loadSnapshot();
+    return seq === this.connectSeq && !this.disconnectRequested && this.hasActiveIntent(snapshot)
+      && snapshot.sessionGeneration === this.sessionGeneration
+      && (this.state === ConnState.CONNECTED || this.state === ConnState.CONNECTING
+        || this.state === ConnState.RECOVERING);
+  }
+
   /**
    * 隧道是否存活。优先看进程内状态; 进程新起(单例状态丢失)时以扩展进程
    * 心跳文件为准 —— 供桌面快捷方式/服务卡片等无页面入口判断"已连接"。
    */
   isTunnelAlive(): boolean {
+    if (this.connectionVerificationPending || this.state === ConnState.RECOVERING || this.disconnectRequested) { return false; }
     if (this.state === ConnState.CONNECTED || this.state === ConnState.CONNECTING) {
       return true;
     }
@@ -849,14 +905,27 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
     // START_OK_FILE 仅用于启动握手，不能作为长期存活证据。
     const state = resolveAuthority(desired, await this.readHeartbeatAgeAsync(), false);
-    if (state.connected) {
+    if (desired && snapshot !== null && (this.connectionVerificationPending || this.vpnBearerMissing
+      || !this.hasActiveIntent(snapshot) || this.disconnectRequested)) {
+      state.connected = false;
+      state.coreAlive = false;
+      state.recovering = !this.disconnectRequested && (this.connectionVerificationPending || this.vpnBearerMissing)
+        && this.hasActiveIntent(snapshot);
+      state.reason = state.recovering ? 'verification-pending' : 'session-ended';
+      return state;
+    }
+    let unavailable = false;
+    if (desired) {
       const view = this.extensionStatus();
-      if (view.ok && !view.coreAlive) {
+      unavailable = this.extensionUnavailable(view);
+      if (unavailable) {
+        state.recovering = state.connected && this.extensionRecoveryInProgress(view)
+          && await this.vpnExtensionProcessRunning() !== false;
         state.coreAlive = false;
         state.connected = false;
-        state.recovering = this.extensionRecoveryInProgress(view);
         state.reason = state.recovering ? 'extension-recovering' : 'extension-unavailable';
-      } else if (this.state === ConnState.RECOVERING) {
+      } else if (state.connected && (this.state !== ConnState.CONNECTED || this.monitorTimer < 0
+        || snapshot === null || snapshot.sessionGeneration !== this.sessionGeneration)) {
         // 主进程已确认失联。即使扩展刚报启动成功，也要等本会话的认证接口恢复。
         state.coreAlive = false;
         state.connected = false;
@@ -865,15 +934,21 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
     // 租约可能只是锁屏时停更。先用该会话的私有端口 + AssetStore secret 认证探活。
     // 启动标记、旧 status 文件、无认证的端口响应都不作为此处的存活证明。
-    if (desired && !state.coreAlive && !state.recovering && snapshot !== null && !this.disconnectRequested
-      && await this.restoreTunnelController(snapshot, true)) {
+    if (desired && !state.coreAlive && !unavailable
+      && snapshot !== null && !this.disconnectRequested && await this.restoreTunnelController(snapshot, true, false)) {
       state.coreAlive = true;
       state.connected = true;
       state.reason = 'controller-alive';
     }
-    if (seq !== this.connectSeq
-      || !await this.isCurrentSession(snapshot === null ? -1 : snapshot.sessionGeneration, desired)) {
+    if (!await this.isCurrentSession(snapshot === null ? -1 : snapshot.sessionGeneration, desired)
+      || seq !== this.connectSeq || (desired && this.disconnectRequested)) {
       return resolveAuthority(false, -1, false);
+    }
+    if (desired && (this.connectionVerificationPending || this.vpnBearerMissing)) {
+      state.connected = false;
+      state.coreAlive = false;
+      state.recovering = true;
+      state.reason = 'verification-pending';
     }
     return state;
   }
@@ -1008,8 +1083,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       const probe = new ClashApiService();
       probe.setEndpoint(port, secret);
       if (verifyResponse && !await probe.healthProbe()) { return false; }
-      if (seq !== this.connectSeq || this.disconnectRequested
-        || !await this.isCurrentSession(snapshot.sessionGeneration)) {
+      if (!await this.isCurrentSession(snapshot.sessionGeneration) || seq !== this.connectSeq || this.disconnectRequested) {
         return false;
       }
       this.apiPort = port;
@@ -1019,12 +1093,12 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       if (endpoint.dnsPort > 0) { this.dnsPort = endpoint.dnsPort; }
       this.apiSecret = secret;
       this.api.setEndpoint(port, secret);
-      if (applyRoute) { await this.activateAppHttpProxy('restore'); }
-      if (seq !== this.connectSeq || this.disconnectRequested
-        || !await this.isCurrentSession(snapshot.sessionGeneration)) {
-        return false;
-      }
-      return true;
+      if (!applyRoute) { return true; }
+      const ready = await this.activateAppHttpProxy('restore');
+      const active = await this.isCurrentSession(snapshot.sessionGeneration);
+      if (seq !== this.connectSeq || this.disconnectRequested) { return false; }
+      if (!active || !ready) { AppProxyRoute.clear(); }
+      return active && ready;
     } catch (e) {
       AppLogger.warn(TAG, `runtime controller restore failed: ${AppLogger.errText(e)}`);
       return false;
@@ -1344,7 +1418,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         }
         const geo: Record<string, Object> = suppliedGeo === null || suppliedGeo === undefined
           ? {} : suppliedGeo as Record<string, Object>;
-        // App owns the cache destination; Meow owns rule detection, downloads
+        // App owns the cache destination; Concord owns rule detection, downloads
         // and reuse. Serialize it for cold start, reload, and test cores alike.
         geo['asn-path'] = `${this.context.filesDir}/GeoLite2-ASN.mmdb`;
         if (geo['mmdb-path'] === undefined || geo['mmdb-path'] === null || geo['mmdb-path'] === '') {
@@ -1354,124 +1428,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
           geo['geosite-path'] = `${this.context.cacheDir}/geosite.dat`;
         }
         config['geodata'] = geo;
-        const candidateDns = config['dns'];
-        if (candidateDns !== null && candidateDns !== undefined && typeof candidateDns === 'object'
-          && !Array.isArray(candidateDns)) {
-          const dns = candidateDns as Record<string, Object>;
-          const proxies = new Set<string>(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE', 'GLOBAL']);
-          for (const key of ['proxies', 'proxy-groups']) {
-            const declarations = config[key];
-            if (!Array.isArray(declarations)) { continue; }
-            for (const item of declarations as Object[]) {
-              if (item === null || typeof item !== 'object' || Array.isArray(item)) { continue; }
-              const name = (item as Record<string, Object>)['name'];
-              if (typeof name === 'string') { proxies.add(name); }
-            }
-          }
-          let ignored = 0;
-          const safeDecode = (rawText: string): string => {
-            try { return decodeURIComponent(rawText); } catch (_e) { return rawText; }
-          };
-          const isBenignMihomoDnsParam = (component: string): boolean => {
-            const eq = component.indexOf('=');
-            if (eq <= 0) { return false; }
-            const key = component.substring(0, eq).toLowerCase();
-            return key === 'ecs' || key === 'ecs-override' || key === 'disable-ipv4'
-              || key === 'disable-ipv6' || key === 'raw' || key === 'prefer-h3';
-          };
-          const migrate = (entry: Object): Object => {
-            if (entry === 'system' || entry === 'dhcp://system') { return 'system://'; }
-            if (typeof entry !== 'string') { return entry; }
-            if (!/^(?:https|tls|quic):[/][/]/.test(entry)) {
-              const hash = entry.indexOf('#');
-              if (hash < 0) { return entry; }
-              const tail = entry.substring(hash + 1);
-              if (tail.includes('?') || (!tail.includes('&') && !tail.includes('='))) { return entry; }
-              const parts = safeDecode(tail).split('&');
-              let proxy = '';
-              for (const component of parts) {
-                if (component.length === 0) { continue; }
-                if (!component.includes('=') && proxies.has(component) && proxy.length === 0) { proxy = component; continue; }
-                if (component === 'skip-cert-verify=true' || component === 'skip-cert-verify=false') {
-                  if (component.endsWith('true')) { ignored++; }
-                  continue;
-                }
-                if (component === 'h3=false' || component === 'h3=true' || isBenignMihomoDnsParam(component)) { continue; }
-                throw new Error('DNS 上游使用了无法安全迁移的代理标签或参数；请检查配置');
-              }
-              const base = entry.substring(0, hash);
-              return proxy.length > 0 && proxy !== 'DIRECT' ? `${base}#${proxy}` : base;
-            }
-            const hash = entry.indexOf('#');
-            if (hash < 0) { return entry; }
-            const tail = entry.substring(hash + 1);
-            // Mihomo: fragment components are a proxy name and key=value parameters.
-            // Meow: an encrypted fragment is SNI; proxy and h3 use the last query section.
-            // Do not touch already-canonical Meow SNI followed by its query section.
-            if (tail.includes('?')) { return entry; }
-            const fragment = safeDecode(tail);
-            const parts = fragment.split('&');
-            const params: string[] = [];
-            let proxy = '';
-            let h3 = '';
-            let skipVerify = false;
-            // A standalone dotted SNI is native Meow syntax. Once there are legacy
-            // '&' parameters, Mihomo interprets every bare component as a proxy tag.
-            if (parts.length === 1 && !fragment.includes('=')) {
-              if (fragment.length === 0) { return entry; }
-              const sni = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.?$/.test(fragment);
-              if (sni && !proxies.has(fragment)) { return entry; }
-              if (sni && fragment.includes('.') && proxies.has(fragment)) {
-                throw new Error('加密 DNS 片段同时是主机名和代理名，请明确使用 ?proxy=');
-              }
-            }
-            for (const component of parts) {
-              if (component.length === 0) { continue; }
-              const eq = component.indexOf('=');
-              if (eq < 0 && proxies.has(component) && proxy.length === 0) { proxy = component; continue; }
-              if (component === 'skip-cert-verify=true' || component === 'skip-cert-verify=false') {
-                skipVerify = component.endsWith('true');
-                continue;
-              }
-              if (component === 'h3=true' || component === 'h3=false') {
-                if (entry.startsWith('https://')) { h3 = component; }
-                continue;
-              }
-              if (isBenignMihomoDnsParam(component)) { continue; }
-              throw new Error('加密 DNS 使用了无法安全迁移的代理标签或参数；请使用 Meow 的 ?proxy= 或明确的 SNI');
-            }
-            const base = entry.substring(0, hash);
-            if (/[?&](?:proxy|h3)=/i.test(base)) {
-              throw new Error('加密 DNS 同时使用了原生参数和旧版片段；配置未改写');
-            }
-            // The untagged Meow DNS transport bootstraps locally and opens a protected socket.
-            // A named DIRECT adapter in a node policy instead fails the independent-bootstrap gate.
-            if (proxy.length > 0 && proxy !== 'DIRECT') { params.push('proxy=' + encodeURIComponent(proxy)); }
-            if (h3.length > 0) { params.push(h3); }
-            if (skipVerify) { ignored++; }
-            const sep = base.includes('?') ? '&' : '?';
-            return base + (params.length > 0 ? sep + params.join('&') : '');
-          };
-          for (const key of ['nameserver', 'fallback', 'default-nameserver', 'proxy-server-nameserver',
-            'direct-nameserver']) {
-            const entries = dns[key];
-            if (Array.isArray(entries)) { dns[key] = (entries as Object[]).map(migrate); }
-          }
-          for (const key of ['nameserver-policy', 'proxy-server-nameserver-policy']) {
-            const value = dns[key];
-            if (value === null || value === undefined || typeof value !== 'object' || Array.isArray(value)) { continue; }
-            const policy = value as Record<string, Object>;
-            for (const matcher of Object.keys(policy)) {
-              const entries = policy[matcher];
-              policy[matcher] = Array.isArray(entries) ? (entries as Object[]).map(migrate) : migrate(entries);
-            }
-          }
-          if (ignored > 0) {
-            AppLogger.warn(TAG, 'Meow runtime DNS: removed unsupported skip-cert-verify from '
-              + ignored + ' encrypted upstream(s); TLS certificate verification remains enabled');
-          }
-        }
-        candidate = JSON.stringify(config);
+      candidate = JSON.stringify(config);
       }
       await coreBridge.prepareProfile(candidate, true);
     } catch (e) {
@@ -2357,12 +2314,16 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       };
       host.onGiveUp = (message: string): void => {
         const generation = this.sessionGeneration;
-        this.automaticRecoveryActive = false;
-        this.setState(ConnState.DISCONNECTED);
-        this.lastError = this.lastError.length > 0 ? `自动恢复失败，已停止重试：${this.lastError}` : message;
+        const detail = this.lastError.length > 0 && this.lastError !== '代理进程无响应，正在自动恢复'
+          ? `自动恢复失败，已停止重试：${this.lastError}` : message;
+        this.reconcileExternalStop('recovery-exhausted', detail);
         this.updateSessionSnapshot(generation, true, 'failed', this.lastNodeName, 0)
+          .then((saved: boolean): void => {
+            if (saved && this.sessionGeneration === generation && this.state === ConnState.DISCONNECTED) {
+              TunBoxNotifier.cancel().catch((): void => {});
+            }
+          })
           .catch((e: Object): void => AppLogger.warn(TAG, `recovery stop snapshot failed: ${AppLogger.errText(e)}`));
-        this.notify();
       };
       manager = new ReconnectManager(host, RECONNECT_BASE_MS, RECONNECT_MAX_MS,
         RECONNECT_MAX_ATTEMPTS);
@@ -2379,39 +2340,57 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    */
   private async runReconnectAttempt(reason: string): Promise<ReconnectAttemptOutcome> {
     const seq = this.connectSeq;
+    const generation = this.monitorGeneration;
+    const current = (): boolean => seq === this.connectSeq && generation === this.monitorGeneration
+      && !this.disconnectRequested;
     const snapshot = await SettingsService.loadSnapshot();
-    if (seq !== this.connectSeq || this.disconnectRequested || !snapshot.desiredConnected
-      || snapshot.sessionGeneration !== this.sessionGeneration) { return ReconnectAttemptOutcome.SUPERSEDED; }
-    // 退避期间扩展可能已恢复。再认证一次，避免重复启动把活隧道拆掉。
-    const authority = await this.authorityState();
-    if (authority.recovering) {
-      // 排队期间扩展已经开始恢复，交还监控，避免两边同时拆建隧道。
-      if (seq !== this.connectSeq || this.disconnectRequested
-        || !await this.isCurrentSession(snapshot.sessionGeneration)) { return ReconnectAttemptOutcome.SUPERSEDED; }
+    if (!current()) { return ReconnectAttemptOutcome.SUPERSEDED; }
+    if (!this.hasActiveIntent(snapshot) || snapshot.sessionGeneration !== this.sessionGeneration) {
+      this.reconcileExternalStop('retry-session-ended', '', snapshot);
+      return ReconnectAttemptOutcome.SUPERSEDED;
+    }
+    // UI 的「正在恢复」也可能只是本次退避。只向仍在工作的扩展让出重建权。
+    const bearer = this.vpnBearerMissing ? await this.readVpnBearer() : null;
+    const fresh = await this.probeLivenessAsync() === LivenessVerdict.ALIVE;
+    const view = this.extensionStatus();
+    const rebuilding = fresh && this.extensionRecoveryInProgress(view)
+      && await this.vpnExtensionProcessRunning() !== false;
+    if (!current()) { return ReconnectAttemptOutcome.SUPERSEDED; }
+    if (bearer === true) { this.vpnBearerMissing = false; }
+    const responsive = !rebuilding && !this.extensionUnavailable(view)
+      && (!this.vpnBearerMissing || bearer === null) && await this.restoreTunnelController(snapshot, true, false);
+    if (!current()) { return ReconnectAttemptOutcome.SUPERSEDED; }
+    const observe = rebuilding || (this.vpnBearerMissing && bearer === null && responsive);
+    const ready = responsive && !observe && await this.activateAppHttpProxy('retry-adopt');
+    const latest = await SettingsService.loadSnapshot();
+    if (!current()) { return ReconnectAttemptOutcome.SUPERSEDED; }
+    if (!this.hasActiveIntent(latest) || latest.sessionGeneration !== snapshot.sessionGeneration) {
+      this.reconcileExternalStop('retry-session-changed', '', latest);
+      return ReconnectAttemptOutcome.SUPERSEDED;
+    }
+    if (observe) {
       this.automaticRecoveryActive = false;
-      this.startMonitors();
+      if (this.monitorTimer < 0) { this.startMonitors(); }
       this.observingExtensionRecovery = true;
       this.pendingControllerSnapshot = snapshot;
       this.setState(ConnState.RECOVERING);
       return ReconnectAttemptOutcome.SUPERSEDED;
     }
-    const responsive = authority.connected
-      && (authority.reason === 'controller-alive' || await this.api.healthProbe());
-    if (seq !== this.connectSeq || this.disconnectRequested
-      || !await this.isCurrentSession(snapshot.sessionGeneration)) { return ReconnectAttemptOutcome.SUPERSEDED; }
-    if (responsive) {
+    if (ready) {
       this.automaticRecoveryActive = false;
       this.lastError = '';
       TaskProgressUpdater.setSessionStartedAt(this.startedAt);
-      this.setState(ConnState.CONNECTED);
       this.startMonitors();
-      this.notify();
+      if (bearer === true) { this.sawVpnBearer = true; }
+      this.setState(ConnState.CONNECTED);
       return ReconnectAttemptOutcome.SUCCESS;
     }
+    if (this.lastNetType === NetTypes.NONE) { return ReconnectAttemptOutcome.OFFLINE; }
+    if (responsive) { AppProxyRoute.clear(); return ReconnectAttemptOutcome.FAILED; }
     const subs = this.lastSubs;
     if (subs === null || this.lastNodeName.length === 0) {
       AppLogger.warn(TAG, '[reconnect] no previous endpoint; abort');
-      return ReconnectAttemptOutcome.SUPERSEDED;
+      return ReconnectAttemptOutcome.STOPPED;
     }
     const node = this.findNodeByName(subs, this.lastNodeName);
     if (node === null) {
@@ -2437,16 +2416,19 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
   /** 始终读持久化意图，避免另一 Ability 已停止后仍凭进程内 RECOVERING 复活。 */
   private async isUserIntentConnected(): Promise<boolean> {
-    if (this.disconnectRequested) {
-      return false;
-    }
+    if (this.disconnectRequested) { return false; }
+    const seq = this.connectSeq;
+    const generation = this.monitorGeneration;
     try {
       const snap = await SettingsService.loadSnapshot();
-      return snap.desiredConnected && (snap.phase === 'connecting'
-        || snap.phase === 'connected' || snap.phase === 'recovering');
+      if (seq !== this.connectSeq || generation !== this.monitorGeneration || this.disconnectRequested) { return false; }
+      if (this.hasActiveIntent(snap) && snap.sessionGeneration === this.sessionGeneration) { return true; }
+      if (this.automaticRecoveryActive) { this.reconcileExternalStop('retry-intent-ended', '', snap); }
     } catch (e) {
-      return false;
+      if (seq === this.connectSeq && generation === this.monitorGeneration && this.automaticRecoveryActive
+        && !this.disconnectRequested) { this.reconcileExternalStop('retry-intent-unavailable', '无法读取连接状态'); }
     }
+    return false;
   }
 
   // ── 只读访问器（供第三轮 UI 读取，无副作用） ──────────────────────
@@ -2616,12 +2598,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         r.text = `已刷新 ${okCount}/${subs.subscriptions.length} 个订阅${details}`;
         return r;
       }
-      case RepairActions.RESELECT_NODE: {
-        const switched = await this.tryFailover('health-reselect');
-        r.text = switched ? '已切换到备用节点' : '未找到更优节点，保持当前节点';
-        r.usedReconnect = switched;
-        return r;
-      }
       case RepairActions.REBUILD_TUN:
       case RepairActions.RESTART_CORE:
       case RepairActions.RESTART_CLASH_API: {
@@ -2702,10 +2678,14 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     if (this.coreLossHandling || this.disconnectRequested) { return; }
     this.coreLossHandling = true;
     const seq = this.connectSeq;
+    const generation = this.monitorGeneration;
     try {
       const snapshot = await SettingsService.loadSnapshot();
-      if (seq !== this.connectSeq || this.disconnectRequested || !snapshot.desiredConnected
-        || snapshot.sessionGeneration !== this.sessionGeneration) { return; }
+      if (seq !== this.connectSeq || generation !== this.monitorGeneration || this.disconnectRequested) { return; }
+      if (!this.hasActiveIntent(snapshot) || snapshot.sessionGeneration !== this.sessionGeneration) {
+        this.reconcileExternalStop('core-loss-session-ended', '', snapshot);
+        return;
+      }
       // 监控已用心跳、认证 API 和间隔投票确认失联。直接进入统一恢复预算，
       // 无需先跑 DNS/出口等依赖已退出内核的探针，也不以健康检查开关控制自愈。
       this.automaticRecoveryActive = true;
@@ -2715,28 +2695,15 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       await this.reconnectManager().requestAsync(ReconnectReason.CORE_KILLED_BY_SYSTEM);
     } catch (e) {
       AppLogger.warn(TAG, `core loss recovery failed: ${AppLogger.errText(e)}`);
+      if (seq === this.connectSeq && generation === this.monitorGeneration && !this.disconnectRequested) {
+        this.reconcileExternalStop('core-loss-unverified', '无法确认连接状态');
+      }
     } finally {
       this.coreLossHandling = false;
     }
   }
 
   // ══════════════════════════════════════════════════════════════════
-  // 第二阶段集成点③：节点统计 + 连续失败 → 自动切换节点
-  // ══════════════════════════════════════════════════════════════════
-
-  /** 自动切换原因（最近一次，供 UI/通知展示）；空 = 从未切换 */
-  autoSwitchReason(): string {
-    return this.autoSwitchReasonText;
-  }
-
-  lastFailoverFromName(): string {
-    return this.lastFailoverFrom;
-  }
-
-  lastFailoverToName(): string {
-    return this.lastFailoverTo;
-  }
-
   private findNodeByName(subs: SubscriptionService, name: string): ProxyNode | null {
     for (const n of subs.nodes) {
       if (n.name === name) {
@@ -2814,7 +2781,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         //   ① 节点的**真实测速延迟被抹掉**；
         //   ② 冷启动恢复快照时，这条 -1 被渲染成一颗新鲜的红「超时」——
         //      用户看到的正是「刚打开软件还没测速就显示超时，测完发现节点是好的」。
-        // 失败记账走 failCount / lastOk（选点评分照旧，见 candidateFromRecord），
+        // 失败记账走 failCount / lastOk，
         // 测速结论只由测速批次写。
       }
       // 字段级写入（F2 根因修复 + ND07 写者唯一）：
@@ -2822,133 +2789,11 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // 测速结论（latency / failKind / testedAt）由测速批次写**测速分片** ——
       // 两者互不覆盖；整单 save() 会把对方刚写的结论盖回旧值（审计 F2）。
       await SettingsService.saveNodeSortStats(snap.toJsonText());
-      AppLogger.info(TAG, `[failover] node stat ${name}: ok=${ok} consecutiveFailures=${rec.failCount}`);
+      AppLogger.info(TAG, `[node-stats] node stat ${name}: ok=${ok} consecutiveFailures=${rec.failCount}`);
       return rec.failCount;
     } catch (e) {
-      AppLogger.warn(TAG, `[failover] update node stats failed: ${AppLogger.errText(e)}`);
+      AppLogger.warn(TAG, `[node-stats] update node stats failed: ${AppLogger.errText(e)}`);
       return 0;
-    }
-  }
-
-  private candidateFromRecord(name: string, snap: NodeSortSnapshot | null): NodeCandidate {
-    const rec = snap === null ? null : snap.recordFor(name);
-    if (rec === null) {
-      return NodeCandidate.make(name, LATENCY_UNTESTED);
-    }
-    // 评分用的**有效延迟**：失败记账优先（与旧实现同口径 —— 旧实现是把
-    // `rec.latency` 直接覆写成 -1，现在改成在这里派生，快照里的测速结论不再被污染）：
-    //   · 有失败记账（failCount>0 且上次失败）→ 按失败计分；
-    //   · 上次成功但没有有效测速结论 → 按未测计分；
-    //   · 其余 → 用真实测速延迟。
-    let effective: number = rec.latency;
-    if (rec.failCount > 0 && !rec.lastOk) {
-      effective = LATENCY_FAILED;
-    } else if (rec.lastOk && rec.latency < 0) {
-      effective = LATENCY_UNTESTED;
-    }
-    return NodeCandidate.fromStats(name, effective, rec.failCount, rec.lastOk, 0, 0);
-  }
-
-  private buildCandidates(subs: SubscriptionService, snap: NodeSortSnapshot | null): NodeCandidate[] {
-    const list: NodeCandidate[] = [];
-    for (const n of subs.nodes) {
-      if (ClashConfigGenerator.proxyYamlLine(n).length === 0) {
-        continue; // 仅有效节点参与评分
-      }
-      list.push(this.candidateFromRecord(n.name, snap));
-    }
-    return list;
-  }
-
-  /**
-   * 连续失败达阈值 → 按 SmartSelector 选点并切换（受 failoverEnabled /
-   * autoSelectMode=auto / 冷却 / 单航班约束）。切换后通知卡片与通知。
-   * @returns 是否成功切换到并连上新的节点
-   */
-  private async tryFailover(trigger: string): Promise<boolean> {
-    if (this.failoverRunning) {
-      AppLogger.info(TAG, `[failover] already running; skip (${trigger})`);
-      return false;
-    }
-    if (this.disconnectRequested) {
-      AppLogger.info(TAG, `[failover] user-disconnected; skip (${trigger})`);
-      return false;
-    }
-    const subs = this.lastSubs;
-    if (subs === null || subs.nodes.length === 0) {
-      return false;
-    }
-    let settings: AppSettings;
-    try {
-      settings = await SettingsService.load();
-    } catch (e) {
-      return false;
-    }
-    if (!settings.failoverEnabled) {
-      AppLogger.info(TAG, `[failover] disabled by settings; skip (${trigger})`);
-      return false;
-    }
-    if (settings.autoSelectMode !== AutoSelectModes.AUTO) {
-      AppLogger.info(TAG, `[failover] autoSelectMode=manual (用户固定节点); skip (${trigger})`);
-      return false;
-    }
-    if (settings.preferredNodeSubscriptionId === this.appliedProfile()) {
-      return false;
-    }
-    if (this.state === ConnState.CONNECTING) {
-      AppLogger.info(TAG, `[failover] connect in flight; skip (${trigger})`); // 单航班
-      return false;
-    }
-    const now = Date.now();
-    const cooldownMs = settings.failoverCooldownSec * 1000;
-    if (this.lastFailoverAt > 0 && now - this.lastFailoverAt < cooldownMs) {
-      AppLogger.info(TAG, `[failover] cooldown active ${now - this.lastFailoverAt}ms < ${cooldownMs}ms; skip (${trigger})`);
-      return false;
-    }
-    const snap = NodeSortSnapshot.fromJsonText(await SettingsService.loadNodeSortSnapshot(this.latencySortScope()));
-    if (snap !== null) { snap.retainScope(this.latencySortScope()); }
-    const opts = new SelectorOptions();
-    opts.failThreshold = settings.failoverFailureThreshold;
-    opts.cooldownMs = cooldownMs;
-    opts.autoSwitch = true;
-    const cur = this.lastNodeName.length > 0 ? this.candidateFromRecord(this.lastNodeName, snap) : null;
-    const fails = cur === null ? settings.failoverFailureThreshold : cur.consecutiveFailures;
-    if (cur !== null && !failoverAllowed(cur, fails, now, opts)) {
-      AppLogger.info(TAG, `[failover] not allowed (fails=${fails}, threshold=${opts.failThreshold}); skip (${trigger})`);
-      return false;
-    }
-    const list = this.buildCandidates(subs, snap);
-    const next = nextBestNode(cur, list, now, opts);
-    if (next === null) {
-      AppLogger.info(TAG, `[failover] no better eligible node; keep current (${trigger})`);
-      return false;
-    }
-    this.lastFailoverFrom = this.lastNodeName;
-    this.lastFailoverTo = next.name;
-    this.lastFailoverAt = now;
-    this.autoSwitchReasonText = `节点「${this.lastNodeName}」连续失败 ${fails} 次，自动切换至「${next.name}」`;
-    AppLogger.info(TAG, `[failover] ${this.autoSwitchReasonText} (trigger=${trigger})`);
-    // 通知卡片/通知状态
-    this.notify();
-    try {
-      TaskProgressUpdater.updateLive(this.notifyNodeText(next.name),
-        `↓ 0 B/s  ↑ 0 B/s`, this.connDurationText());
-    } catch (e) {
-      AppLogger.warn(TAG, `[failover] notify update failed: ${AppLogger.errText(e)}`);
-    }
-    const node = this.findNodeByName(subs, next.name);
-    if (node === null) {
-      return false;
-    }
-    this.failoverRunning = true;
-    try {
-      this.reconnectManager().resetAttempts();
-      this.reconnectManager().cancel('failover-switch');
-      const ok = await this.connect(node, subs);
-      AppLogger.info(TAG, `[failover] switch to ${next.name} result=${ok}`);
-      return ok;
-    } finally {
-      this.failoverRunning = false;
     }
   }
 
@@ -2994,7 +2839,18 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
   private setState(next: ConnState): void {
     if (this.state === next) { return; }
     if (!this.stateTransitionAllowed(next)) { return; }
+    const previous = this.state;
     this.state = next;
+    if (next !== ConnState.CONNECTED) { this.connectionVerificationPending = false; }
+    if (next === ConnState.RECOVERING && previous === ConnState.CONNECTED) {
+      this.traffic = { uploadBytes: this.traffic.uploadBytes, downloadBytes: this.traffic.downloadBytes,
+        uploadSpeed: 0, downloadSpeed: 0 };
+      TaskProgressUpdater.setSessionStartedAt(0);
+      TaskProgressUpdater.updateLive(this.lastNodeName, '正在恢复 VPN', '', true);
+    } else if (next === ConnState.CONNECTED && previous === ConnState.RECOVERING) {
+      TaskProgressUpdater.setSessionStartedAt(this.startedAt);
+      TaskProgressUpdater.updateLive(this.lastNodeName, '已连接', '', true);
+    }
     // 双通道：① 既有 listeners（HomePage 等）② 新事件总线（带载荷，供后续去轮询）
     this.notify();
     ConnectionEvents.emit(ConnEvent.state(next, this.startedAt));
@@ -4656,12 +4512,9 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     if (this.failedConnectSeq !== seq) { return false; }
     // 修复可能再次调用 disconnect/connect，必须在资源队列释放后执行。
     const configRejected = this.lastError.indexOf('配置校验未通过') >= 0;
-    const nested = this.inRepairConnect || this.failoverRunning || this.automaticRecoveryActive;
+    const nested = this.inRepairConnect || this.automaticRecoveryActive;
     if (!configRejected && !isNonRetryableStartupError(this.lastError) && !nested && !this.healthRunning) {
-      const recovered = await this.runHealthSelfCheckAndRepair('connect-failed');
-      if (recovered) { return true; }
-      if (seq !== this.connectSeq || this.disconnectRequested) { return false; }
-      return await this.tryFailover('connect-failed');
+      return await this.runHealthSelfCheckAndRepair('connect-failed');
     }
     return false;
   }
@@ -4754,6 +4607,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     // 后续所有按 state 门禁的逻辑持续误判「orchestrator busy」。
     let intentGeneration: number = 0;
     let controllerStartupFailed = false;
+    let extensionLostBeforeControllerReady = false;
     try {
     // 先作废并等待测速启动/清理结算，再把共享扩展交给真实隧道。
     this.cancelTestCoreRecycle();
@@ -5007,7 +4861,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
         return false;
       }
       tPrelaunch = Date.now() - connectT0;
-      // Meow Smart 由最终订阅策略启用，在真实连接中学习，不依赖模型文件。
+      // Smart 策略组由最终订阅策略启用，在真实连接中学习，不依赖模型文件。
       const configGenT0 = Date.now();
       // 凭据回填收敛在 hydrateAndBuildProfile（生成配置的唯一入口）。
       // 唯一配置生成入口：隧道与测速核共用同一份事实与同一处决策。
@@ -5261,11 +5115,13 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
                 throw new Error(`本地控制接口拒绝认证（端口 ${probe.port}，HTTP ${probe.httpCode}）${detail}`);
               }
               if (!coreStarted) {
+                extensionLostBeforeControllerReady = !probe.reachable;
                 throw new Error(`VPN 扩展未确认本次内核启动（等待 ${Math.round(CORE_READY_WAIT_MS / 1000)} 秒）`);
               }
               if (probe.reachable) {
                 throw new Error(`本地控制接口返回异常（端口 ${probe.port}，HTTP ${probe.httpCode}）`);
               }
+              extensionLostBeforeControllerReady = true;
               throw new Error(`内核已启动，本地控制接口未响应（端口 ${probe.port}）`);
             }
           }
@@ -5658,6 +5514,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       // （监控启动失败 / 进程被冻结）时通知栏就只剩系统长时任务卡：没有速率、
       // 没有运行时长（2026-10-30 用户反馈「很多用户只有一条通知」的根因之一）。
       TunBoxNotifier.ensurePermission(this.context).then((granted: boolean): void => {
+        if (seq !== this.connectSeq || this.disconnectRequested || this.state !== ConnState.CONNECTED
+          || this.connectionVerificationPending) { return; }
         if (!granted) {
           // 通知不可用：不补帧（发了也是 1600004），等用户开通后下次连接恢复
           AppLogger.warn(TAG, 'notification unavailable; speed card not published on connect');
@@ -5683,8 +5541,14 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       return true;
     } catch (e) {
       const errorMessage = AppLogger.errText(e);
+      if (extensionLostBeforeControllerReady && seq === this.connectSeq && !this.disconnectRequested) {
+        // The extension vanished without a startup error. Keep the user's intent
+        // and hand this ambiguous process loss to the existing bounded retry loop.
+        this.automaticRecoveryActive = true;
+      }
       try {
-        await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive);
+        await this.disconnectInternal(intentGeneration, this.automaticRecoveryActive
+          || extensionLostBeforeControllerReady);
       } catch (cleanupError) {
         AppLogger.warn(TAG, `connect rollback failed: ${AppLogger.errText(cleanupError)}`);
       }
@@ -5699,6 +5563,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       this.lastError = errorMessage;
       this.notify();
       AppLogger.error(TAG, `connect failed: ${errorMessage}`);
+      if (extensionLostBeforeControllerReady) {
+        this.reconnectManager().request(ReconnectReason.CORE_KILLED_BY_SYSTEM);
+        return false;
+      }
       // 本地控制链路失败由既有连接恢复预算处理，不计入节点质量，也不触发换节点。
       if (controllerStartupFailed) { return false; }
       // 集成点③：连接失败 → 累加节点连续失败统计（复用 NodeSortPersistence 记录结构）
@@ -6031,7 +5899,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       });
     }, CORE_LIVENESS_POLL_MS);
     this.trafficTimer = UnifiedScheduler.every(() => {
-      if (this.trafficPollRunning || this.state !== ConnState.CONNECTED) {
+      if (this.trafficPollRunning || this.state !== ConnState.CONNECTED || this.connectionVerificationPending) {
         return;
       }
       if (this.appInBackground) {
@@ -6044,7 +5912,8 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       this.trafficPollRunning = true;
       const seq = this.connectSeq;
       this.api.traffic().then((t: TrafficSnapshot | null) => {
-        if (!this.isCurrentMonitor(generation, seq) || this.observingExtensionRecovery) { return; }
+        if (!this.isCurrentMonitor(generation, seq) || this.observingExtensionRecovery
+          || this.connectionVerificationPending) { return; }
         if (t !== null) {
           this.trafficConsecutiveFailures = 0;
           this.verifiedTrafficFailures = 0;
@@ -6102,6 +5971,10 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     }
   }
 
+  private extensionUnavailable(view: ExtensionStatusView): boolean {
+    return view.ok && (!view.coreAlive || view.phase !== 'running');
+  }
+
   private extensionRecoveryInProgress(view: ExtensionStatusView): boolean {
     const age = Date.now() - view.ts;
     return view.ok && view.phase === 'recovering' && age >= 0 && age <= CORE_RECOVERY_STUCK_MS;
@@ -6120,171 +5993,163 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       || (this.state === ConnState.RECOVERING && this.observingExtensionRecovery);
   }
 
+  /** 空结果、查询失败或不完整的列表都无法证明扩展已退出。 */
+  private async vpnExtensionProcessRunning(): Promise<boolean | null> {
+    try {
+      const processes = await appManager.getRunningProcessInformation();
+      let sawMain = false;
+      for (const processInfo of processes) {
+        if (!Number.isInteger(processInfo.pid) || processInfo.pid <= 0 || !processInfo.processName) { return null; }
+        if (processInfo.state === appManager.ProcessState.STATE_DESTROY) { continue; }
+        if (processInfo.processName === 'com.tunbox.client:vpn') { return true; }
+        if (processInfo.processName === 'com.tunbox.client') { sawMain = true; }
+      }
+      return sawMain ? false : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /** 部分机型不向应用返回 VPN 承载，只有本会话曾经看到过它才采信缺失。 */
+  private async readVpnBearer(): Promise<boolean | null> {
+    try {
+      const nets = await connection.getAllNets();
+      let complete = nets.length > 0;
+      for (const net of nets) {
+        if (!Number.isInteger(net.netId) || net.netId <= 0) { complete = false; continue; }
+        try {
+          const caps = await connection.getNetCapabilities(net);
+          if (caps.bearerTypes.length === 0) { complete = false; continue; }
+          if (caps.bearerTypes.includes(connection.NetBearType.BEARER_VPN)) { return true; }
+        } catch (_) { complete = false; }
+      }
+      return complete ? false : null;
+    } catch (_) { return null; }
+  }
+
   /** 慢探针不得并发投票；旧监控/旧会话的晚到结果不得修复新会话。 */
   private async pollRuntimeLiveness(generation: number): Promise<void> {
-    if (generation !== this.monitorGeneration || this.livenessPollRunning
+    if (generation !== this.monitorGeneration || this.livenessPollRunning || this.restoreTask !== null
       || !this.monitoringRuntime() || this.disconnectRequested) {
       return;
     }
     this.livenessPollRunning = true;
     const seq = this.connectSeq;
     try {
-      let verdict = await this.probeLivenessAsync();
-      if (!this.isCurrentMonitor(generation, seq)) { return; }
-      let controllerAlive = false;
-      if (verdict !== LivenessVerdict.ALIVE) {
-        // 锁屏时进程心跳可能停更。控制接口可用或探测期间补写心跳都可消除疑点。
-        controllerAlive = await this.probeMonitoredController();
-        if (!this.isCurrentMonitor(generation, seq)) { return; }
-        if (controllerAlive) {
-          verdict = LivenessVerdict.ALIVE;
-        } else {
-          this.invalidateStateProbeCache();
-          verdict = await this.probeLivenessAsync();
-          if (!this.isCurrentMonitor(generation, seq)) { return; }
-        }
-      }
-      if (verdict === LivenessVerdict.ALIVE) {
-        this.resetCoreDeathConfirmation();
-        const view = this.extensionStatus();
-        const terminalExtPhase = view.ok && !view.coreAlive
-          && (view.phase === 'failed' || view.phase === 'stopped');
-        if (this.extensionRecoveryInProgress(view) && !controllerAlive) {
-          this.resetCoreDownConfirmation();
-          if (!view.coreAlive && !this.observingExtensionRecovery) {
-            this.observingExtensionRecovery = true;
-            this.setState(ConnState.RECOVERING);
-          }
-          return;
-        }
-        // 心跳只证明扩展在运行。连续的流量请求失败需独立验证，不能被正常心跳清零。
-        const coreReportedDown = view.ok && !view.coreAlive;
-        const trafficSuspect = this.trafficConsecutiveFailures >= 2
-          && this.trafficConsecutiveFailures > this.verifiedTrafficFailures;
-        if (!coreReportedDown && !trafficSuspect && !this.observingExtensionRecovery) {
-          this.resetCoreDownConfirmation();
-          return;
-        }
-        const coreApiAlive = controllerAlive || await this.probeMonitoredController();
-        if (!this.isCurrentMonitor(generation, seq)) { return; }
-        if (coreApiAlive) {
-          this.resetCoreDownConfirmation();
-          // 同一批失败已有控制接口正证据，等下一个失败样本再复核，避免每 3s 重查。
-          this.verifiedTrafficFailures = this.trafficConsecutiveFailures;
-          if (this.observingExtensionRecovery) {
-            const active = await this.isCurrentSession(this.sessionGeneration);
-            if (!this.isCurrentMonitor(generation, seq)) { return; }
-            if (!active) {
-              this.reconcileExternalStop('extension-recovery-session-ended');
-              return;
-            }
-            if (!AppProxyRoute.isReady()) {
-              await this.activateAppHttpProxy('extension-recovered');
-              if (!this.isCurrentMonitor(generation, seq)) { return; }
-              const stillActive = await this.isCurrentSession(this.sessionGeneration);
-              if (!this.isCurrentMonitor(generation, seq)) { return; }
-              if (!stillActive) {
-                this.reconcileExternalStop('extension-recovery-route-session-ended');
-                return;
-              }
-            }
-            this.observingExtensionRecovery = false;
-            this.setState(ConnState.CONNECTED);
-          }
-          return;
-        }
-        // 流量请求可能已在本次异步探测期间恢复。
-        if (!coreReportedDown && !this.observingExtensionRecovery && this.trafficConsecutiveFailures < 2) {
-          this.resetCoreDownConfirmation();
-          return;
-        }
-        if (terminalExtPhase) {
-          const snap = await SettingsService.loadSnapshot();
-          if (!this.isCurrentMonitor(generation, seq)) { return; }
-          if (!snap.desiredConnected || snap.phase === 'failed' || snap.phase === 'disconnected') {
-            this.reconcileExternalStop(`extension-terminal-${view.phase}`,
-              view.phase === 'failed' ? view.detail : '');
-            return;
-          }
-        }
-        const downNow = Date.now();
-        if (this.coreDownStrikes > 0 && downNow - this.coreDownLastAt < CORE_LIVENESS_POLL_MS) {
-          return;
-        }
-        if (this.coreDownStrikes === 0) { this.coreDownFirstAt = downNow; }
-        this.coreDownLastAt = downNow;
-        this.coreDownStrikes++;
-        if (this.coreDownStrikes < CORE_DEATH_CONFIRMATIONS
-          || downNow - this.coreDownFirstAt < CORE_DEATH_CONFIRM_MS) {
-          AppLogger.warn(TAG, `extension alive but core down (${view.phase}); `
-            + `strikes=${this.coreDownStrikes}/${CORE_DEATH_CONFIRMATIONS}`);
-          return;
-        }
-        this.resetCoreDownConfirmation();
-        if (!this.isCurrentMonitor(generation, seq)) {
-          this.resetCoreDeathConfirmation();
-          return;
-        }
-        if (!await this.isCurrentSession(this.sessionGeneration)) {
-          if (!this.isCurrentMonitor(generation, seq)) {
-            this.resetCoreDeathConfirmation();
-            return;
-          }
-          this.reconcileExternalStop('blackhole-session-ended',
-            view.ok && view.phase === 'failed' ? view.detail : '');
-          return;
-        }
-        if (!this.isCurrentMonitor(generation, seq)) { return; }
-        this.observingExtensionRecovery = false;
-        this.setState(ConnState.RECOVERING);
-        this.notify();
-        AppLogger.warn(TAG, 'local controller unavailable after spaced checks; escalating to reconnect');
-        this.handleCoreLoss();
-        return;
-      }
-      this.resetCoreDownConfirmation();
-      const now = Date.now();
-      if (this.coreDeathStrikes > 0 && now - this.coreDeathLastAt < CORE_LIVENESS_POLL_MS) {
-        return; // 解锁后的积压定时器不能在同一瞬间投满三票。
-      }
-      if (this.coreDeathStrikes === 0) { this.coreDeathFirstAt = now; }
-      this.coreDeathLastAt = now;
-      this.coreDeathStrikes++;
-      if (this.coreDeathStrikes < CORE_DEATH_CONFIRMATIONS
-        || now - this.coreDeathFirstAt < CORE_DEATH_CONFIRM_MS) {
-        AppLogger.info(TAG, `runtime unconfirmed (${verdict}); `
-          + `strikes=${this.coreDeathStrikes}/${CORE_DEATH_CONFIRMATIONS}`);
-        return;
-      }
-      // 最后再核对持久化意图；用户或扩展进程可能已从另一进程停止/终止了 VPN。
-      // 注意：此时已跨 6s 连续 3 次确认心跳与控制接口皆死，若持久化会话已结束或换代，
-      // 必须同步将本进程状态收敛到 DISCONNECTED 并清理 AppProxyRoute，绝不可只清计数
-      // 而让 UI 永远卡在「已连接 + 没网」的死循环。
-      if (!this.isCurrentMonitor(generation, seq)) {
-        this.resetCoreDeathConfirmation();
-        return;
-      }
-      if (!await this.isCurrentSession(this.sessionGeneration)) {
-        if (!this.isCurrentMonitor(generation, seq)) {
-          this.resetCoreDeathConfirmation();
-          return;
-        }
-        const extView = this.extensionStatus();
-        this.reconcileExternalStop('liveness-session-ended',
-          extView.ok && extView.phase === 'failed' ? extView.detail : '');
-        return;
-      }
-      if (!this.isCurrentMonitor(generation, seq)) { return; }
-      this.resetCoreDeathConfirmation();
-      this.observingExtensionRecovery = false;
-      this.setState(ConnState.RECOVERING);
-      this.notify();
-      AppLogger.warn(TAG, 'runtime unresponsive: lease and authenticated controller '
-        + `failed ${CORE_DEATH_CONFIRMATIONS} spaced checks; escalating to health self-check`);
-      this.handleCoreLoss();
+      await this.verifyMonitoredRuntime(generation, seq, false);
+    } catch (e) {
+      if (this.restoreTask === null) { this.markRuntimeUnconfirmed(generation, seq); }
+      AppLogger.warn(TAG, `runtime verification failed: ${AppLogger.errText(e)}`);
     } finally {
       if (generation === this.monitorGeneration) { this.livenessPollRunning = false; }
     }
+  }
+
+  /** 前台检查可以取代在途的定时探针。所有结果都绑定监控代次和用户操作序号。 */
+  private async verifyMonitoredRuntime(generation: number, seq: number, foreground: boolean): Promise<void> {
+    const id = ++this.runtimeProbeId;
+    const current = (): boolean => id === this.runtimeProbeId && this.isCurrentMonitor(generation, seq);
+    const age = await this.readHeartbeatAgeAsync();
+    if (!current()) { return; }
+    const fresh = age >= 0 && age < HEARTBEAT_STALE_MS;
+    const view = this.extensionStatus();
+    const trafficSuspect = this.trafficConsecutiveFailures >= 2
+      && this.trafficConsecutiveFailures > this.verifiedTrafficFailures;
+    // 已按 5s 刷新的心跳无需逐次 IPC。错过一次刷新时就可检查进程，仍保留 15s 租约。
+    const checkProcess = foreground || !this.sawVpnProcess || !fresh || age >= LEASE_REFRESH_MS
+      || trafficSuspect || this.observingExtensionRecovery || this.extensionUnavailable(view);
+    const running = checkProcess ? await this.vpnExtensionProcessRunning() : null;
+    if (!current()) { return; }
+    const firstObservation = running === true && !this.sawVpnProcess;
+    if (running === true) { this.sawVpnProcess = true; }
+    let bearer: boolean | null = null;
+    if (foreground || firstObservation || this.vpnBearerMissing || this.observingExtensionRecovery) {
+      bearer = await this.readVpnBearer();
+      if (!current()) { return; }
+      if (bearer === true) {
+        this.sawVpnBearer = true;
+        this.vpnBearerMissing = false;
+      } else if (bearer === false && this.sawVpnBearer && !this.vpnBearerMissing) {
+        this.vpnBearerMissing = true;
+        this.bearerMissingSince = Date.now();
+      }
+    }
+    const missing = running === false && (this.sawVpnProcess || foreground || !fresh || age >= LEASE_REFRESH_MS);
+    const rebuilding = fresh && !missing && this.extensionRecoveryInProgress(view);
+    if (!foreground && !missing && !this.vpnBearerMissing && !this.observingExtensionRecovery
+      && !trafficSuspect && fresh && !this.extensionUnavailable(view)) {
+      this.resetCoreDeathConfirmation();
+      return;
+    }
+    const responsive = !rebuilding && await this.probeMonitoredController();
+    if (!current()) { return; }
+    if (!responsive && !fresh && !foreground && !this.observingExtensionRecovery) {
+      this.invalidateStateProbeCache();
+      if (await this.probeLivenessAsync() === LivenessVerdict.ALIVE || !current()) { return; }
+    }
+    const snap = await SettingsService.loadSnapshot();
+    if (!current()) { return; }
+    if (!this.hasActiveIntent(snap) || snap.sessionGeneration !== this.sessionGeneration) {
+      this.reconcileExternalStop('liveness-session-ended', view.ok && view.phase === 'failed' ? view.detail : '', snap);
+      return;
+    }
+    let ready = responsive && !this.vpnBearerMissing && !this.extensionUnavailable(view);
+    if (ready && this.observingExtensionRecovery && !AppProxyRoute.isReady()) {
+      ready = await this.activateAppHttpProxy('extension-recovered');
+      if (!current()) { return; }
+      const latest = await SettingsService.loadSnapshot();
+      if (!current()) { return; }
+      if (!this.hasActiveIntent(latest) || latest.sessionGeneration !== this.sessionGeneration) {
+        this.reconcileExternalStop('extension-recovery-route-session-ended', '', latest);
+        return;
+      }
+      if (!ready) { AppProxyRoute.clear(); }
+    }
+    if (ready) {
+      this.resetCoreDeathConfirmation();
+      this.verifiedTrafficFailures = this.trafficConsecutiveFailures;
+      if (this.observingExtensionRecovery) {
+        this.observingExtensionRecovery = false;
+        this.lastError = '';
+        this.reconnectManager().resetAttempts();
+        this.setState(ConnState.CONNECTED);
+      }
+      return;
+    }
+    const processLost = missing && !responsive;
+    // 只有流量接口暂时失败时继续采样，新的成功样本可消除疑点。
+    if (!processLost && !foreground && fresh && !this.vpnBearerMissing && !this.observingExtensionRecovery
+      && !this.extensionUnavailable(view)) {
+      if (this.trafficConsecutiveFailures < 2) { this.resetCoreDeathConfirmation(); return; }
+    } else {
+      this.observingExtensionRecovery = true;
+      this.setState(ConnState.RECOVERING);
+    }
+    // 扩展仍有机会原地重建 TUN。控制端口可达本身不能证明系统隧道还在。
+    if (rebuilding || (this.vpnBearerMissing && !processLost
+      && ((bearer === null && responsive) || Date.now() - this.bearerMissingSince < CORE_RECOVERY_STUCK_MS))) {
+      this.resetCoreDeathConfirmation();
+      return;
+    }
+    if (!processLost && !this.confirmRuntimeLoss()) { return; }
+    if (!current()) { return; }
+    this.resetCoreDeathConfirmation();
+    this.observingExtensionRecovery = false;
+    AppProxyRoute.clear();
+    this.setState(ConnState.RECOVERING);
+    AppLogger.warn(TAG, processLost ? 'VPN process absent and controller unreachable; scheduling recovery'
+      : 'runtime unavailable after spaced checks; scheduling recovery');
+    this.handleCoreLoss();
+  }
+
+  private confirmRuntimeLoss(): boolean {
+    const now = Date.now();
+    if (this.coreDeathStrikes > 0 && now - this.coreDeathLastAt < CORE_LIVENESS_POLL_MS) { return false; }
+    if (this.coreDeathStrikes === 0) { this.coreDeathFirstAt = now; }
+    this.coreDeathLastAt = now;
+    this.coreDeathStrikes++;
+    AppLogger.info(TAG, `runtime unconfirmed; strikes=${this.coreDeathStrikes}/${CORE_DEATH_CONFIRMATIONS}`);
+    return this.coreDeathStrikes >= CORE_DEATH_CONFIRMATIONS && now - this.coreDeathFirstAt >= CORE_DEATH_CONFIRM_MS;
   }
 
   /**
@@ -6292,7 +6157,7 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
    * 停监控、清 App HTTP 代理路由（防止 App 流量继续打向死端口导致“没网”）、推 DISCONNECTED 事件。
    * 不覆写持久化快照（writes=0），也不触发旧会话自动修复（losses=0）。
    */
-  private reconcileExternalStop(reason: string, errorMessage: string = ''): void {
+  private reconcileExternalStop(reason: string, errorMessage: string = '', snapshot?: ConnectionSnapshot): void {
     this.stopMonitors();
     this.reconnectManager().cancel('external-stop');
     this.automaticRecoveryActive = false;
@@ -6303,9 +6168,11 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
     this.traffic = { uploadBytes: 0, downloadBytes: 0, uploadSpeed: 0, downloadSpeed: 0 };
     this.startedAt = 0;
     TaskProgressUpdater.setSessionStartedAt(0);
-    if (errorMessage.length > 0) {
-      this.lastError = errorMessage;
+    // 新会话与旧会话共用通知 ID。旧探针只清理本进程记账，确认已停止才撤通知。
+    if (snapshot !== undefined && !this.hasActiveIntent(snapshot)) {
+      TunBoxNotifier.cancel().catch((): void => {});
     }
+    this.lastError = errorMessage;
     AppLogger.info(TAG, `reconciled local state to DISCONNECTED (${reason})`
       + (errorMessage.length > 0 ? `: ${errorMessage}` : ''));
     this.setState(ConnState.DISCONNECTED);
@@ -6317,12 +6184,6 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
       && this.monitoringRuntime() && !this.disconnectRequested;
   }
 
-  private resetCoreDownConfirmation(): void {
-    this.coreDownStrikes = 0;
-    this.coreDownFirstAt = 0;
-    this.coreDownLastAt = 0;
-  }
-
   private resetCoreDeathConfirmation(): void {
     this.coreDeathStrikes = 0;
     this.coreDeathFirstAt = 0;
@@ -6331,13 +6192,16 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
   private stopMonitors(): void {
     this.monitorGeneration++;
+    this.sawVpnProcess = false;
+    this.sawVpnBearer = false;
+    this.vpnBearerMissing = false;
+    this.connectionVerificationPending = false;
     this.livenessPollRunning = false;
     this.observingExtensionRecovery = false;
     this.pendingControllerSnapshot = null;
     this.trafficConsecutiveFailures = 0;
     this.verifiedTrafficFailures = 0;
     this.lastBgTrafficPollAt = 0;
-    this.resetCoreDownConfirmation();
     this.resetCoreDeathConfirmation();
     if (this.monitorTimer >= 0) {
       UnifiedScheduler.clear(this.monitorTimer);
@@ -6352,14 +6216,15 @@ export class ConnectionOrchestrator implements NetworkStateListener, Orchestrato
 
   async diagnostics(): Promise<AppDiagnostics> {
     const d = new AppDiagnostics();
-    d.coreRunning = this.state === ConnState.CONNECTED;
-    d.vpnActive = this.state === ConnState.CONNECTED;
-    d.clashApiReachable = await this.api.healthProbe();
+    const runtimeVerified = this.state === ConnState.CONNECTED && !this.connectionVerificationPending;
+    d.coreRunning = runtimeVerified;
+    d.vpnActive = runtimeVerified;
+    d.clashApiReachable = !this.connectionVerificationPending && await this.api.healthProbe();
     d.clashApiPort = this.apiPort;
     d.startedAt = this.startedAt;
     d.uptimeSeconds = this.startedAt > 0 ? Math.floor((Date.now() - this.startedAt) / 1000) : 0;
     d.lastError = this.lastError;
-    d.connectionState = String(this.state);
+    d.connectionState = this.connectionVerificationPending ? String(ConnState.RECOVERING) : String(this.state);
     d.currentNode = this.lastNodeName;
     d.uploadSpeed = this.traffic.uploadSpeed;
     d.downloadSpeed = this.traffic.downloadSpeed;

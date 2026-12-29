@@ -5,6 +5,7 @@ import { ClashApiService } from './ClashApiService';
 import { AppLogger } from '../utils/AppLogger';
 import { ensurePrivateDir, privateFs } from './PrivateFileStore';
 import { LocalPortProbe } from './LocalPortProbe';
+import { ProfileRepository } from '../tunbox/ProfileRepository';
 
 export class IsolatedLatencyPorts {
   apiPort: number = 0;
@@ -49,6 +50,47 @@ export class IsolatedLatencyCore {
         fs.copyFileSync(from, to);
       }
     }
+  }
+
+  /** Concord confines provider paths to its home. The preview may read a copy of
+   * a prepared provider but must not update the forwarding core's cache. */
+  private static localProviderPaths(context: Context, dir: string, yaml: string): string {
+    const raw = JSON.parse(yaml) as Record<string, Object>;
+    const profileRoot = `${ProfileRepository.dir()}/providers/`;
+    const rulesRoot = `${context.cacheDir}/ruleset/`;
+    for (const key of ['proxy-providers', 'rule-providers']) {
+      const providers = raw[key] as Record<string, Object> | undefined;
+      if (providers === undefined || providers === null) { continue; }
+      for (const name of Object.keys(providers)) {
+        const provider = providers[name] as Record<string, Object>;
+        const source = provider['path'];
+        if (typeof source !== 'string' || source.length === 0) { continue; }
+        let relative = '';
+        if (source.startsWith(profileRoot)) {
+          relative = `providers/${source.substring(profileRoot.length)}`;
+        } else if (source.startsWith(rulesRoot)) {
+          relative = `ruleset/${source.substring(rulesRoot.length)}`;
+        } else if (source.startsWith('./ruleset/')) {
+          provider['path'] = source.substring(2);
+          continue;
+        } else {
+          // Other relative paths stay confined by Concord. A profile's absolute
+          // path outside the two managed caches will be rejected by Concord.
+          continue;
+        }
+        if (relative.split('/').some((part: string): boolean =>
+          part === '.' || part === '..' || part.length === 0 || part.includes('\\'))) {
+          throw new Error('独立测速 provider 路径无效');
+        }
+        const target = `${dir}/${relative}`;
+        ensurePrivateDir(target.substring(0, target.lastIndexOf('/')));
+        let exists = false;
+        try { exists = fs.accessSync(source); } catch (_e) {}
+        if (exists) { fs.copyFileSync(source, target); }
+        provider['path'] = target;
+      }
+    }
+    return JSON.stringify(raw);
   }
 
   static async open(context: Context, build: IsolatedLatencyBuilder): Promise<ClashApiService> {
@@ -100,7 +142,7 @@ export class IsolatedLatencyCore {
       }
       if (!IsolatedLatencyCore.networkCurrent()) { throw new Error('网络已变化，请重新测速'); }
       IsolatedLatencyCore.path = `${dir}/config.yaml`;
-      privateFs.writePrivate(IsolatedLatencyCore.path, yaml);
+      privateFs.writePrivate(IsolatedLatencyCore.path, IsolatedLatencyCore.localProviderPaths(context, dir, yaml));
       const ok = await coreBridge.startCore(IsolatedLatencyCore.path);
       if (!ok) {
         const reason = await coreBridge.lastError();

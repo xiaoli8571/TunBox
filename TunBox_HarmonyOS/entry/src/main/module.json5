@@ -18,23 +18,37 @@
       { "name": "ohos.arkui.UIMaterial.state", "value": "enable" }
     ],
     "requestPermissions": [
-      { "name": "ohos.permission.INTERNET" },
-      { "name": "ohos.permission.GET_NETWORK_INFO" },
-      // 启动按钮按下触觉反馈（CelestialPowerOrb）：system_grant 普通权限，安装即授予
-      { "name": "ohos.permission.VIBRATE" },
-      { "name": "ohos.permission.KEEP_BACKGROUND_RUNNING", "reason": "$string:bg_task_reason", "usedScene": { "abilities": ["EntryAbility", "VpnExtensionAbility"], "when": "inuse" } }
-      // 2026-11-27 真机取证：声明 ohos.permission.KEEP_BACKGROUND_RUNNING_SYSTEM 后安装被拒
-      // （code:9568289 grant request permissions failed），故不得声明。该权限是 taskKeeping 在非 PC
-      // 设备上的前置条件；同机 FlClash 0.8.99 因签名 profile 含该权限才拿到 :vpn 回收权重 100，
-      // 本应用仅有 dataTransfer 时为 500。代码侧已改为优先申请 taskKeeping、失败回落 dataTransfer，
-      // 待 AGC 授予该权限后无需再改代码即可生效。
-      // 权限最小化（2026-10-07 评审）：GET_BUNDLE_INFO 已移除 —— 唯一消费方 AppInfo 使用
-      // bundleManager.getBundleInfoForSelfSync 读取自身版本号（官方未标注需要权限，官方示例均不声明）。
-      // 权限红线（安装 ACL 校验会失败的受限权限，一律不得声明）：
-      //   ohos.permission.MANAGE_VPN / NOTIFICATION_CONTROLLER / START_ABILITIES_FROM_BACKGROUND
-      // HarmonyOS 6.x 上 type:"vpn" 的 VpnExtensionAbility 无需上述权限即可安装运行，
-      // 运行时由系统 VPN 授权弹框管控（同 Android）。参照 NekoBox4Harmony 已验证做法。
-      // 自己应用的通知用 notificationManager.publish 即可，不需要 NOTIFICATION_CONTROLLER。
+      {
+        "name": "ohos.permission.INTERNET"
+      },
+      {
+        "name": "ohos.permission.GET_NETWORK_INFO"
+      },
+      {
+        "name": "ohos.permission.VIBRATE"
+      },
+      {
+        "name": "ohos.permission.KEEP_BACKGROUND_RUNNING",
+        "reason": "$string:bg_task_reason",
+        "usedScene": {
+          "when": "inuse",
+          "abilities": [
+            "EntryAbility",
+            "VpnExtensionAbility"
+          ]
+        }
+      },
+      {
+        "name": "ohos.permission.KEEP_BACKGROUND_RUNNING_SYSTEM",
+        "reason": "$string:bg_task_reason",
+        "usedScene": {
+          "when": "inuse",
+          "abilities": [
+            "EntryAbility",
+            "QuickToggleAbility"
+          ]
+        }
+      }
     ],
     "abilities": [
       {
@@ -57,19 +71,12 @@
         //    ContinuousTaskCancelReason.SYSTEM_CANCEL_DATA_TRANSFER_LOW_SPEED(4) /
         //    ContinuousTaskSuspendReason.SYSTEM_SUSPEND_DATA_TRANSFER_LOW_SPEED(4)
         //    取消或暂停长时任务 → 全应用失去「所有进程不被挂起」的保护。
-        //  · dataTransfer：**回退类型**。taskKeeping 在非 PC/2-in-1 设备上需要受限
-        //    权限 ohos.permission.KEEP_BACKGROUND_RUNNING_SYSTEM（SDK
-        //    BackgroundTaskMode 注释原文），未获授权时由 UiGuardian.applyContinuousTask
-        //    自动回退，行为与改造前完全一致。
+        //  · dataTransfer：taskKeeping 注册失败时的回退类型。
         //  · 两种都声明：运行时才能按实际可用性选择；声明未申请的 bgMode 会在
         //    申请时被系统以 9800001（bgMode 无效）拒绝。
         //
-        // ⚠ 一旦在 AGC 拿到 ohos.permission.KEEP_BACKGROUND_RUNNING_SYSTEM
-        //   （system_basic 级受限权限，API 12 起向普通应用开放、API 26.0.0 起支持
-        //   全设备申请，需审批并提交承诺书），**还要**把该权限加进上面的
-        //   requestPermissions 数组；在此之前**不得**声明 —— 未获审批即声明受限
-        //   权限会导致安装期 ACL 校验失败（装不上）。加了权限后两种模式仍都能工作
-        //   （申请失败会自动回退）。
+        //  taskKeeping 所需的系统授权已加入 requestPermissions，运行时仍保留
+        //  dataTransfer 回退，覆盖系统拒绝或连续任务注册失败的情况。
         "backgroundModes": ["dataTransfer", "taskKeeping"],
         "skills": [
           {
@@ -101,9 +108,7 @@
         "removeMissionAfterTerminate": true,
         // 连续任务只能在 UIAbility 上下文注册（扩展进程内必然 401，真机实证）；
         // 守护 :vpn 会话存活期间本能力保持驻留。
-        // 类型说明同 EntryAbility：taskKeeping 为首选（隧道保活的正确类型），
-        // dataTransfer 为未获 ohos.permission.KEEP_BACKGROUND_RUNNING_SYSTEM
-        // 受限权限时的回退类型；两种都声明，运行时才能按实际可用性选择。
+        // 类型说明同 EntryAbility：taskKeeping 为首选，dataTransfer 为回退类型。
         "backgroundModes": ["dataTransfer", "taskKeeping"],
         "exported": false
       }

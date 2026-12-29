@@ -1,24 +1,23 @@
 //! Native subscription & provider HTTP/HTTPS downloader (replacing Go `bridge/fetch.go`).
 //!
-//! Uses Tokio + BoringSSL (`meow_transport::tls::TlsLayer` with Chrome fingerprint) and
+//! Uses Concord HTTP/TLS and
 //! HarmonyOS NetConn (`OH_NetConn_GetAddrInfo` / `OH_NetConn_BindSocket`) on direct fetches.
 
+#![allow(unsafe_code, reason = "HarmonyOS native ABI boundary")]
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-pub const MAX_FETCH_BYTES: usize = 8 * 1024 * 1024;
-#[cfg(target_env = "ohos")]
+pub const MAX_FETCH_BYTES: usize = crate::core_bridge::MAX_PROFILE_BYTES;
+#[cfg(any(test, target_env = "ohos"))]
 const MAX_WIRE_BYTES: usize = MAX_FETCH_BYTES + 64 * 1024;
 #[cfg(target_env = "ohos")]
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-#[cfg(target_env = "ohos")]
-const MAX_CHUNK_LINE_BYTES: usize = 4096;
 #[cfg(target_env = "ohos")]
 const MAX_REDIRECTS: usize = 5;
 #[cfg(target_env = "ohos")]
 const DOWNLOAD_TIMEOUT_SECS: u64 = 20;
 #[cfg(target_env = "ohos")]
 const CONNECT_TIMEOUT_SECS: u64 = 15;
-#[cfg(target_env = "ohos")]
+#[cfg(any(test, target_env = "ohos"))]
 const TLS_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 
 pub fn is_disallowed_hostname(host: &str) -> bool {
@@ -79,101 +78,111 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         || is_discard)
 }
 
-pub fn same_or_subdomain(host: &str, origin_host: &str) -> bool {
-    let a = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let b = origin_host
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    a == b || a.ends_with(&format!(".{b}"))
-}
-
-pub fn apply_content_encoding(raw: Vec<u8>, encoding_header: &str) -> Result<Vec<u8>, String> {
-    let enc = encoding_header.trim().to_ascii_lowercase();
-    let wants_gzip = enc.contains("gzip");
-    let wants_deflate = enc.contains("deflate");
-
-    if wants_gzip || wants_deflate {
-        if raw.len() >= 2 && crate::http_body_codec::looks_compressed(&raw) {
-            match crate::http_body_codec::decompress_with_limit(&raw, MAX_FETCH_BYTES) {
-                Ok(decoded) => return Ok(decoded),
-                Err(e) => {
-                    if e.contains("超过限制") {
-                        return Err(format!("response exceeds {MAX_FETCH_BYTES} byte limit"));
-                    }
-                    if raw.len() > MAX_FETCH_BYTES {
-                        return Err(format!("response exceeds {MAX_FETCH_BYTES} byte limit"));
-                    }
-                    return Ok(raw);
-                }
-            }
-        }
-        if raw.len() > MAX_FETCH_BYTES {
-            return Err(format!("response exceeds {MAX_FETCH_BYTES} byte limit"));
-        }
-        return Ok(raw);
-    }
-
-    // Some subscription panels return gzip/zlib payloads without Content-Encoding.
+// Some servers omit Content-Encoding, others send a stale one. Both cases use
+// the same magic-byte check, bounded decoder and raw fallback.
+pub fn apply_content_encoding(raw: Vec<u8>) -> Result<Vec<u8>, String> {
+    let too_large = || format!("response exceeds {MAX_FETCH_BYTES} byte limit");
     if crate::http_body_codec::looks_compressed(&raw) {
         match crate::http_body_codec::decompress_with_limit(&raw, MAX_FETCH_BYTES) {
             Ok(decoded) => return Ok(decoded),
-            Err(e) => {
-                if e.contains("超过限制") {
-                    return Err(format!("response exceeds {MAX_FETCH_BYTES} byte limit"));
-                }
-            }
+            Err(e) if e.contains("超过限制") => return Err(too_large()),
+            Err(_) => {} // Keep the legacy fallback for falsely labelled plaintext.
         }
     }
-
-    if raw.len() > MAX_FETCH_BYTES {
-        return Err(format!("response exceeds {MAX_FETCH_BYTES} byte limit"));
-    }
+    if raw.len() > MAX_FETCH_BYTES { return Err(too_large()); }
     Ok(raw)
 }
 
-pub fn parse_chunked_bytes(wire: &[u8], limit: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let Some(rel_end) = wire[pos..].windows(2).position(|w| w == b"\r\n") else {
-            return Err("incomplete chunk-size line".to_string());
+#[cfg(any(test, target_env = "ohos"))]
+mod exchange {
+    use super::{MAX_WIRE_BYTES, TLS_HANDSHAKE_TIMEOUT_SECS};
+    use concord_common::{BoxStream, Tasks, redirect::is_redirect_status};
+    use concord_download::http::{Target, TlsSettings, connect};
+    use concord_tls::TrustStore;
+    use std::{sync::LazyLock, time::Duration};
+
+    static TLS: LazyLock<TlsSettings> = LazyLock::new(|| TlsSettings {
+        trust: TrustStore::new(&[], Vec::new()),
+        skip_cert_verify: false,
+    });
+
+    pub(super) struct Reply {
+        pub status: u16,
+        pub etag: String,
+        pub user_info: String,
+        pub disposition: String,
+        pub profile_title: String,
+        pub content_type: String,
+        pub location: String,
+        pub body: Vec<u8>,
+    }
+
+    pub(super) async fn get(
+        stream: BoxStream,
+        target: &Target,
+        headers: &[(String, String)],
+    ) -> Result<Reply, String> {
+        let tasks = Tasks::current(Default::default(), Default::default());
+        let mut connection = tokio::time::timeout(
+            Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_SECS),
+            connect(stream, target, &TLS, &tasks),
+        )
+        .await
+        .map_err(|_| "subscription handshake timed out".to_string())?
+        .map_err(|err| format!("subscription handshake failed: {err}"))?;
+        let mut response = connection
+            .open(
+                http::Method::GET,
+                headers,
+                Default::default(),
+                MAX_WIRE_BYTES as u64,
+            )
+            .await
+            .map_err(|err| format!("HTTP request failed: {err}"))?;
+        let header = |name: &str| {
+            response
+                .headers
+                .get(name)
+                .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+                .unwrap_or_default()
+                .trim()
+                .to_string()
         };
-        if rel_end > 4096 {
-            return Err("chunk-size line too long".to_string());
+        let mut reply = Reply {
+            status: response.status,
+            etag: header("etag"),
+            user_info: header("subscription-userinfo"),
+            disposition: header("content-disposition"),
+            profile_title: header("profile-title"),
+            content_type: header("content-type"),
+            location: header("location"),
+            body: Vec::new(),
+        };
+        if is_redirect_status(reply.status) {
+            return Ok(reply);
         }
-        let line = std::str::from_utf8(&wire[pos..pos + rel_end])
-            .map_err(|_| "non-UTF-8 chunk size".to_string())?;
-        let hex = line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(hex, 16)
-            .map_err(|_| format!("invalid chunk size: {hex}"))?;
-        pos += rel_end + 2;
-        if size == 0 {
-            return Ok(out);
+        if header("content-length")
+            .parse::<u64>()
+            .is_ok_and(|len| len > MAX_WIRE_BYTES as u64)
+        {
+            return Err(format!("response exceeds {MAX_WIRE_BYTES} byte limit"));
         }
-        if size > limit.saturating_sub(out.len()) {
-            return Err(format!("response exceeds {limit} byte limit"));
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|err| format!("read response body failed: {err}"))?
+        {
+            reply.body.extend_from_slice(&chunk);
         }
-        if pos + size + 2 > wire.len() {
-            return Err("incomplete chunk data".to_string());
-        }
-        out.extend_from_slice(&wire[pos..pos + size]);
-        pos += size;
-        if &wire[pos..pos + 2] != b"\r\n" {
-            return Err("missing CRLF after chunk data".to_string());
-        }
-        pos += 2;
+        Ok(reply)
     }
 }
 
 #[cfg(target_env = "ohos")]
 mod platform {
     use super::*;
-    use meow_transport::tls::{TlsConfig, TlsLayer};
-    use meow_transport::{Stream, Transport};
+    use concord_common::redirect::{is_redirect_status, strip_cross_origin};
+    use concord_download::http::Target;
     use serde::Serialize;
     use std::ffi::CString;
     use std::io;
@@ -228,20 +237,10 @@ mod platform {
                 content_type: String::new(),
                 error: msg.into(),
             })
-            .unwrap_or_else(|_| "{\"status\":0,\"body\":\"\",\"error\":\"json encode failed\"}".to_string())
+            .unwrap_or_else(|_| {
+                "{\"status\":0,\"body\":\"\",\"error\":\"json encode failed\"}".to_string()
+            })
         }
-    }
-
-    struct ParsedHttpResponse {
-        status: u16,
-        etag: String,
-        user_info: String,
-        disposition: String,
-        profile_title: String,
-        content_type: String,
-        content_encoding: String,
-        location: String,
-        body: Vec<u8>,
     }
 
     fn effective_net_id(requested: i32) -> i32 {
@@ -274,7 +273,9 @@ mod platform {
             )
         };
         if rc != 0 || res.is_null() {
-            return Err(io::Error::other(format!("getaddressesbyname failed: rc={rc}")));
+            return Err(io::Error::other(format!(
+                "getaddressesbyname failed: rc={rc}"
+            )));
         }
         let mut ips = Vec::new();
         let mut cursor = res;
@@ -354,7 +355,11 @@ mod platform {
         Ok(public)
     }
 
-    async fn connect_direct_tcp(ips: &[IpAddr], port: u16, net_id: i32) -> Result<TcpStream, String> {
+    async fn connect_direct_tcp(
+        ips: &[IpAddr],
+        port: u16,
+        net_id: i32,
+    ) -> Result<TcpStream, String> {
         let mut last_err = String::from("connect failed");
         for ip in ips {
             let addr = SocketAddr::new(*ip, port);
@@ -392,7 +397,9 @@ mod platform {
         loop {
             let remaining = MAX_HEADER_BYTES.saturating_sub(head.len());
             if remaining == 0 {
-                return Err(format!("HTTP response headers exceed {MAX_HEADER_BYTES} bytes"));
+                return Err(format!(
+                    "HTTP response headers exceed {MAX_HEADER_BYTES} bytes"
+                ));
             }
             let start = head.len();
             (&mut *reader)
@@ -416,7 +423,7 @@ mod platform {
         url: &Url,
         proxy_port: i32,
         net_id: i32,
-    ) -> Result<(Box<dyn Stream>, bool), String> {
+    ) -> Result<TcpStream, String> {
         let scheme = url.scheme();
         if scheme != "http" && scheme != "https" {
             return Err("invalid subscription URL scheme".to_string());
@@ -425,7 +432,9 @@ mod platform {
             .host_str()
             .ok_or_else(|| "empty host in url".to_string())?;
         let host_sni = host_raw.trim_start_matches('[').trim_end_matches(']');
-        if is_disallowed_hostname(host_sni) {
+        if is_disallowed_hostname(host_sni)
+            || host_sni.parse::<IpAddr>().is_ok_and(|ip| !is_public_ip(ip))
+        {
             return Err("订阅目标命中私网或保留地址".to_string());
         }
         let port = url
@@ -445,7 +454,7 @@ mod platform {
             .map_err(|e| format!("connect to local proxy failed: {e}"))?;
 
             if !is_https {
-                return Ok((Box::new(tcp), true));
+                return Ok(tcp);
             }
 
             let authority = format!("{host_raw}:{port}");
@@ -476,247 +485,10 @@ mod platform {
             if !(200..300).contains(&code) {
                 return Err(format!("proxy CONNECT HTTP {code}"));
             }
-            let tcp = reader.into_inner();
-            let tls_stream = upgrade_tls(Box::new(tcp), host_sni).await?;
-            return Ok((tls_stream, false));
+            return Ok(reader.into_inner());
         }
-
         let ips = resolve_target_ips(url, net_id).await?;
-        let tcp = connect_direct_tcp(&ips, port, net_id).await?;
-        if is_https {
-            let tls_stream = upgrade_tls(Box::new(tcp), host_sni).await?;
-            Ok((tls_stream, false))
-        } else {
-            Ok((Box::new(tcp), false))
-        }
-    }
-
-    async fn upgrade_tls(inner: Box<dyn Stream>, sni: &str) -> Result<Box<dyn Stream>, String> {
-        let mut cfg = TlsConfig::new(sni);
-        cfg.fingerprint = Some("chrome".to_string());
-        cfg.alpn = vec!["http/1.1".to_string()];
-        let tls = TlsLayer::new(&cfg)
-            .map_err(|e| format!("TLS config error for '{sni}': {e}"))?;
-        tokio::time::timeout(
-            Duration::from_secs(TLS_HANDSHAKE_TIMEOUT_SECS),
-            tls.connect(inner),
-        )
-        .await
-        .map_err(|_| format!("TLS handshake to {sni} timed out"))?
-        .map_err(|e| format!("TLS handshake to {sni}: {e}"))
-    }
-
-    async fn read_body_bytes(
-        reader: &mut (impl AsyncBufRead + Unpin),
-        content_length: Option<usize>,
-        chunked: bool,
-    ) -> Result<Vec<u8>, String> {
-        if chunked {
-            let mut body = Vec::new();
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                (&mut *reader)
-                    .take(MAX_CHUNK_LINE_BYTES as u64)
-                    .read_until(b'\n', &mut line)
-                    .await
-                    .map_err(|e| format!("read chunk header failed: {e}"))?;
-                let size_line = line
-                    .strip_suffix(b"\r\n")
-                    .or_else(|| line.strip_suffix(b"\n"))
-                    .ok_or_else(|| "incomplete chunk-size line".to_string())?;
-                let size_str = std::str::from_utf8(size_line)
-                    .map_err(|_| "non-UTF-8 chunk size".to_string())?;
-                let hex = size_str.split(';').next().unwrap_or("").trim();
-                let size = usize::from_str_radix(hex, 16)
-                    .map_err(|_| format!("invalid chunk size: {hex}"))?;
-                if size == 0 {
-                    return Ok(body);
-                }
-                if body.len().saturating_add(size) > MAX_WIRE_BYTES {
-                    return Err(format!("response exceeds {MAX_FETCH_BYTES} byte limit"));
-                }
-                let start = body.len();
-                body.resize(start + size, 0);
-                reader
-                    .read_exact(&mut body[start..])
-                    .await
-                    .map_err(|e| format!("read chunk body failed: {e}"))?;
-                let mut crlf = [0u8; 2];
-                reader
-                    .read_exact(&mut crlf)
-                    .await
-                    .map_err(|e| format!("read chunk CRLF failed: {e}"))?;
-                if &crlf != b"\r\n" {
-                    return Err("invalid chunk terminator".to_string());
-                }
-            }
-        }
-
-        if let Some(len) = content_length {
-            if len > MAX_WIRE_BYTES {
-                return Err(format!("response exceeds {MAX_FETCH_BYTES} byte limit"));
-            }
-            let mut body = vec![0u8; len];
-            reader
-                .read_exact(&mut body)
-                .await
-                .map_err(|e| format!("read response body failed: {e}"))?;
-            return Ok(body);
-        }
-
-        let mut body = Vec::new();
-        (&mut *reader)
-            .take((MAX_WIRE_BYTES + 1) as u64)
-            .read_to_end(&mut body)
-            .await
-            .map_err(|e| format!("read response body failed: {e}"))?;
-        if body.len() > MAX_WIRE_BYTES {
-            return Err(format!("response exceeds {MAX_FETCH_BYTES} byte limit"));
-        }
-        Ok(body)
-    }
-
-    async fn perform_single_http(
-        url: &Url,
-        ua: &str,
-        auth_header: Option<&str>,
-        proxy_port: i32,
-        net_id: i32,
-    ) -> Result<ParsedHttpResponse, String> {
-        let (stream, use_absolute_uri) = open_transport_stream(url, proxy_port, net_id).await?;
-        let host_raw = url.host_str().unwrap_or("");
-        let host_header = match url.port() {
-            Some(p) => format!("{host_raw}:{p}"),
-            None => host_raw.to_string(),
-        };
-        let target = if use_absolute_uri {
-            let mut u = url.clone();
-            u.set_fragment(None);
-            u.to_string()
-        } else {
-            let path = if url.path().is_empty() { "/" } else { url.path() };
-            match url.query() {
-                Some(q) => format!("{path}?{q}"),
-                None => path.to_string(),
-            }
-        };
-
-        let mut req = format!(
-            "GET {target} HTTP/1.1\r\n\
-             Host: {host_header}\r\n\
-             User-Agent: {ua}\r\n\
-             Accept: */*\r\n\
-             Accept-Encoding: gzip, deflate\r\n\
-             Connection: close\r\n"
-        );
-        if let Some(auth) = auth_header {
-            req.push_str("Authorization: ");
-            req.push_str(auth);
-            req.push_str("\r\n");
-        }
-        req.push_str("\r\n");
-
-        let mut reader = BufReader::new(stream);
-        reader
-            .get_mut()
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| format!("write request failed: {e}"))?;
-        reader
-            .get_mut()
-            .flush()
-            .await
-            .map_err(|e| format!("flush request failed: {e}"))?;
-
-        let head = read_head_bytes(&mut reader).await?;
-        let mut headers = [httparse::EMPTY_HEADER; 64];
-        let mut resp = httparse::Response::new(&mut headers);
-        let parsed = resp
-            .parse(&head)
-            .map_err(|e| format!("response parse error: {e}"))?;
-        if parsed.is_partial() {
-            return Err("incomplete HTTP response".to_string());
-        }
-        let status = resp
-            .code
-            .ok_or_else(|| "response missing status code".to_string())?;
-
-        let mut etag = String::new();
-        let mut user_info = String::new();
-        let mut disposition = String::new();
-        let mut profile_title = String::new();
-        let mut content_type = String::new();
-        let mut content_encoding = String::new();
-        let mut location = String::new();
-        let mut content_length: Option<usize> = None;
-        let mut chunked = false;
-
-        for h in resp.headers.iter() {
-            let Ok(v) = std::str::from_utf8(h.value) else {
-                continue;
-            };
-            let v = v.trim();
-            if h.name.eq_ignore_ascii_case("etag") && etag.is_empty() {
-                etag = v.to_string();
-            } else if h.name.eq_ignore_ascii_case("subscription-userinfo") && user_info.is_empty() {
-                user_info = v.to_string();
-            } else if h.name.eq_ignore_ascii_case("content-disposition") && disposition.is_empty()
-            {
-                disposition = v.to_string();
-            } else if h.name.eq_ignore_ascii_case("profile-title") && profile_title.is_empty() {
-                profile_title = v.to_string();
-            } else if h.name.eq_ignore_ascii_case("content-type") && content_type.is_empty() {
-                content_type = v.to_string();
-            } else if h.name.eq_ignore_ascii_case("content-encoding") && content_encoding.is_empty()
-            {
-                content_encoding = v.to_string();
-            } else if h.name.eq_ignore_ascii_case("location") && location.is_empty() {
-                location = v.to_string();
-            } else if h.name.eq_ignore_ascii_case("content-length") {
-                let len = v
-                    .parse::<usize>()
-                    .map_err(|_| "invalid Content-Length header".to_string())?;
-                content_length = Some(len);
-            } else if h.name.eq_ignore_ascii_case("transfer-encoding")
-                && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))
-            {
-                chunked = true;
-            }
-        }
-
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            return Ok(ParsedHttpResponse {
-                status,
-                etag,
-                user_info,
-                disposition,
-                profile_title,
-                content_type,
-                content_encoding,
-                location,
-                body: Vec::new(),
-            });
-        }
-
-        if let Some(len) = content_length {
-            if len > MAX_WIRE_BYTES {
-                return Err(format!("response exceeds {MAX_FETCH_BYTES} byte limit"));
-            }
-        }
-
-        let wire_body = read_body_bytes(&mut reader, content_length, chunked).await?;
-        Ok(ParsedHttpResponse {
-            status,
-            etag,
-            user_info,
-            disposition,
-            profile_title,
-            content_type,
-            content_encoding,
-            location,
-            body: wire_body,
-        })
+        connect_direct_tcp(&ips, port, net_id).await
     }
 
     async fn fetch_inner(
@@ -736,14 +508,6 @@ mod platform {
         if initial_url.scheme() != "http" && initial_url.scheme() != "https" {
             return FetchReply::err(0, "invalid url scheme");
         }
-        let initial_host = match initial_url.host_str() {
-            Some(h) if !h.is_empty() => h
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_string(),
-            _ => return FetchReply::err(0, "empty host in url"),
-        };
-        let initial_was_https = initial_url.scheme() == "https";
         let ua = {
             let t = user_agent.trim();
             if t.is_empty() {
@@ -758,40 +522,51 @@ mod platform {
             effective_net_id(physical_net_id)
         };
 
+        let mut headers = vec![
+            ("User-Agent".to_string(), ua),
+            ("Accept".into(), "*/*".into()),
+            ("Accept-Encoding".into(), "gzip, deflate".into()),
+        ];
+        if !auth_header.is_empty() {
+            headers.push(("Authorization".into(), auth_header));
+        }
         let mut current = initial_url;
         let mut redirects = 0usize;
         loop {
-            let cur_host = current
-                .host_str()
-                .unwrap_or("")
-                .trim_start_matches('[')
-                .trim_end_matches(']');
-            let send_auth = if auth_header.is_empty() {
-                None
-            } else if same_or_subdomain(cur_host, &initial_host)
-                && (!initial_was_https || current.scheme() == "https")
-            {
-                Some(auth_header.as_str())
-            } else {
-                None
+            if !current.username().is_empty() || current.password().is_some() {
+                return FetchReply::err(0, "unexpected URL credentials");
+            }
+            let mut target = match Target::from_url(&current) {
+                Ok(t) => t,
+                Err(e) => return FetchReply::err(0, e.to_string()),
             };
-
-            let resp = match perform_single_http(&current, &ua, send_auth, proxy_port, net_id).await
-            {
+            if !target.tls && (1..=65535).contains(&proxy_port) {
+                current.set_fragment(None);
+                target.path = current.to_string();
+            }
+            let stream = match open_transport_stream(&current, proxy_port, net_id).await {
+                Ok(tcp) => tcp,
+                Err(e) => return FetchReply::err(0, e),
+            };
+            let resp = match exchange::get(Box::new(stream), &target, &headers).await {
                 Ok(r) => r,
                 Err(e) => return FetchReply::err(0, e),
             };
-
-            if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            if is_redirect_status(resp.status) {
                 if redirects >= MAX_REDIRECTS {
                     return FetchReply::err(resp.status, "stopped after 5 redirects");
                 }
                 if resp.location.is_empty() {
-                    return FetchReply::err(resp.status, format!("HTTP {} redirect without Location", resp.status));
+                    return FetchReply::err(
+                        resp.status,
+                        format!("HTTP {} redirect without Location", resp.status),
+                    );
                 }
                 let next = match current.join(&resp.location) {
                     Ok(u) => u,
-                    Err(e) => return FetchReply::err(resp.status, format!("invalid redirect URL: {e}")),
+                    Err(e) => {
+                        return FetchReply::err(resp.status, format!("invalid redirect URL: {e}"));
+                    }
                 };
                 if next.scheme() != "http" && next.scheme() != "https" {
                     return FetchReply::err(resp.status, "redirect to disallowed scheme");
@@ -799,12 +574,17 @@ mod platform {
                 if next.host_str().unwrap_or("").is_empty() {
                     return FetchReply::err(resp.status, "empty host in redirect URL");
                 }
+                let next_target = match Target::from_url(&next) {
+                    Ok(t) => t,
+                    Err(e) => return FetchReply::err(resp.status, e.to_string()),
+                };
+                strip_cross_origin(&mut headers, &target.origin(), &next_target.origin());
                 current = next;
                 redirects += 1;
                 continue;
             }
 
-            let decoded = match apply_content_encoding(resp.body, &resp.content_encoding) {
+            let decoded = match apply_content_encoding(resp.body) {
                 Ok(b) => b,
                 Err(e) => return FetchReply::err(resp.status, e),
             };
@@ -813,7 +593,8 @@ mod platform {
                 return FetchReply::err(resp.status, format!("HTTP {}", resp.status));
             }
 
-            let body_text = String::from_utf8_lossy(&decoded).into_owned();
+            let body_text = String::from_utf8(decoded)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
             return serde_json::to_string(&FetchReply {
                 status: resp.status,
                 body: body_text,
@@ -838,16 +619,24 @@ mod platform {
         let u = raw_url.to_string();
         let ua = user_agent.to_string();
         let auth = auth_header.to_string();
-        match crate::meow_native::block_on(async move {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        let Ok(rt) = rt else {
+            return FetchReply::err(0, "runtime build failed");
+        };
+        match rt.block_on(async move {
             tokio::time::timeout(
                 Duration::from_secs(DOWNLOAD_TIMEOUT_SECS),
                 fetch_inner(u, ua, auth, proxy_port, physical_net_id),
             )
             .await
         }) {
-            Ok(Ok(reply)) => reply,
-            Ok(Err(_)) => FetchReply::err(0, format!("request timed out after {DOWNLOAD_TIMEOUT_SECS}s")),
-            Err(e) => FetchReply::err(0, format!("runtime error: {e}")),
+            Ok(reply) => reply,
+            Err(_) => FetchReply::err(
+                0,
+                format!("request timed out after {DOWNLOAD_TIMEOUT_SECS}s"),
+            ),
         }
     }
 }
@@ -881,43 +670,76 @@ mod tests {
         assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
         assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(198, 19, 255, 254))));
         assert!(!is_public_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-        assert!(!is_public_ip(IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1))));
-        assert!(!is_public_ip(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1))));
+        assert!(!is_public_ip(IpAddr::V6(Ipv6Addr::new(
+            0xfc00, 0, 0, 0, 0, 0, 0, 1
+        ))));
+        assert!(!is_public_ip(IpAddr::V6(Ipv6Addr::new(
+            0xfe80, 0, 0, 0, 0, 0, 0, 1
+        ))));
 
         assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
         assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
-        assert!(is_public_ip(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111))));
+        assert!(is_public_ip(IpAddr::V6(Ipv6Addr::new(
+            0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111
+        ))));
     }
 
-    #[test]
-    fn same_or_subdomain_matches_exact_and_child_only() {
-        assert!(same_or_subdomain("sub.example.com", "example.com"));
-        assert!(same_or_subdomain("EXAMPLE.COM", "example.com"));
-        assert!(!same_or_subdomain("evil-example.com", "example.com"));
-        assert!(!same_or_subdomain("other.net", "example.com"));
-    }
-
-    #[test]
-    fn parse_chunked_bytes_decodes_valid_and_rejects_oversize() {
-        let wire = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n";
-        assert_eq!(parse_chunked_bytes(wire, 1024).unwrap(), b"hello world");
-        assert!(parse_chunked_bytes(wire, 8).is_err());
+    #[tokio::test]
+    async fn concord_download_preserves_metadata_and_enforces_limits() {
+        use concord_download::http::Target;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn run(reply: &'static [u8]) -> Result<exchange::Reply, String> {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let task = tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                let n = server.read(&mut buf).await.unwrap();
+                assert!(buf[..n].starts_with(b"GET /profile?version=1 HTTP/1.1\r\n"));
+                server.write_all(reply).await.unwrap();
+            });
+            let target = Target::parse("http://test.invalid/profile?version=1#unused").unwrap();
+            let result = exchange::get(Box::new(client), &target, &[]).await;
+            task.await.unwrap();
+            result
+        }
+        let r = run(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nProfile-Title: title\r\nETag: v1\r\nSubscription-Userinfo: total=10\r\nContent-Type: text/plain\r\nContent-Disposition: attachment\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n").await.unwrap();
+        assert_eq!(r.body, b"hello world");
+        assert_eq!(r.user_info, "total=10");
+        assert_eq!(r.etag, "v1");
+        assert_eq!(r.profile_title, "title");
+        assert_eq!(r.disposition, "attachment");
+        assert_eq!(r.content_type, "text/plain");
+        let r = run(b"HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 99999999\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(r.location, "/new");
+        assert!(
+            run(b"HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n")
+                .await
+                .is_err()
+        );
+        assert!(
+            run(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc")
+                .await
+                .is_err()
+        );
     }
 
     #[test]
     fn apply_content_encoding_handles_gzip_and_plaintext() {
         let payload = b"proxies:\n";
         assert_eq!(
-            apply_content_encoding(payload.to_vec(), "").unwrap(),
+            apply_content_encoding(payload.to_vec()).unwrap(),
             payload
         );
         // Stored gzip frame of "hello"
-        let mut gz = vec![0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0, 0x01, 0x05, 0x00, 0xfa, 0xff];
+        let mut gz = vec![
+            0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0, 0x01, 0x05, 0x00, 0xfa, 0xff,
+        ];
         gz.extend_from_slice(b"hello");
         // Append CRC32(0x3610a686) and ISIZE(5) in LE
         gz.extend_from_slice(&0x3610_a686u32.to_le_bytes());
         gz.extend_from_slice(&5u32.to_le_bytes());
-        assert_eq!(apply_content_encoding(gz.clone(), "").unwrap(), b"hello");
-        assert_eq!(apply_content_encoding(gz, "gzip").unwrap(), b"hello");
+        assert!(apply_content_encoding(vec![0; MAX_FETCH_BYTES + 1]).is_err());
+        assert_eq!(apply_content_encoding(gz).unwrap(), b"hello");
     }
 }

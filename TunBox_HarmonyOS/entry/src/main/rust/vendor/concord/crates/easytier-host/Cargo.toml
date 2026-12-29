@@ -1,0 +1,26 @@
+[package]
+name = "concord-easytier-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Loads Concord's EasyTier library and calls it through a safe interface"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+testing = []
+
+[dependencies]
+concord-dylib = { workspace = true }
+concord-easytier-abi = { workspace = true }
+concord-platform = { workspace = true }
+libloading = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

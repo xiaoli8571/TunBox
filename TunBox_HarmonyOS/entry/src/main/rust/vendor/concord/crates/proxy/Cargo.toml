@@ -1,0 +1,98 @@
+[package]
+name = "concord-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Outbound proxy protocols for Concord"
+repository.workspace = true
+
+[features]
+server = ["dep:flate2", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:ml-kem", "dep:percent-encoding", "dep:regex", "dep:serde"]
+testing = ["concord-common/testing", "concord-transport/testing"]
+# The entry points the targets in `fuzz/` drive.
+fuzzing = ["server", "concord-common/fuzzing"]
+
+[lib]
+doctest = false
+
+[dependencies]
+concord-common = { workspace = true, features = ["io"] }
+concord-easytier-host = { workspace = true }
+concord-config = { workspace = true }
+concord-net = { workspace = true }
+concord-platform = { workspace = true }
+concord-tls = { workspace = true }
+concord-transport = { workspace = true }
+concord-quic = { workspace = true }
+concord-netstack = { workspace = true }
+tokio = { workspace = true, features = ["fs", "net", "time", "io-util", "macros", "rt", "sync"] }
+tokio-util = { workspace = true }
+async-trait = { workspace = true }
+futures-util = { workspace = true }
+bytes = { workspace = true }
+arc-swap = { workspace = true }
+shadowsocks = { workspace = true, features = ["aead-cipher", "aead-cipher-extra", "aead-cipher-2022", "aead-cipher-2022-extra", "stream-cipher"] }
+quinn = { workspace = true }
+quinn-proto = { workspace = true }
+h3 ={ workspace = true }
+h3-quinn = { workspace = true }
+rustls = { workspace = true }
+http = { workspace = true }
+h2 = { workspace = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+percent-encoding = { workspace = true, optional = true }
+regex = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+rcgen = { workspace = true }
+x509-parser = { workspace = true }
+time = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+shake = { workspace = true }
+md-5 = { workspace = true }
+hmac = { workspace = true }
+blake2 = { workspace = true }
+blake3 = { workspace = true }
+aes = { workspace = true }
+chacha20poly1305 = { workspace = true }
+chacha20 = { workspace = true }
+ml-kem = { workspace = true, optional = true }
+crc32fast = { workspace = true }
+aws-lc-rs = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+num-bigint = { workspace = true }
+rand = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+indexmap = { workspace = true }
+gotatun = { workspace = true }
+lzokay-native = { workspace = true }
+ipnetwork = { workspace = true }
+argon2 = { workspace = true }
+russh = { workspace = true }
+hickory-proto = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+concord-common = { workspace = true, features = ["io", "fuzzing"] }
+concord-easytier-host = { workspace = true, features = ["testing"] }
+h2 = { workspace = true }
+concord-test-support = { workspace = true, features = ["tls"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
+concord-dns = { workspace = true }
+tempfile = { workspace = true }
+rustls = { workspace = true, features = ["concord-test-ech-retry"] }
+tokio-rustls = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tun-rs = { workspace = true }
+
+[lints]
+workspace = true

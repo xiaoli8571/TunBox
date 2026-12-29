@@ -1,0 +1,37 @@
+[package]
+name = "concord-rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Rule compiler and route program for Concord"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+concord-common = { workspace = true, features = ["zstd"] }
+concord-config = { workspace = true }
+regex = { workspace = true }
+regex-syntax = { workspace = true }
+fancy-regex = { workspace = true }
+aho-corasick = { workspace = true }
+maxminddb = { workspace = true }
+prost = { workspace = true }
+ruzstd = { workspace = true }
+arc-swap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+indexmap = { workspace = true }
+smallvec = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+concord-platform = { workspace = true }
+tempfile = { workspace = true }
+rand = { workspace = true }
+
+[lints]
+workspace = true

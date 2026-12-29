@@ -3,6 +3,7 @@
 //! Linked by CMake against `libace_napi.z.so`, `libhilog_ndk.z.so`, and
 //! `libnet_connection.so` on `aarch64-unknown-linux-ohos`.
 
+#![allow(unsafe_code, reason = "HarmonyOS native ABI boundary")]
 #![cfg(target_env = "ohos")]
 #![allow(non_camel_case_types)]
 
@@ -65,7 +66,7 @@ pub struct HiDebug_NativeMemInfo {
     pub private_clean: u32,
 }
 
-extern "C" {
+unsafe extern "C" {
     pub fn napi_define_properties(
         env: napi_env,
         object: napi_value,

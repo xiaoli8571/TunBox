@@ -1,20 +1,257 @@
+[workspace]
+resolver = "3"
+members = [
+    "vendor/concord/crates/common",
+    "vendor/concord/crates/config",
+    "vendor/concord/crates/rules",
+    "vendor/concord/crates/platform",
+    "vendor/concord/crates/dylib",
+    "vendor/concord/crates/easytier-abi",
+    "vendor/concord/crates/easytier-host",
+    "vendor/concord/crates/tsnet",
+    "vendor/concord/crates/net",
+    "vendor/concord/crates/tls",
+    "vendor/concord/crates/transport",
+    "vendor/concord/crates/quic",
+    "vendor/concord/crates/mesh",
+    "vendor/concord/crates/proxy",
+    "vendor/concord/crates/dns",
+    "vendor/concord/crates/download",
+    "vendor/concord/crates/group",
+    "vendor/concord/crates/tunnel",
+    "vendor/concord/crates/mitm",
+    "vendor/concord/crates/inbound",
+    "vendor/concord/crates/netstack",
+    "vendor/concord/crates/tun",
+    "vendor/concord/crates/engine",
+    "vendor/concord/crates/proto",
+    "vendor/concord/crates/api",
+    "vendor/concord/crates/controller",
+    "vendor/concord/crates/rpc",
+    "vendor/concord/crates/ipc",
+    "vendor/concord/crates/ffi",
+    "vendor/concord/crates/embed",
+    "vendor/concord/crates/test-support",
+    ".",
+]
+exclude = ["vendor/concord/vendor/boring", "vendor/concord/vendor/cpufeatures", "vendor/concord/vendor/gotatun", "vendor/concord/vendor/h3", "vendor/concord/vendor/h3-quinn", "vendor/concord/vendor/h2", "vendor/concord/vendor/mio", "vendor/concord/vendor/quinn", "vendor/concord/vendor/quinn-proto", "vendor/concord/vendor/rustls", "vendor/concord/vendor/shadowsocks", "vendor/concord/vendor/tokio", "vendor/concord/vendor/tun-rs"]
+
+[workspace.package]
+version = "0.1.1"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+publish = false
+repository = "https://github.com/concord-net/concord"
+
+[workspace.dependencies]
+concord-common = { path = "vendor/concord/crates/common", default-features = false }
+concord-config = { path = "vendor/concord/crates/config" }
+concord-rules = { path = "vendor/concord/crates/rules" }
+concord-dylib = { path = "vendor/concord/crates/dylib" }
+concord-easytier-abi = { path = "vendor/concord/crates/easytier-abi" }
+concord-easytier-host = { path = "vendor/concord/crates/easytier-host" }
+concord-tsnet = { path = "vendor/concord/crates/tsnet" }
+concord-platform = { path = "vendor/concord/crates/platform" }
+concord-net = { path = "vendor/concord/crates/net" }
+concord-tls = { path = "vendor/concord/crates/tls" }
+concord-transport = { path = "vendor/concord/crates/transport" }
+concord-quic = { path = "vendor/concord/crates/quic" }
+concord-proxy = { path = "vendor/concord/crates/proxy" }
+concord-dns = { path = "vendor/concord/crates/dns" }
+concord-download = { path = "vendor/concord/crates/download" }
+concord-group = { path = "vendor/concord/crates/group" }
+concord-tunnel = { path = "vendor/concord/crates/tunnel" }
+concord-mitm = { path = "vendor/concord/crates/mitm", default-features = false }
+concord-inbound = { path = "vendor/concord/crates/inbound" }
+concord-mesh = { path = "vendor/concord/crates/mesh" }
+concord-netstack = { path = "vendor/concord/crates/netstack" }
+concord-tun = { path = "vendor/concord/crates/tun" }
+concord-engine = { path = "vendor/concord/crates/engine", default-features = false }
+concord-api = { path = "vendor/concord/crates/api" }
+concord-proto = { path = "vendor/concord/crates/proto" }
+concord-controller = { path = "vendor/concord/crates/controller" }
+concord-rpc = { path = "vendor/concord/crates/rpc" }
+concord-ipc = { path = "vendor/concord/crates/ipc" }
+concord-ffi = { path = "vendor/concord/crates/ffi" }
+concord-embed = { path = "vendor/concord/crates/embed" }
+concord-test-support = { path = "vendor/concord/crates/test-support" }
+
+# Runtime. tokio >= 1.54.1 fixes a timer race that caused a use-after-free
+# (GHSA-5wjr-9356-4wc8).
+mio = { version = "1.2.4", default-features = false, features = ["os-poll", "os-ext"] }
+tokio = { version = "1.54.1", default-features = false }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+pin-project-lite = "0.2"
+async-trait = "0.1"
+bytes = "1"
+arc-swap = "1.9.3"
+dashmap = "6"
+socket2 = { version = "0.6.5", features = ["all"] }
+libc = "0.2"
+rustix = "1"
+libloading = "0.9"
+tikv-jemallocator = { version = "0.7.0", default-features = false }
+tikv-jemalloc-sys = { version = "0.7.1", default-features = false }
+windows-sys = "0.61"
+
+# Serialization and config.
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+schemars = "1.2.3"
+age = { version = "0.13.0", default-features = false, features = ["armor", "legacy-decrypt"] }
+granit-parser = { version = "=2.0.0", default-features = false, features = ["std", "error_messages"] }
+indexmap = { version = "2", features = ["serde"] }
+
+# Matching
+regex = "1.13.1"
+fancy-regex = "0.20"
+aho-corasick = "1.1.5"
+regex-syntax = "0.8.11"
+maxminddb = "0.32"
+prost = "0.14.4"
+ruzstd = "0.9.1"
+simdutf8 = "0.1.5"
+
+# TLS and QUIC
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "aws-lc-rs"] }
+boring = "=5.4.0"
+boring-sys = "5.4"
+tokio-boring = "5.3"
+quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio"] }
+quinn-proto = { version = "0.11.19", default-features = false }
+h3 = "=0.0.8"
+h3-quinn = "=0.0.10"
+
+# Protocols
+shadowsocks = { version = "1.25", default-features = false }
+shake = "0.1"
+hyper = { version = "1.12", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http = "1"
+httparse = "1"
+http-body-util = "0.1"
+h2 = "0.4.20"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
+gotatun = { version = "0.10.2", default-features = false, features = ["device", "aws-lc-rs"] }
+ipnetwork = "0.21"
+russh = { version = "0.65.1", default-features = false, features = ["aws-lc-rs"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+
+# Crypto primitives the TLS stacks do not expose
+sha1 = "0.11"
+sha2 = "0.11"
+md-5 = "0.11"
+hmac = "0.13"
+blake2 = "0.11"
+blake3 = "1"
+aes = "0.9"
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
+crc32fast = "1"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "reduced-round", "zeroize"] }
+chacha20 = { version = "0.10", default-features = false, features = ["xchacha"] }
+ml-kem = { version = "0.3", default-features = false, features = ["alloc", "zeroize"] }
+
+# TUN
+tun-rs = { version = "=2.8.16", default-features = false, features = ["async_tokio"] }
+smoltcp = { version = "0.14", default-features = false }
+route_manager = "0.2.17"
+core-foundation = "0.10"
+rtnetlink = "0.24"
+
+# Misc
+base64 = "0.23"
+scopeguard = "1.2"
+clap = { version = "4.5", features = ["derive", "env"] }
+compact_str = { version = "0.10", features = ["serde"] }
+hex = "0.4"
+lzokay-native = { version = "0.2.1", default-features = false, features = ["decompress"] }
+log = "0.4"
+num-bigint = { version = "0.4", default-features = false }
+idna = "1"
+percent-encoding = "2"
+proc-macro2 = { version = "1", default-features = false }
+# Built from the list revision `crates/group/data/public-suffix/VERSION` pins; they move together.
+psl = "=2.1.232"
+quote = { version = "1", default-features = false }
+rand = "0.10"
+smallvec = "1"
+syn = { version = "2", default-features = false }
+thiserror = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry", "fmt"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+tempfile = "3"
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+brotli-decompressor = "6.2"
+x509-parser = { version = "0.18", default-features = false }
+rquickjs = { version = "0.14", default-features = false }
+jaq-core = { version = "3.1", default-features = false, features = ["std"] }
+jaq-std = { version = "3.0", default-features = false, features = ["std", "format", "log", "math", "regex", "time"] }
+jaq-json = { version = "2.0", default-features = false, features = ["std", "sync"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+# TunBox crate uses 0.10 / 0.21 / 0.10 APIs directly alongside Concord's versions.
+[workspace.lints.rust]
+unsafe_code = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+allow_attributes_without_reason = "deny"
+disallowed_methods = "deny"
+undocumented_unsafe_blocks = "deny"
+
+# Fat LTO over BoringSSL and aws-lc takes minutes, so only the release profile
+# pays for it. `dev` keeps the C libraries optimized because the protocol tests
+# run real handshakes.
+
 [package]
 name = "tunbox_core_napi"
-version = "0.9.3"
-edition = "2021"
-description = "TunBox HarmonyOS Rust Core Engine & N-API Bridge (Phases 1, 2, 3)"
+version = "0.9.8"
+edition = "2024"
+rust-version = "1.100"
+description = "TunBox HarmonyOS N-API bridge on the Concord core"
 
 [lib]
 name = "tunbox_core_napi"
 crate-type = ["staticlib", "rlib"]
+doctest = false
 
 [[bin]]
 name = "tunbox-rust-cli"
 path = "src/bin/tunbox_rust_cli.rs"
 
+[[example]]
+name = "concord-loopback"
+path = "examples/concord_loopback.rs"
+required-features = ["loopback-fixture"]
+
+[features]
+loopback-fixture = ["dep:concord-embed", "dep:concord-engine", "dep:concord-api", "dep:concord-platform"]
+
+[target.'cfg(not(target_env = "ohos"))'.dependencies]
+concord-embed = { workspace = true, optional = true }
+concord-engine = { workspace = true, optional = true }
+concord-api = { workspace = true, optional = true }
+concord-platform = { workspace = true, optional = true }
+
+[lints]
+workspace = true
+
 [dependencies]
 aes-gcm = "0.10"
-age = { version = "0.13", default-features = false, features = ["armor", "legacy"] }
+age = { version = "0.13", default-features = false, features = ["armor", "legacy-decrypt"] }
 base64 = "0.21"
 getrandom = "0.2"
 hmac = "0.12"
@@ -22,40 +259,176 @@ indexmap = { version = "2", features = ["serde"] }
 libc = "0.2"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde-saphyr = { version = "=2.0.0", default-features = false, features = ["serialize", "deserialize"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.10"
+hex = "0.4"
 
-# Native packet stack and engine share the same pinned source tree. Keep
-# these platform-specific so the existing Windows host helper still builds.
+concord-config = { path = "vendor/concord/crates/config" }
+
 [target.'cfg(target_env = "ohos")'.dependencies]
+concord-common = { workspace = true, features = ["io"] }
+concord-platform = { workspace = true }
+concord-embed = { workspace = true }
+concord-engine = { workspace = true }
+concord-api = { workspace = true }
 anyhow = "1"
 async-trait = "0.1"
 dashmap = "6"
 httparse = "1"
 parking_lot = "0.12"
-paws_engine = { path = "vendor/paws/crates/paws_engine" }
-paws_model = { path = "vendor/paws/crates/paws_model" }
-paws_vpn = { path = "vendor/paws/crates/paws_vpn" }
-paws_engine_meow = { path = "vendor/paws/crates/paws_engine_meow" }
-meow-api = { path = "vendor/meow/crates/meow-api", default-features = false }
-meow-common = { path = "vendor/meow/crates/meow-common" }
-meow-config = { path = "vendor/meow/crates/meow-config", features = ["anytls", "wireguard", "dns-quic", "trusttunnel", "trusttunnel-h3"] }
-meow-dns = { path = "vendor/meow/crates/meow-dns", features = ["quic-dns"] }
-meow-listener = { path = "vendor/meow/crates/meow-listener" }
-meow-proxy = { path = "vendor/meow/crates/meow-proxy", features = ["anytls", "wireguard", "trusttunnel", "trusttunnel-h3"] }
-meow-transport = { path = "vendor/meow/crates/meow-transport", features = ["tls"] }
-meow-tunnel = { path = "vendor/meow/crates/meow-tunnel" }
-log = "0.4"
-tokio = { version = "1", features = ["full"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["rt", "io"] }
+tracing = { version = "0.1", features = ["std"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "registry", "std", "fmt"] }
 url = "2"
+concord-download.workspace = true
+concord-tls.workspace = true
+http.workspace = true
+
+[dev-dependencies]
+concord-download.workspace = true
+concord-tls.workspace = true
+concord-common = { workspace = true, features = ["io"] }
+http.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "time"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+# cmake-rs builds C at opt-level 1 as CMake Release, which defines NDEBUG; level 0 keeps BoringSSL's asserts in tests.
+
+[profile.dev.package.boring-sys]
+opt-level = 0
 
 [profile.release]
 opt-level = "z"
-lto = true
+lto = "fat"
 codegen-units = 1
-panic = "abort"
-strip = "symbols"
+panic = "unwind"
+strip = true
+
+# hysteria2 upload used about 10% less CPU with the runtime at 3 (Linux arm64, 4 builds); no size change.
+
+[profile.release.package.tokio]
+opt-level = 3
+
+[profile.release.package.mio]
+opt-level = 3
+
+[profile.release.package.bytes]
+opt-level = 3
+
+# `z` everywhere else costs these twice the apply time on a large profile.
+
+[profile.release.package.concord-config]
+opt-level = "s"
+
+[profile.release.package.concord-rules]
+opt-level = "s"
+
+[profile.release.package.concord-tun]
+opt-level = 3
+
+[profile.release.package.concord-netstack]
+opt-level = 3
+
+[profile.release.package.concord-net]
+opt-level = 3
+
+[profile.release.package.concord-tunnel]
+opt-level = 3
+
+[profile.release.package.concord-common]
+opt-level = 3
+
+[profile.release.package.concord-proxy]
+opt-level = 3
+
+[profile.release.package.concord-quic]
+opt-level = 3
+
+[profile.release.package.concord-mesh]
+opt-level = 3
+
+[profile.release.package.concord-transport]
+opt-level = 3
+
+[profile.release.package.concord-tls]
+opt-level = 3
+
+[profile.release.package.concord-inbound]
+opt-level = 3
+
+[profile.release.package.concord-download]
+opt-level = 3
+
+[profile.release.package.concord-group]
+opt-level = 3
+
+[profile.release.package.quinn]
+opt-level = 3
+
+[profile.release.package.quinn-proto]
+opt-level = 3
+
+[profile.release.package.quinn-udp]
+opt-level = 3
+
+[profile.release.package.aes]
+opt-level = 3
+
+[profile.release.package.aes-gcm]
+opt-level = 3
+
+[profile.release.package.ghash]
+opt-level = 3
+
+[profile.release.package.polyval]
+opt-level = 3
+
+[profile.release.package.aws-lc-sys]
+opt-level = 3
+
+[profile.release.package.boring-sys]
+opt-level = 3
+
+# Module and rule validation parses thousands of regexes; 3 cuts ~22 ms on Android arm64 for ~65 KiB.
+
+[profile.release.package.regex-syntax]
+opt-level = 3
+
+[profile.release.package.fancy-regex]
+opt-level = 3
+
+# Inflating is most of an `.mrs` load; 3 takes a 250k-range set from 14 to 7 ms (macOS arm64) for ~32 KiB.
+
+[profile.release.package.ruzstd]
+opt-level = 3
+
+# QuickJS runs the MITM scripts; 2 takes 30-40 % off their JSON and regex work on Android arm64
+# for ~320 KiB.
+
+[profile.release.package.rquickjs-sys]
+opt-level = 2
+
+[patch.crates-io]
+cpufeatures = { path = "vendor/concord/vendor/cpufeatures" }
+gotatun = { path = "vendor/concord/vendor/gotatun" }
+h3 = { path = "vendor/concord/vendor/h3" }
+h3-quinn = { path = "vendor/concord/vendor/h3-quinn" }
+boring = { path = "vendor/concord/vendor/boring" }
+h2 = { path = "vendor/concord/vendor/h2" }
+tun-rs = { path = "vendor/concord/vendor/tun-rs" }
+quinn = { path = "vendor/concord/vendor/quinn" }
+quinn-proto = { path = "vendor/concord/vendor/quinn-proto" }
+shadowsocks = { path = "vendor/concord/vendor/shadowsocks" }
+mio = { path = "vendor/concord/vendor/mio" }
+tokio = { path = "vendor/concord/vendor/tokio" }
+
+rustls = { path = "vendor/concord/vendor/rustls" }

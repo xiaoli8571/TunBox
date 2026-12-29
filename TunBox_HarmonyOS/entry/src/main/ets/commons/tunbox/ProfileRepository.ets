@@ -24,14 +24,8 @@
  * preferences 'tunbox_profiles'        { current: '<id>', autoUpdate: {id:bool} }
  * ```
  *
- * ## 校验（等价 FlClash validateProfile，固定上游 be847366）
- *
- * 1. 原文 temp → 原生 validateProfile（`getProfileBase`，mihomo 同一解析器）；
- *    通过 → 原样落盘；
- * 2. age 加密内容 → 原始 AgeSecretKey 错误回 UI；
- * 3. 其他失败 → `SubConverter`（mihomo `convert.ConvertsV2Ray` 的移植）→ 再原生
- *    校验 → 通过写转换产物；
- * 4. 两者都失败 → 拒绝，**不覆盖已有文件**（旧 profile 保持可用）。
+ * 完整配置优先交给 Concord 校验，失败才尝试分享链接解码。
+ * 两者都失败时不覆盖已有文件。节点数直接取自校验结果，provider 节点另计。
  */
 import { preferences } from '@kit.ArkData';
 import { fileIo as fs } from '@kit.CoreFileKit';
@@ -53,7 +47,7 @@ export class ProfileValidationResult {
   ok: boolean = false;
   /** 面向用户的失败文案（成功为空串，对齐 FlClash validateProfile 的返回） */
   message: string = '';
-  /** 保留兼容：convert 回退已在 Go 内完成（bridge/profile.go），App 不再自转 */
+  /** 保留兼容：转换回退在 Concord 内完成 */
   converted: boolean = false;
   /** age 加密订阅需要密钥（FlClash AgeSecretKeyRequiredException 同构；UI 弹框要 key 后重试） */
   needAgeSecretKey: boolean = false;
@@ -94,7 +88,9 @@ export class ProfileRepository {
     }
     if (ProfileRepository.preparedCache.size >= 8) { ProfileRepository.preparedCache.clear(); }
     ProfileRepository.preparedCache.set(key, prepared);
-    ProfileRepository.preparedCache.set(ProfileRepository.fingerprint(prepared), prepared);
+    if (prepared !== text) {
+      ProfileRepository.preparedCache.set(ProfileRepository.fingerprint(prepared), prepared);
+    }
     return prepared;
   }
 
@@ -366,20 +362,7 @@ export class ProfileRepository {
     }
   }
 
-  /**
-   * 校验并落盘（**FlClash `Profile.saveFile` + controller.validateProfile 同构**，
-   * 固定上游 be847366）。整条链已在原生 `validateProfile` 内实现（bridge/profile.go）：
-   *
-   *   原文 → temp → age 解密（armor 头 + 空 key → 原始 `AgeSecretKeyRequired`）
-   *   → validateConfig（`unmarshalRawConfig`，含 short-id retag）
-   *   → 失败走转换器：`convert.ConvertsV2Ray` → 非空写 `{'proxies':...}` 再校验
-   *   → 仍失败返回**首次** issue → 通过后把最终字节**原样** copy 到
-   *   `profiles/<id>.yaml`（不展开锚点、不规范化）。
-   *
-   * App 侧只做三件事：解包裹层（BodyDispatch 不是准入闸）、把 age 密钥透传、
-   * 把原生错误原样回 UI。没有文本闸（R5 反例：JSON 引号键 / `rules:`-only
-   * 都必须直接交给原生判定），也没有 App 侧二次 convert。
-   */
+  /** 只解开 Base64 YAML 包裹。age 解密、校验、转换回退和原子写入均在原生工作线程完成。 */
   static async validateAndStore(id: string, text: string, ageSecretKey?: string): Promise<ProfileValidationResult> {
     const out = new ProfileValidationResult();
     if (id.length === 0 || text.trim().length === 0) {
@@ -400,7 +383,7 @@ export class ProfileRepository {
     }
     const target = ProfileRepository.pathOf(id);
     try {
-      await coreBridge.validateProfile(candidate, key, target);
+      out.nodeCount = await coreBridge.validateProfile(candidate, key, target);
       out.ok = true;
     } catch (e) {
       // 原生校验失败：错误原文就是用户需要的东西（FlClash 原样抛给 UI，§5.6）
@@ -416,19 +399,7 @@ export class ProfileRepository {
     if (key.trim().length > 0) {
       await ProfileRepository.setAgeSecretKey(id, key);
     }
-    out.nodeCount = await ProfileRepository.countNodes(target);
     return out;
-  }
-
-  /** FlClash `configCountsOf` 口径：节点数 = 内核解析出的 proxies 数（失败不回打校验结果）。 */
-  private static async countNodes(profilePath: string): Promise<number> {
-    try {
-      const base = await coreBridge.getProfileBase(profilePath);
-      return base.proxies;
-    } catch (e) {
-      AppLogger.warn(TAG, `count profile nodes failed: ${AppLogger.errText(e)}`);
-      return 0;
-    }
   }
 }
 

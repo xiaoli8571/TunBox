@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "h2-support",
+    "h2-tests",
+]
+
+# Use Concord's vendored tokio and mio so the suite exercises the same runtime the core ships.
+[patch.crates-io]
+mio = { path = "../mio" }
+tokio = { path = "../tokio" }

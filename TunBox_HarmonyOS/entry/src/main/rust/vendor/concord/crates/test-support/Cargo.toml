@@ -1,0 +1,23 @@
+[package]
+name = "concord-test-support"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Test helpers shared across Concord's crates"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+tls = ["dep:rcgen", "dep:rustls"]
+
+[dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+rcgen = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+
+[lints]
+workspace = true

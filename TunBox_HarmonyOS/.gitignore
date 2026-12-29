@@ -1,3 +1,8 @@
 # Local device signing configuration contains signing credentials.
 # Keep this exclusion in the repository, not only in .git/info/exclude.
 .device-signing.local.json5
+
+# Shared Rust/Cargo build cache and local packages.
+/.cargo-target/
+/entry/src/main/rust/target/
+/dist/

@@ -43,6 +43,7 @@ const TAB_SETTINGS = 2;
 struct MainPage {
   @StorageLink('theme_revision') themeRevision: number = 0;
   @StorageLink('floating_quick_launch_enabled') floatingQuickLaunchEnabled: boolean = false;
+  @StorageProp('tb_ui_memory_pressure_seq') @Watch('onMemoryPressure') memoryPressureSeq: number = 0;
   /** 当前页签（AppStorage 真相源：外部入口可写 'tb_main_tab' 直接跳页签） */
   @StorageLink('tb_main_tab') @Watch('onTabChanged') activeIndex: number = TAB_HOME;
   /** 已创建过的页签（懒挂载 + 常驻） */
@@ -170,6 +171,33 @@ struct MainPage {
         this.leavingTab = -1;
       }
     }, 16);
+  }
+
+  /** Drop hidden tab component trees when the system reports low memory. */
+  private onMemoryPressure(): void {
+    if (this.memoryPressureSeq <= 0 || this.activeIndex < 0 || this.activeIndex >= TAB_COUNT) {
+      return;
+    }
+    if (this.tabAnimTimer >= 0) {
+      clearTimeout(this.tabAnimTimer);
+      this.tabAnimTimer = -1;
+    }
+    this.tabAnimSeq += 1;
+    this.prevTab = this.activeIndex;
+    this.leavingTab = -1;
+
+    const retained: boolean[] = [false, false, false];
+    // HomePage owns the in-flight start flow. Keep it mounted until that
+    // request settles so memory trimming cannot cancel a queued node wait.
+    retained[TAB_HOME] = this.activeIndex === TAB_HOME
+      || (AppStorage.get<boolean>('tb_ui_home_connect_pending') ?? false);
+    retained[this.activeIndex] = true;
+    this.visited = retained;
+
+    const opacity: number[] = [0, 0, 0];
+    opacity[this.activeIndex] = 1;
+    this.tabOpacity = opacity;
+    this.tabOffset = [0, 0, 0];
   }
 
   /**

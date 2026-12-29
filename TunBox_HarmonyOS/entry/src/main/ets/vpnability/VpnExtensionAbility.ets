@@ -1089,7 +1089,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
     const snapshot = this.networkWatcher?.readPhysicalSnapshot();
     if (snapshot === undefined || snapshot === null || snapshot.netId <= 0
       || !coreBridge.setPhysicalNetId(snapshot.netId, snapshot.dnsServers)) {
-      throw new Error('未找到可用于 Meow 的物理网络');
+      throw new Error('未找到可用于 Concord 的物理网络');
     }
     // Startup already consumed this network and its DNS; do not replay an older queued snapshot.
     this.appliedNetwork = snapshot;
@@ -1153,7 +1153,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
   private async applyNetworkUpdate(next: NetworkSnapshot, resetFlows: boolean, generation: number): Promise<void> {
     try {
       if (next.netId <= 0 || !coreBridge.setPhysicalNetId(next.netId, next.dnsServers)) {
-        throw new Error('Meow 无法绑定物理网络');
+        throw new Error('Concord 无法绑定物理网络');
       }
       const ok = await coreBridge.updateNetwork(next.dnsServers, resetFlows);
       if (generation !== this.lifecycleGeneration || this.stopped) { return; }
@@ -1369,13 +1369,14 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       // 任一未完整读取的句柄都可能是 VPN。仍继续检查其它句柄，明确的正证据优先。
       let complete = true;
       for (const handle of nets) {
-        if (handle === null || handle === undefined || handle.netId === 0) {
+        if (handle === null || handle === undefined || !Number.isInteger(handle.netId) || handle.netId <= 0) {
           complete = false;
           continue;
         }
         try {
           const caps = connection.getNetCapabilitiesSync(handle);
           const bearers = caps.bearerTypes || [];
+          if (bearers.length === 0) { complete = false; }
           for (const bearer of bearers) {
             if ((bearer as number) === 4) {
               this.sawVpnBearerOnce = true;
@@ -1438,8 +1439,11 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
           }
           return;
         }
+        // 首次缺失先撤销「已连接」展示。连续两次确认才重建，不改进程心跳。
+        this.writeStatus('recovering', false, 'vpn-interface-unconfirmed');
         AppLogger.warn(TAG,
           `system VPN interface missing (${this.vpnBearerLossStrikes}/${CORE_DEATH_CONFIRMATIONS}), awaiting confirmation`);
+        return;
       }
       coreBridge.isCoreAlive().then((alive: boolean): void => {
         if (this.connection === null || this.recoveryRunning || this.rebuilding || !this.networkAvailable
@@ -1448,7 +1452,9 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
         }
         if (alive) {
           this.networkUpdateWaitingForCore = false;
-          if (this.lastStatus && !this.lastStatus.coreAlive) {
+          // 内核还活着无法证明系统接口已回来。也防止上轮的迟到结果覆盖新状态。
+          if (this.lastStatus && !this.lastStatus.coreAlive && this.vpnBearerLossStrikes === 0
+            && (this.lastStatus.detail !== 'vpn-interface-unconfirmed' || vpnActive === true)) {
             this.writeStatus('running', true, 'core-alive');
           }
           this.coreDeathStrikes = 0;
@@ -2033,7 +2039,7 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
       this.platformTunFd = tunFd;
       AppLogger.info(TAG, 'TUN created');
 
-      // 保留系统进程保护；Meow 的每个出站 socket 仍须先绑定物理网络。
+      // 保留系统进程保护；Concord 的每个出站 socket 仍须先绑定物理网络。
       await this.connection.protectProcessNet();
       if (this.isSupersededOrStopped()) {
         await this.cleanupResources();
@@ -2143,7 +2149,8 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
    * 杀掉，持久化 `desiredConnected=true` 保持完整，UI 侧会准确同步真实状态或按有界策略恢复。
    */
   onMemoryLevel(level: number): void {
-    if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL) {
+    if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_CRITICAL
+      || level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_CRITICAL) {
       if (this.stopped) { return; }
       if (typeof coreBridge.reclaimNativeMemory === 'function') { coreBridge.reclaimNativeMemory(); }
       this.memCriticalCount = (this.memCriticalCount > 0 ? this.memCriticalCount : 0) + 1;
@@ -2152,7 +2159,9 @@ export default class TunBoxVpnExtension extends VpnExtensionAbility implements N
         + 'keeping active VPN tunnel alive');
       PersistentLogStore.flush();
       this.recordMemoryPressureDiagnostic('system-memory-critical', 'kept-alive');
-    } else if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE) {
+    } else if (level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_MODERATE
+      || level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW
+      || level === AbilityConstant.MemoryLevel.MEMORY_LEVEL_BACKGROUND_LOW) {
       if (typeof coreBridge.reclaimNativeMemory === 'function') { coreBridge.reclaimNativeMemory(); }
       AppLogger.info(TAG, `memory pressure MODERATE in vpn extension (pssKb=${this.lastPssKb})`);
     }

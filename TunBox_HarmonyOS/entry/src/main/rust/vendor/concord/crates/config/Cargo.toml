@@ -1,0 +1,36 @@
+[package]
+name = "concord-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Clash profile parsing and validation for Concord"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+concord-common = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+granit-parser = { workspace = true }
+indexmap = { workspace = true }
+regex = { workspace = true }
+fancy-regex = { workspace = true }
+regex-syntax = { workspace = true }
+age = { workspace = true }
+base64 = { workspace = true }
+percent-encoding = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+ipnetwork = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+age = { workspace = true, features = ["legacy"] }
+
+[lints]
+workspace = true

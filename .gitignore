@@ -107,6 +107,7 @@ TunBox-Windows/
 kernel/
 
 # ---- 大体积归档二进制不入库（GitHub 100MB 硬限；2026-10-25 推送被拒后清理）----
+*.7z
 _archive/**/*.exe
 _archive/**/*.7z
 

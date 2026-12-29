@@ -327,13 +327,15 @@ export struct StatsPage {
         if (event.kind !== ConnEventKind.STATE) {
           return;
         }
-        const connected: boolean = event.state === ConnState.CONNECTED;
+        const connected = event.state === ConnState.CONNECTED && !this.orchestrator.isConnectionVerificationPending();
         this.isConnected = connected;
         this.clearIpInfo();
         if (connected) {
           this.queryIp('stats-connected');
           this.refreshMemory();
         } else {
+          this.upSpeed = 0;
+          this.downSpeed = 0;
           this.memoryText = '--';
           this.uptimeText = '--:--:--';
         }
@@ -363,7 +365,8 @@ export struct StatsPage {
   private onShown(): void {
     this.reloadStats();
     this.updateUptime();
-    if (this.orchestrator.state === ConnState.CONNECTED) {
+    this.isConnected = this.orchestrator.state === ConnState.CONNECTED && !this.orchestrator.isConnectionVerificationPending();
+    if (this.isConnected) {
       this.queryIp('stats-shown');
       this.refreshMemory();
     }
@@ -392,7 +395,7 @@ export struct StatsPage {
     } catch (e) {
       AppLogger.warn(TAG, `bootstrap failed: ${AppLogger.errText(e)}`);
     }
-    this.isConnected = this.orchestrator.state === ConnState.CONNECTED;
+    this.isConnected = this.orchestrator.state === ConnState.CONNECTED && !this.orchestrator.isConnectionVerificationPending();
     this.reloadStats();
     this.updateUptime();
     this.startTick();
@@ -447,11 +450,12 @@ export struct StatsPage {
   /** 每秒：曲线推点 + 读快照 + 运行时间 + 周期性取内存 */
   private tick(): void {
     this.tickCount += 1;
-    const connected: boolean = this.orchestrator.state === ConnState.CONNECTED;
+    const connected = this.orchestrator.state === ConnState.CONNECTED && !this.orchestrator.isConnectionVerificationPending();
+    if (connected && !this.isConnected && this.ipState !== 2) { this.queryIp('stats-verified'); }
     this.isConnected = connected;
     // 记账（累计/按日/峰值/平均）由 TrafficStatsStore 的 App 级 tick 负责，这里只读。
-    this.upSpeed = this.orchestrator.traffic.uploadSpeed;
-    this.downSpeed = this.orchestrator.traffic.downloadSpeed;
+    this.upSpeed = connected ? this.orchestrator.traffic.uploadSpeed : 0;
+    this.downSpeed = connected ? this.orchestrator.traffic.downloadSpeed : 0;
 
     this.pushRatePoints();
     this.reloadStats();
@@ -508,7 +512,8 @@ export struct StatsPage {
   }
 
   private updateUptime(): void {
-    if (this.orchestrator.state !== ConnState.CONNECTED || this.orchestrator.startedAt <= 0) {
+    if (this.orchestrator.state !== ConnState.CONNECTED || this.orchestrator.isConnectionVerificationPending()
+      || this.orchestrator.startedAt <= 0) {
       this.uptimeText = '--:--:--';
       return;
     }
@@ -574,7 +579,7 @@ export struct StatsPage {
 
   private async queryIp(trigger: string): Promise<void> {
     // 数据页只显示代理出口，未连接时不能把设备自身公网 IP 误显示成出口 IP。
-    if (this.orchestrator.state !== ConnState.CONNECTED) {
+    if (this.orchestrator.state !== ConnState.CONNECTED || this.orchestrator.isConnectionVerificationPending()) {
       this.clearIpInfo();
       return;
     }
@@ -592,11 +597,13 @@ export struct StatsPage {
       const config = this.orchestrator.kernelConfigSeq();
       const revision = AppStorage.get<number>('public_ip_revision') ?? 0;
       const current = (): boolean => this.pageMounted && requestId === this.ipRequestId
-        && this.orchestrator.state === ConnState.CONNECTED && this.orchestrator.kernelConfigSeq() === config
+        && this.orchestrator.state === ConnState.CONNECTED && !this.orchestrator.isConnectionVerificationPending()
+        && this.orchestrator.kernelConfigSeq() === config
         && (AppStorage.get<number>('public_ip_revision') ?? 0) === revision && this.orchestrator.confirmedExitIpv6Node() === node;
       const info: PublicIpInfo = await PublicIpService.query('stats/' + trigger, true, current,
         node.length > 0 ? { key: `${config}:${revision}:${node}`,
-          query: (): Promise<string> => this.orchestrator.api.queryExitIpv6(node) } : undefined);
+          query: (): Promise<string> => this.orchestrator.api.queryExitIpv6(node) } : undefined,
+        (address: string): void => { this.ipText = address; });
       if (!current()) { return; }
       if (requestId !== this.ipRequestId) {
         return;
@@ -997,11 +1004,12 @@ export struct StatsPage {
             .fontSize(15)
             .fontWeight(FontWeight.Bold)
             .fontColor(TunBoxTextColors.primaryFor(this.themeRevision))
-          Text(this.ipState === 3
+          Text(!this.isConnected ? '连接后显示出口信息' : this.ipState === 3
             ? '未取得出口信息（节点可能不可用，或查询被限流）'
             : (this.ipState === 2
-              ? (this.ipCountry.length > 0 ? `${this.ipCountry}${this.ipCity.length > 0 ? ' · ' + this.ipCity : ''}` : '已获取代理出口信息')
-              : (this.isConnected ? '正在通过隧道查询出口信息…' : '连接后显示出口信息')))
+              ? (this.ipCountry.length > 0 ? `${this.ipCountry}${this.ipCity.length > 0 ? ' · ' + this.ipCity : ''}` : '已获取出口 IP，归属信息暂不可用')
+              : (this.ipState === 1 && this.ipText.length > 0
+                ? '正在查询出口 IP 的归属…' : '正在通过隧道查询出口信息…')))
             .fontSize(12)
             .fontColor(TunBoxTextColors.mutedFor(this.themeRevision))
             .maxLines(1)
@@ -1011,10 +1019,10 @@ export struct StatsPage {
         .alignItems(HorizontalAlign.Start)
 
         Row({ space: 4 }) {
-          if (this.ipFlag.length > 0) {
+          if (this.isConnected && this.ipFlag.length > 0) {
             Text(this.ipFlag).fontSize(14)
           }
-          Text(this.ipState === 1 ? '获取中…'
+          Text(!this.isConnected ? '--' : this.ipState === 1 && this.ipText.length === 0 ? '获取中…'
             : (this.ipState === 3 ? '点按重试'
               : (this.ipText.length > 0 ? this.ipText : '--')))
             .fontSize(12)
@@ -1035,7 +1043,7 @@ export struct StatsPage {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      if (this.ipState === 2) {
+      if (this.isConnected && this.ipState === 2) {
         Divider()
           .color(TunBoxColors.dividerLine(this.themeRevision))
           .strokeWidth(0.5)

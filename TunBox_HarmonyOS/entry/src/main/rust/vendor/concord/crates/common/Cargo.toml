@@ -1,0 +1,42 @@
+[package]
+name = "concord-common"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Types, traits, errors and events shared across Concord's crates"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+default = ["io"]
+# `config` and `rules` stay free of tokio, so everything async sits behind this.
+io = ["dep:bytes", "dep:thiserror", "dep:tokio", "dep:tokio-util", "dep:futures-util", "dep:pin-project-lite", "dep:async-trait", "dep:uuid"]
+hyper = ["io", "dep:hyper"]
+testing = []
+fuzzing = ["io", "tokio/test-util"]
+zstd = ["dep:ruzstd"]
+
+[dependencies]
+compact_str = { workspace = true }
+bytes = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["net", "io-util", "time", "sync", "rt", "macros"] }
+tokio-util = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+pin-project-lite = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
+
+[dev-dependencies]
+concord-test-support = { workspace = true }
+ruzstd = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[lints]
+workspace = true

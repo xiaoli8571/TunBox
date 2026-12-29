@@ -1,0 +1,48 @@
+[package]
+name = "concord-tunnel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Concord's data path from an inbound flow to its outbound"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+fuzzing = ["concord-common/fuzzing"]
+
+[dependencies]
+concord-common = { workspace = true, features = ["io"] }
+concord-dns = { workspace = true }
+concord-group = { workspace = true }
+concord-net = { workspace = true }
+concord-platform = { workspace = true }
+concord-rules = { workspace = true }
+bytes = { workspace = true }
+tokio = { workspace = true, features = ["net", "time", "io-util", "macros", "rt", "sync"] }
+tokio-util = { workspace = true }
+async-trait = { workspace = true }
+arc-swap = { workspace = true }
+dashmap = { workspace = true }
+aws-lc-rs = { workspace = true }
+thiserror = { workspace = true }
+rand = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+concord-common = { workspace = true, features = ["io", "fuzzing"] }
+concord-config = { workspace = true }
+concord-download = { workspace = true }
+concord-proxy = { workspace = true }
+concord-test-support = { workspace = true }
+concord-tls = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
+hex = { workspace = true }
+socket2 = { workspace = true }
+
+[lints]
+workspace = true

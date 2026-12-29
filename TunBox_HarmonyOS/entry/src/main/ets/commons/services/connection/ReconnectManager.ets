@@ -36,7 +36,9 @@ export enum ReconnectAttemptOutcome {
   /** 尝试已被新的连接事务/用户断开取代 —— 不重试、不必计数 */
   SUPERSEDED = 2,
   /** 配置/授权等无法靠重复启动解决，立即结束恢复链。 */
-  STOPPED = 3
+  STOPPED = 3,
+  /** 探测期间物理网络已断开，未发起连接，退还本次预约。 */
+  OFFLINE = 4
 }
 
 /**
@@ -115,6 +117,7 @@ export class ReconnectManager {
   private readonly maxAttempts: number;
   private maxMs: number;
   private timerId: number = -1;
+  private attemptRunning: boolean = false;
   private attempts: number = 0;
   private reasonText: string = '';
   private pendingDelayMs: number = 0;
@@ -218,6 +221,10 @@ export class ReconnectManager {
   private async schedule(reason: string): Promise<void> {
     // 代数在**任何 await 之前**取样：意图查询是异步的，期间可能已被新事务/断开取代。
     const generation = this.host.sessionGeneration();
+    if (this.attemptRunning) {
+      this.telemetry.coalesced++;
+      return;
+    }
     if (this.host.userDisconnected()) {
       AppLogger.info(TAG, `[reconnect] user-disconnected; skip (${reason})`);
       return;
@@ -231,7 +238,7 @@ export class ReconnectManager {
       AppLogger.info(TAG, `[reconnect] intent=disconnected; skip (${reason})`);
       return;
     }
-    if (this.timerId >= 0) {
+    if (this.timerId >= 0 || this.attemptRunning) {
       this.telemetry.coalesced = this.telemetry.coalesced + 1;
       AppLogger.info(TAG, `[reconnect] already scheduled; coalesce (${reason})`);
       return;
@@ -253,83 +260,95 @@ export class ReconnectManager {
     this.telemetry.scheduled = this.telemetry.scheduled + 1;
     AppLogger.info(TAG, `[reconnect] schedule ${ReconnectPolicy.describeBackoff(
       this.attempts, this.maxAttempts, delay)} (${reason})`);
-    this.host.onChanged();
-    this.timerId = setTimeout((): void => {
+    const timerId = setTimeout((): void => {
+      if (this.timerId !== timerId) { return; }
       this.timerId = -1;
       this.pendingDelayMs = 0;
+      if (generation !== this.host.sessionGeneration()) { return; }
       this.run(reason).catch((e: Object): void => {
         AppLogger.warn(TAG, `scheduled reconnect failed: ${AppLogger.errText(e)}`);
       });
     }, delay);
+    this.timerId = timerId;
+    this.host.onChanged();
   }
 
   // ── 内部：执行一次尝试 ────────────────────────────────────────────
 
   private async run(reason: string): Promise<void> {
+    if (this.attemptRunning) { return; }
+    this.attemptRunning = true;
+    let outcome: ReconnectAttemptOutcome;
+    try {
+      outcome = await this.tryAttempt(reason);
+    } finally {
+      this.attemptRunning = false;
+    }
+    if (outcome === ReconnectAttemptOutcome.SUPERSEDED || this.host.userDisconnected()) { return; }
+    if (outcome === ReconnectAttemptOutcome.OFFLINE) {
+      this.attempts = Math.max(0, this.attempts - 1);
+      if (!this.host.networkDown()) { this.request(ReconnectReason.NETWORK_RESTORED); }
+      return;
+    }
+    if (outcome === ReconnectAttemptOutcome.SUCCESS) {
+      this.telemetry.succeeded++;
+      this.resetAttempts();
+      this.cancel('reconnected');
+      return;
+    }
+    if (outcome === ReconnectAttemptOutcome.STOPPED) {
+      this.telemetry.gaveUp++;
+      this.host.onGiveUp('自动恢复受阻，请检查配置或 VPN 授权');
+      return;
+    }
+    this.telemetry.failed++;
+    AppLogger.warn(TAG, `[reconnect] attempt failed (${reason})`);
+    if (this.attempts < this.maxAttempts) {
+      this.request(ReconnectReason.RETRY);
+    } else {
+      this.telemetry.gaveUp++;
+      this.host.onGiveUp('自动恢复失败，已达到最大尝试次数');
+    }
+  }
+
+  /** 单次尝试从读取意图开始，包含启动前的异步控制器复核，结算后才能排下一次。 */
+  private async tryAttempt(reason: string): Promise<ReconnectAttemptOutcome> {
     const generation = this.host.sessionGeneration();
     if (this.host.userDisconnected()) {
       // 用户断开 ⇒ 本轮链路结束，计数清零（下一次用户连接要从头计预算）。
       AppLogger.info(TAG, '[reconnect] cancelled by user disconnect before attempt');
       this.resetAttempts();
       this.host.onChanged();
-      return;
+      return ReconnectAttemptOutcome.SUPERSEDED;
+    }
+    const intent = await this.host.wantsConnected();
+    if (generation !== this.host.sessionGeneration() || this.host.userDisconnected()) {
+      return ReconnectAttemptOutcome.SUPERSEDED;
+    }
+    if (this.host.networkDown()) { return ReconnectAttemptOutcome.OFFLINE; }
+    if (!intent) {
+      AppLogger.info(TAG, '[reconnect] intent disconnected; abort');
+      this.resetAttempts();
+      return ReconnectAttemptOutcome.SUPERSEDED;
+    }
+    if (this.host.connectInFlight()) {
+      AppLogger.info(TAG, '[reconnect] connect in flight; abort'); // 单航班
+      return ReconnectAttemptOutcome.SUPERSEDED;
     }
     if (!this.host.hasEndpoint()) {
       this.telemetry.gaveUp = this.telemetry.gaveUp + 1;
       AppLogger.warn(TAG, '[reconnect] no previous endpoint; abort');
-      return;
-    }
-    const intent = await this.host.wantsConnected();
-    if (generation !== this.host.sessionGeneration() || this.host.userDisconnected()
-      || this.host.networkDown()) {
-      return;
-    }
-    if (!intent) {
-      AppLogger.info(TAG, '[reconnect] intent disconnected; abort');
-      this.resetAttempts();
-      return;
-    }
-    if (this.host.connectInFlight()) {
-      AppLogger.info(TAG, '[reconnect] connect in flight; abort'); // 单航班
-      return;
+      this.host.onGiveUp('找不到上次连接的节点，请重新选择');
+      return ReconnectAttemptOutcome.SUPERSEDED;
     }
     this.telemetry.started = this.telemetry.started + 1;
     AppLogger.info(TAG, `[reconnect] attempt ${this.attempts}/${this.maxAttempts} (${reason})`);
-    let outcome: ReconnectAttemptOutcome;
     try {
-      outcome = await this.host.runAttempt(reason);
+      return await this.host.runAttempt(reason);
     } catch (e) {
       AppLogger.warn(TAG, `attempt threw: ${AppLogger.errText(e)}`);
-      if (generation !== this.host.sessionGeneration() || this.host.userDisconnected()) { return; }
-      outcome = ReconnectAttemptOutcome.FAILED;
-    }
-    if (outcome === ReconnectAttemptOutcome.SUCCESS) {
-      this.telemetry.succeeded = this.telemetry.succeeded + 1;
-      AppLogger.info(TAG, `[reconnect] success (${reason})`);
-      this.resetAttempts();
-      this.cancel('reconnected');
-      return;
-    }
-    if (outcome === ReconnectAttemptOutcome.SUPERSEDED) {
-      // 新事务已经接管（或用户断开）：旧链路不得继续排重试。
-      return;
-    }
-    if (outcome === ReconnectAttemptOutcome.STOPPED) {
-      this.telemetry.gaveUp = this.telemetry.gaveUp + 1;
-      this.host.onGiveUp('自动恢复受阻，请检查配置或 VPN 授权');
-      return;
-    }
-    this.telemetry.failed = this.telemetry.failed + 1;
-    AppLogger.warn(TAG, `[reconnect] attempt failed (${reason})`);
-    if (this.host.userDisconnected()) {
-      this.resetAttempts();
-      return;
-    }
-    if (this.attempts < this.maxAttempts) {
-      this.request(ReconnectReason.RETRY);
-    } else {
-      this.telemetry.gaveUp = this.telemetry.gaveUp + 1;
-      this.host.onGiveUp('自动恢复失败，已达到最大尝试次数');
+      return generation !== this.host.sessionGeneration() || this.host.userDisconnected()
+        ? ReconnectAttemptOutcome.SUPERSEDED : ReconnectAttemptOutcome.FAILED;
     }
   }
 }

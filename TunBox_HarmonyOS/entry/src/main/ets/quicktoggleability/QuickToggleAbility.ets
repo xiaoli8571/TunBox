@@ -158,7 +158,7 @@ export default class QuickToggleAbility extends UIAbility {
     this.clearLifetimeGuard();
     this.clearGuardianTimer();
     this.guardianActive = false;
-    UiGuardian.releaseIfOwned(this.context).catch((): void => {
+    UiGuardian.onHostDestroyed(this.context).catch((): void => {
       AppLogger.warn(TAG, 'continuous task cleanup failed at destroy');
     });
     AppLogger.info(TAG, 'headless host destroyed');
@@ -269,10 +269,8 @@ export default class QuickToggleAbility extends UIAbility {
   private async enterGuardian(outcome: string): Promise<void> {
     this.clearLifetimeGuard();
     try {
-      UiGuardian.watchSession(this.context, async (): Promise<boolean> => {
-        const authority = await ConnectionOrchestrator.instance().authorityState();
-        return (authority.connected || authority.recovering) && authority.desiredConnected;
-      });
+      UiGuardian.watchSession(this.context,
+        (): Promise<boolean> => ConnectionOrchestrator.instance().shouldKeepSessionGuard());
       const result = await UiGuardian.applyContinuousTask(this.context);
       if (this.destroyed || this.running) { return; }
       // 配置层面关闭长时任务时 detail 为 CONTINUOUS_TASK_DISABLED_DETAIL：
@@ -334,7 +332,11 @@ export default class QuickToggleAbility extends UIAbility {
     orchestrator.init(this.context);
     orchestrator.authorityState().then((state): void => {
       this.guardianChecking = false;
-      if (this.destroyed || !this.guardianActive) {
+      if (this.destroyed || !this.guardianActive || this.running) {
+        return;
+      }
+      if (state.reason === 'session-ended') {
+        this.releaseGuardian('session-ended');
         return;
       }
       if (state.connected || state.recovering) {

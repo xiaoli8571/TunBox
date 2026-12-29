@@ -24,10 +24,8 @@
  * 2. 明文像 base64 ⇒ 解码；解码后有 `proxies:` 段 ⇒ YAML 路径（**用解码后的正文**）；
  * 3. 否则 ⇒ 链接列表路径（base64 链接列表由解析器自己解，不在这里插手）。
  *
- * 本文件是**纯函数**，不 import 任何 kit（YamlMerger 只依赖 @kit.ArkTS，
- * Node 侧测试台有现成的 shim 模式），所以能直接被单测覆盖。
+ * 保留无原生后端时的等价分派，单测直接覆盖两条路径。
  */
-import { YamlMerger } from '../services/YamlMerger';
 import { UriNodeParser } from './UriNodeParser';
 
 /** 正文体裁 */
@@ -51,7 +49,7 @@ export class BodyDispatchResult {
 }
 
 export interface BodyDispatchNativeBackend {
-  bodyDispatchClassify(body: string): string;
+  bodyDispatchClassify(body: string, changesOnly?: boolean): string;
 }
 
 export class BodyDispatch {
@@ -68,7 +66,8 @@ export class BodyDispatch {
    */
   static classify(body: string): BodyDispatchResult {
     if (BodyDispatch.nativeBackend !== null) {
-      const raw = BodyDispatch.nativeBackend.bodyDispatchClassify(body);
+      // Unchanged bodies stay in ArkTS; only decoded replacements cross the bridge.
+      const raw = BodyDispatch.nativeBackend.bodyDispatchClassify(body, true);
       const parsed = JSON.parse(raw) as Record<string, Object>;
       const res = new BodyDispatchResult();
       res.kind = typeof parsed['kind'] === 'string' ? parsed['kind'] as string : BodyKind.URI;
@@ -84,6 +83,7 @@ export class BodyDispatch {
       out.kind = BodyKind.YAML;
       return out;
     }
+    if (body.includes(':')) { return out; }
     // 2) 疑似 base64 → 解码后再判一次是不是 YAML 文档
     const compact = body.replace(/\s+/g, '');
     if (compact.length === 0 || !UriNodeParser.isBase64Text(compact)) {

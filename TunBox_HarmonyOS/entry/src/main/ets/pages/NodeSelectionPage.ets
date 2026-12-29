@@ -33,7 +33,6 @@ import { AppLogger } from '../commons/utils/AppLogger';
 import {
   NodeSortSnapshot, NodeSortModes, NodeLatencyRecord, NodeProtocolPolicy
 } from '../commons/services/NodeSortPersistence';
-import { NodeCandidate, scoreOf } from '../commons/services/SmartSelector';
 import { CountryFlagIcon } from '../widgets/CountryFlagIcon';
 import {
   ConcurrentRefresh, RefreshBatchProgress, RefreshItemOutcome
@@ -85,13 +84,11 @@ interface FlatGroupListItem {
  *  - hasData: 快照中存在该节点且非「未测」
  *  - rateLabel: 近期成功率文本，如 "100%"
  *  - failCount: 连续失败次数
- *  - score: SmartSelector 综合评分（越小越好，ms 等价）
  */
 class NodeStatusView {
   hasData: boolean = false;
   rateLabel: string = '';
   failCount: number = 0;
-  score: number = 0;
 }
 
 /** 订阅筛选 chip 数据（按 id 过滤，避免同名订阅互相覆盖） */
@@ -414,11 +411,6 @@ struct NodeSelectionPage {
     // 进页面不再自动测速（用户要求）：只有用户主动点「测全部」或单节点测速才运行。
   }
 
-  /**
-   * 由持久化测速快照派生单个节点的综合评分与状态（纯展示，不改任何持久化）。
-   * 成功率沿用 NodeLatencyRecord.recentSuccessRate() 语义；评分复用 SmartSelector.scoreOf。
-   * 「冷却中」= 近期已失败且连续失败次数达到「故障切换阈值」（该节点会被自动选点视为失效）。
-   */
   private statusFor(node: ProxyNode): NodeStatusView {
     const name = node.name;
     const st = new NodeStatusView();
@@ -435,8 +427,6 @@ struct NodeSelectionPage {
     st.failCount = rec.failCount;
     const rate = rec.recentSuccessRate();
     st.rateLabel = rate < 0 ? '--' : `${Math.round(rate * 100)}%`;
-    const cand = NodeCandidate.fromStats(name, rec.latency, rec.failCount, rec.lastOk, 0, 0);
-    st.score = Math.round(scoreOf(cand, Date.now()));
     return st;
   }
 
@@ -1815,17 +1805,6 @@ struct NodeSelectionPage {
       .backgroundColor(Ui.statusTint)
   }
 
-  /**
-   * 节点状态徽标（来自持久化测速快照）。
-   *
-   * 只展示对用户可操作的状态：未测速 / 连续失败次数 / 成功率。数字「综合评分」
-   * 不再展示 —— 它是 SmartSelector 内部用于自动选点与故障切换排序的代价
-   * （ms 等价值，越小越好），对用户没有直接可操作性，显示反而造成困惑；
-   * 评分计算保留，供将来开启自动选点时使用。
-   *
-   * 「冷却中」徽标已移除：冷却只影响 SmartSelector 内部选点权重（保留不动），
-   * 对用户没有可操作动作，展示它只会造成「节点坏了」的误导。
-   */
   @Builder
   NodeStatusBadge(st: NodeStatusView) {
     Row({ space: 5 }) {

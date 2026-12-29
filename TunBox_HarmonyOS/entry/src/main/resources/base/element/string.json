@@ -1,76 +1,284 @@
 {
   "string": [
-    { "name": "app_name", "value": "TunBox" },
-    { "name": "module_desc", "value": "TunBox HarmonyOS 主模块" },
-    { "name": "ability_desc", "value": "TunBox 主界面" },
-    { "name": "vpn_desc", "value": "TunBox VPN 服务" },
-    { "name": "form_desc", "value": "TunBox 快捷开关卡片" },
-    { "name": "work_desc", "value": "TunBox 订阅自动刷新任务" },
-    { "name": "form_info_desc", "value": "TunBox 状态与网络信息卡片" },
-    { "name": "form_info_title", "value": "TunBox 信息" },
-    { "name": "form_current_node", "value": "当前节点" },
-    { "name": "form_memory_usage", "value": "内存" },
-    { "name": "form_traffic_speed", "value": "速率" },
-    { "name": "form_public_ip", "value": "公网 IP" },
-    { "name": "form_refresh", "value": "刷新" },
-    { "name": "form_refresh_accessibility", "value": "刷新公网 IP" },
-    { "name": "vpn_permission_reason", "value": "TunBox 需要建立 VPN 隧道以提供代理功能" },
-    { "name": "bg_task_reason", "value": "保持 VPN 连接在后台稳定运行" },
-    { "name": "notification_reason", "value": "显示 VPN 连接状态与流量速率" },
-    { "name": "shortcut_start_vpn", "value": "启动代理" },
-    { "name": "node_sort_mode_default", "value": "默认顺序" },
-    { "name": "node_sort_mode_auto", "value": "自动排序（按测速结果）" },
-    { "name": "node_sort_mode_manual", "value": "手动固定顺序" },
-    { "name": "node_sort_switched", "value": "排序方式：%s" },
-    { "name": "node_sort_test_done", "value": "测速完成，已按延迟排序并保存" },
-    { "name": "node_protocol_reality_suffix", "value": "REALITY" },
-    { "name": "node_protocol_unknown", "value": "未知" },
-
-    { "name": "diagnostics_title", "value": "诊断信息" },
-    { "name": "diagnostics_refresh", "value": "刷新" },
-    { "name": "diagnostics_close", "value": "关闭" },
-    { "name": "diagnostics_core_running", "value": "内核运行" },
-    { "name": "diagnostics_core_ok", "value": "正常" },
-    { "name": "diagnostics_core_stopped", "value": "未运行" },
-    { "name": "diagnostics_vpn_active", "value": "VPN 激活" },
-    { "name": "diagnostics_vpn_on", "value": "已激活" },
-    { "name": "diagnostics_vpn_off", "value": "未激活" },
-    { "name": "diagnostics_clash_api", "value": "Clash API" },
-    { "name": "diagnostics_api_reachable", "value": "可达 :%d" },
-    { "name": "diagnostics_api_unreachable", "value": "不可达" },
-    { "name": "diagnostics_uptime", "value": "运行时长" },
-    { "name": "diagnostics_last_error", "value": "最近错误: %s" },
-    { "name": "diagnostics_log_title", "value": "运行日志" },
-    { "name": "diagnostics_health_title", "value": "链路健康自检" },
-    { "name": "diagnostics_health_run_now", "value": "立即自检" },
-    { "name": "diagnostics_health_running", "value": "正在自检…" },
-    { "name": "diagnostics_health_not_run", "value": "尚未自检" },
-    { "name": "diagnostics_health_overall_ok", "value": "全部通过" },
-    { "name": "diagnostics_health_overall_degraded", "value": "部分项目未判定" },
-    { "name": "diagnostics_health_overall_broken", "value": "发现故障" },
-    { "name": "diagnostics_health_counts", "value": "通过 %d · 失败 %d · 跳过 %d" },
-    { "name": "diagnostics_health_repair_steps", "value": "最近修复步数" },
-    { "name": "diagnostics_health_repair_none", "value": "无" },
-    { "name": "diagnostics_health_network", "value": "当前网络" },
-    { "name": "diagnostics_health_generation", "value": "网络代数" },
-    { "name": "diagnostics_health_reconnect", "value": "重连状态" },
-    { "name": "diagnostics_health_reconnect_idle", "value": "空闲" },
-    { "name": "diagnostics_health_reconnect_active", "value": "退避中（%d ms）" },
-    { "name": "diagnostics_health_reconnect_connecting", "value": "重连中" },
-    { "name": "diagnostics_health_copy_report", "value": "复制脱敏报告" },
-    { "name": "diagnostics_health_report_copied", "value": "报告已复制（已脱敏）" },
-    { "name": "diagnostics_health_copy_failed", "value": "复制失败，请重试" },
-    { "name": "diagnostics_status_pass", "value": "通过" },
-    { "name": "diagnostics_status_fail", "value": "失败" },
-    { "name": "diagnostics_status_skip", "value": "跳过" },
-
-    { "name": "node_badge_failed_count", "value": "失败 %d 次" },
-    { "name": "node_badge_success_rate", "value": "成功率 %s" },
-    { "name": "node_badge_untested", "value": "未测试" },
-    { "name": "node_mode_manual_banner", "value": "手动固定：自动切换不会覆盖你选定的节点 · 长按节点可删除" },
-    { "name": "node_mode_auto_banner", "value": "自动排序：列表按测速结果排序，仅当自动选点开启时才会自动切换节点 · 长按节点可删除" },
-    { "name": "settings_geo_title", "value": "数据" },
-    { "name": "settings_system_title", "value": "系统" },
-    {"name": "settings_background_connection", "value": "后台连接"}
+    {
+      "name": "app_name",
+      "value": "TunBox"
+    },
+    {
+      "name": "module_desc",
+      "value": "TunBox HarmonyOS 主模块"
+    },
+    {
+      "name": "ability_desc",
+      "value": "TunBox 主界面"
+    },
+    {
+      "name": "vpn_desc",
+      "value": "TunBox VPN 服务"
+    },
+    {
+      "name": "form_desc",
+      "value": "TunBox 快捷开关卡片"
+    },
+    {
+      "name": "work_desc",
+      "value": "TunBox 订阅自动刷新任务"
+    },
+    {
+      "name": "form_info_desc",
+      "value": "TunBox 状态与网络信息卡片"
+    },
+    {
+      "name": "form_info_title",
+      "value": "TunBox 信息"
+    },
+    {
+      "name": "form_current_node",
+      "value": "当前节点"
+    },
+    {
+      "name": "form_memory_usage",
+      "value": "内存"
+    },
+    {
+      "name": "form_traffic_speed",
+      "value": "速率"
+    },
+    {
+      "name": "form_public_ip",
+      "value": "公网 IP"
+    },
+    {
+      "name": "form_refresh",
+      "value": "刷新"
+    },
+    {
+      "name": "form_refresh_accessibility",
+      "value": "刷新公网 IP"
+    },
+    {
+      "name": "vpn_permission_reason",
+      "value": "TunBox 需要建立 VPN 隧道以提供代理功能"
+    },
+    {
+      "name": "bg_task_reason",
+      "value": "保持 VPN 连接在后台稳定运行"
+    },
+    {
+      "name": "notification_reason",
+      "value": "显示 VPN 连接状态与流量速率"
+    },
+    {
+      "name": "shortcut_start_vpn",
+      "value": "启动代理"
+    },
+    {
+      "name": "node_sort_mode_default",
+      "value": "默认顺序"
+    },
+    {
+      "name": "node_sort_mode_auto",
+      "value": "自动排序（按测速结果）"
+    },
+    {
+      "name": "node_sort_mode_manual",
+      "value": "手动固定顺序"
+    },
+    {
+      "name": "node_sort_switched",
+      "value": "排序方式：%s"
+    },
+    {
+      "name": "node_sort_test_done",
+      "value": "测速完成，已按延迟排序并保存"
+    },
+    {
+      "name": "node_protocol_reality_suffix",
+      "value": "REALITY"
+    },
+    {
+      "name": "node_protocol_unknown",
+      "value": "未知"
+    },
+    {
+      "name": "diagnostics_title",
+      "value": "诊断信息"
+    },
+    {
+      "name": "diagnostics_refresh",
+      "value": "刷新"
+    },
+    {
+      "name": "diagnostics_close",
+      "value": "关闭"
+    },
+    {
+      "name": "diagnostics_core_running",
+      "value": "内核运行"
+    },
+    {
+      "name": "diagnostics_core_ok",
+      "value": "正常"
+    },
+    {
+      "name": "diagnostics_core_stopped",
+      "value": "未运行"
+    },
+    {
+      "name": "diagnostics_vpn_active",
+      "value": "VPN 激活"
+    },
+    {
+      "name": "diagnostics_vpn_on",
+      "value": "已激活"
+    },
+    {
+      "name": "diagnostics_vpn_off",
+      "value": "未激活"
+    },
+    {
+      "name": "diagnostics_clash_api",
+      "value": "Clash API"
+    },
+    {
+      "name": "diagnostics_api_reachable",
+      "value": "可达 :%d"
+    },
+    {
+      "name": "diagnostics_api_unreachable",
+      "value": "不可达"
+    },
+    {
+      "name": "diagnostics_uptime",
+      "value": "运行时长"
+    },
+    {
+      "name": "diagnostics_last_error",
+      "value": "最近错误: %s"
+    },
+    {
+      "name": "diagnostics_log_title",
+      "value": "运行日志"
+    },
+    {
+      "name": "diagnostics_health_title",
+      "value": "链路健康自检"
+    },
+    {
+      "name": "diagnostics_health_run_now",
+      "value": "立即自检"
+    },
+    {
+      "name": "diagnostics_health_running",
+      "value": "正在自检…"
+    },
+    {
+      "name": "diagnostics_health_not_run",
+      "value": "尚未自检"
+    },
+    {
+      "name": "diagnostics_health_overall_ok",
+      "value": "全部通过"
+    },
+    {
+      "name": "diagnostics_health_overall_degraded",
+      "value": "部分项目未判定"
+    },
+    {
+      "name": "diagnostics_health_overall_broken",
+      "value": "发现故障"
+    },
+    {
+      "name": "diagnostics_health_counts",
+      "value": "通过 %d · 失败 %d · 跳过 %d"
+    },
+    {
+      "name": "diagnostics_health_repair_steps",
+      "value": "最近修复步数"
+    },
+    {
+      "name": "diagnostics_health_repair_none",
+      "value": "无"
+    },
+    {
+      "name": "diagnostics_health_network",
+      "value": "当前网络"
+    },
+    {
+      "name": "diagnostics_health_generation",
+      "value": "网络代数"
+    },
+    {
+      "name": "diagnostics_health_reconnect",
+      "value": "重连状态"
+    },
+    {
+      "name": "diagnostics_health_reconnect_idle",
+      "value": "空闲"
+    },
+    {
+      "name": "diagnostics_health_reconnect_active",
+      "value": "退避中（%d ms）"
+    },
+    {
+      "name": "diagnostics_health_reconnect_connecting",
+      "value": "重连中"
+    },
+    {
+      "name": "diagnostics_health_copy_report",
+      "value": "复制脱敏报告"
+    },
+    {
+      "name": "diagnostics_health_report_copied",
+      "value": "报告已复制（已脱敏）"
+    },
+    {
+      "name": "diagnostics_health_copy_failed",
+      "value": "复制失败，请重试"
+    },
+    {
+      "name": "diagnostics_status_pass",
+      "value": "通过"
+    },
+    {
+      "name": "diagnostics_status_fail",
+      "value": "失败"
+    },
+    {
+      "name": "diagnostics_status_skip",
+      "value": "跳过"
+    },
+    {
+      "name": "node_badge_failed_count",
+      "value": "失败 %d 次"
+    },
+    {
+      "name": "node_badge_success_rate",
+      "value": "成功率 %s"
+    },
+    {
+      "name": "node_badge_untested",
+      "value": "未测试"
+    },
+    {
+      "name": "node_mode_manual_banner",
+      "value": "手动固定：自动切换不会覆盖你选定的节点 · 长按节点可删除"
+    },
+    {
+      "name": "node_mode_auto_banner",
+      "value": "自动排序：列表按测速结果排序，仅当自动选点开启时才会自动切换节点 · 长按节点可删除"
+    },
+    {
+      "name": "settings_geo_title",
+      "value": "数据"
+    },
+    {
+      "name": "settings_system_title",
+      "value": "系统"
+    },
+    {
+      "name": "settings_background_connection",
+      "value": "后台连接"
+    }
   ]
 }

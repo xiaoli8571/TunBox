@@ -1,0 +1,79 @@
+[package]
+name = "concord-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Concord's composition root: lifecycle, config apply and the running core"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+default = ["script"]
+# JavaScript in MITM modules and DNS scripts. A host that leaves it out links no script engine.
+script = ["concord-mitm/script"]
+test-support = []
+
+[dependencies]
+concord-common = { workspace = true, features = ["io"] }
+concord-config = { workspace = true }
+concord-dns = { workspace = true }
+concord-download = { workspace = true }
+concord-group = { workspace = true }
+concord-inbound = { workspace = true }
+concord-mesh = { workspace = true }
+concord-mitm = { path = "../mitm", default-features = false }
+concord-net = { workspace = true }
+concord-platform = { workspace = true }
+concord-proxy = { workspace = true, features = ["server"] }
+concord-rules = { workspace = true }
+concord-tls = { workspace = true }
+concord-tun = { workspace = true }
+concord-tunnel = { workspace = true }
+rustls-pki-types = { workspace = true }
+socket2 = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+flate2 = { workspace = true }
+http = { workspace = true }
+md-5 = { workspace = true }
+rand = { workspace = true }
+time = { workspace = true }
+url = { workspace = true }
+tokio ={ workspace = true, features = ["full"] }
+tokio-util = { workspace = true }
+arc-swap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+futures-util = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+regex = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+aws-lc-rs = { workspace = true }
+concord-engine = { workspace = true, features = ["test-support"] }
+concord-common = { workspace = true, features = ["io", "testing"] }
+concord-mesh = { workspace = true, features = ["test-support"] }
+concord-mitm = { workspace = true, default-features = false, features = ["testing"] }
+concord-proxy = { workspace = true, features = ["testing"] }
+concord-test-support = { workspace = true }
+concord-tun = { workspace = true, features = ["testing"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
+quinn = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+tokio-rustls = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

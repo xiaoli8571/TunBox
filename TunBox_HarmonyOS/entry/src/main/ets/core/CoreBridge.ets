@@ -1,4 +1,4 @@
-/** TunBox native Meow session interface. */
+/** TunBox native Concord session interface. */
 import native from 'libtunbox_core_napi.so';
 import { AppLogger } from '../commons/utils/AppLogger';
 import { PersistentLogStore } from '../commons/services/PersistentLogStore';
@@ -14,18 +14,18 @@ interface NativeCoreModule {
   updateNetwork(dnsJson: string, resetFlows: boolean): Promise<boolean>;
   prepareProfile(text: string, runtimeDocument?: boolean): Promise<string>;
 
-  /** mihomo 解析 profile 文件 -> JSON {"config","digest","proxies","proxyGroups","rules","matchRules","error"} */
-  getProfileBase(path: string): Promise<string>;
+  /** Concord 解析 profile 文件 -> JSON {"config","digest","proxies","proxyGroups","rules","matchRules","error"} */
+  getProfileBase(path: string, overrideYaml?: string): Promise<string>;
   /** 内核同一 yaml 库解码 -> JSON {"map","error"} */
   decodeYaml(text: string): Promise<string>;
   /**
    * FlClash `Profile.saveFile` + controller `validateProfile` 原生等价物。
-   * 返回 JSON {"error":"..."}（空 = 通过；age 键缺失返回原始 AgeSecretKeyRequired）。
+   * 成功返回静态节点数，失败返回 error；age 键缺失返回 AgeSecretKeyRequired。
    */
   validateProfile(text: string, ageSecretKey: string, profilePath: string): Promise<string>;
   /** FlClash handleGetProfileOutbounds 移植 -> JSON {"proxies","proxy-groups","error"} */
   getProfileOutbounds(path: string): Promise<string>;
-  /** 内核侧 utls 取回（浏览器级 TLS 指纹），返回 JSON {"body","error"} */
+  /** Concord HTTP/TLS 取回，返回 JSON {"body","error"} */
   fetchText(url: string, userAgent: string, authHeader: string, proxyPort: number, physicalNetId?: number): Promise<string>;
   isCoreAlive(): boolean;
   coreVersion(): string;
@@ -52,6 +52,7 @@ export class CoreFetchResult {
  */
 export class CoreProfileBase {
   config: Record<string, Object> = {};
+  platformOverrides: Record<string, Object> | null = null;
   digest: string = '';
   proxies: number = 0;
   proxyGroups: number = 0;
@@ -95,12 +96,13 @@ export class CoreBridgeImpl {
   }
 
   /**
-   * FlClash `CoreController.getConfig` / `getProfileBase` 同构：内核用 mihomo 自己的
+   * FlClash `CoreController.getConfig` / `getProfileBase` 同构：内核用 Concord 的
    * 解析器读 profile，返回 map（App 侧拿它做 patch，绝不再做文本级 YAML 手术）。
    * 同时带回 digest 与 proxies/proxyGroups/rules/matchRules（ProfileBase 语义）。
    */
-  async getProfileBase(path: string): Promise<CoreProfileBase> {
-    const raw = await nativeModule.getProfileBase(path);
+  async getProfileBase(path: string, overrideYaml: string = ''): Promise<CoreProfileBase> {
+    const raw = overrideYaml.trim().length > 0 ? await nativeModule.getProfileBase(path, overrideYaml)
+      : await nativeModule.getProfileBase(path);
     if (raw.length === 0) {
       throw new Error('内核 profile 解析器不可用');
     }
@@ -115,6 +117,12 @@ export class CoreBridgeImpl {
     }
     const out = new CoreProfileBase();
     out.config = config as Record<string, Object>;
+    const platform = reply['platformOverrides'];
+    if (platform !== null && typeof platform === 'object') {
+      out.platformOverrides = platform as Record<string, Object>;
+    } else if (overrideYaml.trim().length > 0) {
+      throw new Error('内核未确认配置覆写');
+    }
     const digest = reply['digest'];
     if (typeof digest === 'string') { out.digest = digest; }
     const proxies = reply['proxies'];
@@ -133,13 +141,8 @@ export class CoreBridgeImpl {
     return out;
   }
 
-  /**
-   * FlClash `Profile.saveFile` + controller `validateProfile` 原生等价物：
-   * temp → age 解密 → validateConfig → ConvertsV2Ray 回退 → 通过后**原样**写
-   * profilePath。返回 JSON {"error":"..."}：空 = 通过；错误原文原样抛出
-   * （age 键缺失为 `AgeSecretKeyRequired`，UI 层据此要 key，§5.3/§5.6）。
-   */
-  async validateProfile(text: string, ageSecretKey: string, profilePath: string): Promise<void> {
+  /** Concord 校验并原子写入成功后，返回该次校验的静态节点数。 */
+  async validateProfile(text: string, ageSecretKey: string, profilePath: string): Promise<number> {
     const raw = await nativeModule.validateProfile(text, ageSecretKey, profilePath);
     if (raw.length === 0) {
       throw new Error('内核 profile 校验器不可用');
@@ -149,6 +152,8 @@ export class CoreBridgeImpl {
     if (typeof error === 'string' && error.length > 0) {
       throw new Error(error);
     }
+    const count = reply['nodeCount'];
+    return typeof count === 'number' && count >= 0 ? count : 0;
   }
 
   /**
@@ -281,7 +286,7 @@ export class CoreBridgeImpl {
       } catch (_e) { /* never log a malformed native payload */ }
     }
     if (diagnosis.length > 0) {
-      AppLogger.error(TAG, `Meow start failed: mode=${mode}; ${diagnosis}`);
+      AppLogger.error(TAG, `Concord start failed: mode=${mode}; ${diagnosis}`);
       PersistentLogStore.flush();
     }
     return false;

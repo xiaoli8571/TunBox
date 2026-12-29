@@ -6,7 +6,13 @@ use crate::protocol_param_table::{incomplete_reason, is_required, protocol_of_sc
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
-const B64_CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+use base64::{Engine as _, alphabet, engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig}};
+const LINK_B64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true),
+);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -185,8 +191,7 @@ pub fn percent_decode(input: &str) -> String {
 }
 
 pub fn is_base64_text(input: &str) -> bool {
-    let utf16_len = input.encode_utf16().count();
-    if utf16_len == 0 || !utf16_len.is_multiple_of(4) {
+    if input.is_empty() || !input.len().is_multiple_of(4) {
         return false;
     }
     let mut core = input;
@@ -202,52 +207,21 @@ pub fn is_base64_text(input: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
-#[inline]
-fn b64_index(b: u8) -> Option<u8> {
-    B64_CHARS.iter().position(|&c| c == b).map(|p| p as u8)
-}
-
 pub fn base64_decode(input: &str) -> String {
-    let mut s = Vec::with_capacity(input.len() + 3);
-    for b in input.bytes() {
-        let mapped = match b {
-            b'-' => b'+',
-            b'_' => b'/',
-            _ => b,
-        };
-        if mapped.is_ascii_alphanumeric() || mapped == b'+' || mapped == b'/' {
-            s.push(mapped);
-        }
+    // Preserve the editor's permissive input: URL alphabet, ignored separators,
+    // misplaced padding and an incomplete final sextet. Do not tighten imports.
+    let mut symbols: Vec<u8> = input.bytes().filter_map(|b| match b {
+        b'-' => Some(b'+'),
+        b'_' => Some(b'/'),
+        b'+' | b'/' => Some(b),
+        _ if b.is_ascii_alphanumeric() => Some(b),
+        _ => None,
+    }).collect();
+    if symbols.len() % 4 == 1 {
+        symbols.pop();
     }
-    while s.len() % 4 != 0 {
-        s.push(b'=');
-    }
-    let mut bytes = Vec::with_capacity((s.len() / 4) * 3);
-    let mut i = 0;
-    while i + 3 < s.len() {
-        let (Some(c1), Some(c2)) = (b64_index(s[i]), b64_index(s[i + 1])) else {
-            break;
-        };
-        bytes.push((c1 << 2) | (c2 >> 4));
-        let c3raw = s[i + 2];
-        if c3raw == b'=' {
-            break;
-        }
-        let Some(c3) = b64_index(c3raw) else {
-            break;
-        };
-        bytes.push((c2 << 4) | (c3 >> 2));
-        let c4raw = s[i + 3];
-        if c4raw == b'=' {
-            break;
-        }
-        let Some(c4) = b64_index(c4raw) else {
-            break;
-        };
-        bytes.push((c3 << 6) | c4);
-        i += 4;
-    }
-    utf8_decode(&bytes)
+    let Ok(bytes) = LINK_B64.decode(&symbols) else { return String::new() };
+    String::from_utf8(bytes).unwrap_or_else(|e| utf8_decode(e.as_bytes()))
 }
 
 pub fn split_fragment(body: &str) -> (String, String) {
@@ -894,6 +868,16 @@ pub fn parse(uri: &str, subscription_id: &str) -> UriParseOutcome {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_base64_variants_and_incomplete_tail() {
+        for input in ["SGVsbG8=", "SGVsbG8", "SGVs bG8=", "SGVs=bG8", "SGVsbG9="] {
+            assert_eq!(super::base64_decode(input), "Hello");
+        }
+        assert_eq!(super::base64_decode("SGVsa"), "Hel");
+        assert_eq!(super::base64_decode("8J-agA"), "🚀");
+        assert_eq!(super::base64_decode("8J+agA=="), "🚀");
+    }
+
     use super::*;
 
     #[test]

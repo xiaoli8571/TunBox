@@ -1,0 +1,43 @@
+[package]
+name = "concord-inbound"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "HTTP, SOCKS, mixed and transparent proxy listeners for Concord"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+# The entry points the targets in `fuzz/` drive.
+fuzzing = ["concord-common/fuzzing"]
+
+[dependencies]
+concord-common = { workspace = true, features = ["io"] }
+concord-platform = { workspace = true }
+tokio = { workspace = true, features = ["net", "time", "io-util", "macros", "rt", "sync"] }
+tokio-util = { workspace = true }
+futures-util = { workspace = true }
+bytes = { workspace = true }
+base64 = { workspace = true }
+httparse = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+concord-common = { workspace = true, features = ["io", "fuzzing"] }
+concord-test-support = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
+
+[lints]
+workspace = true

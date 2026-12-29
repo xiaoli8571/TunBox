@@ -563,7 +563,7 @@ export class ClashApiService {
       const next = typeof child['now'] === 'string' ? child['now'] as string : '';
       if (child['type'] === 'Smart') {
         out.dynamic = this.hasSmartCandidate(table, out.now, new Set<string>());
-        // Meow 的 Smart 组回报「最近一次真实拨号的成员」（per-site 自动选路没有
+        // Smart 组的 now 是内核报告的当前成员（per-site 自动选路没有
         // 单一固定出口，这是最真实的摘要）。它是本组成员时就是当前出口，
         // 主页/节点页据此显示，并用于触发出口 IP 重查。
         if (next.length > 0 && Array.isArray(child['all'])
@@ -925,6 +925,8 @@ export class ClashApiService {
    * 失败不代表应重建 VPN；调用方保留当前会话并报告未应用或未确认。
    */
   async reloadFromPath(configPath: string): Promise<boolean> {
+    // Concord 在 :vpn 扩展进程内以 profile 归属模式运行，原生支持 mihomo PUT /configs 热重载，
+    // 必须在持有该监听的扩展进程内执行（UI 进程不能调本地 native 重载到错的进程）。
     const payload: Record<string, string> = {};
     payload['path'] = configPath;
     return this.putConfigs(payload, 'reloadFromPath');

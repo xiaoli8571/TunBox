@@ -1,6 +1,7 @@
-//! TunBox native bridge: Meow owns the data plane. The old C ABI is
-//! isolated to profile import/validation and subscription HTTP compatibility.
+//! TunBox native bridge: Concord owns the data plane. Profile import,
+//! subscription HTTP helpers run beside it in this crate.
 
+#![allow(unsafe_code, reason = "HarmonyOS native ABI boundary")]
 pub const MAX_CONFIG_PATH_BYTES: usize = 4096;
 pub const MAX_PROFILE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_URL_BYTES: usize = 8192;
@@ -65,7 +66,7 @@ pub fn parse_smaps_rollup_pss_kb(content: &str) -> i64 {
 #[cfg(target_env = "ohos")]
 pub mod ohos {
     use super::parse_smaps_rollup_pss_kb;
-    use crate::meow_native;
+    use crate::concord_core;
     use crate::napi_sys::{
         flush_thread_cache, HiDebug_NativeMemInfo, NetConnNetHandle, OH_NetConn_BindSocket,
     };
@@ -104,20 +105,20 @@ pub mod ohos {
         Some(Some((duplicate(template.as_raw_fd())?, *mtu)))
     }
 
-    pub fn begin_operation() -> u64 { meow_native::begin_operation() }
+    pub fn begin_operation() -> u64 { concord_core::begin_operation() }
 
-    pub(crate) fn execute_start_core(path: &str, tun: Option<(OwnedFd, u16)>, ticket: u64) -> meow_native::StartResult {
+    pub(crate) fn execute_start_core(path: &str, tun: Option<(OwnedFd, u16)>, ticket: u64) -> concord_core::StartResult {
         let (fd, mtu) = match tun {
             Some((fd, mtu)) => (Some(fd), Some(mtu)),
             None => (None, None),
         };
-        meow_native::start(path, fd, mtu, ticket)
+        concord_core::start(path, fd, mtu, ticket)
     }
 
-    pub fn execute_stop_core(ticket: u64) { meow_native::stop(ticket); }
-    pub fn is_core_alive() -> bool { meow_native::alive() }
-    pub fn core_version() -> String { meow_native::VERSION.to_owned() }
-    pub fn last_error() -> String { meow_native::last_error() }
+    pub fn execute_stop_core(ticket: u64) { concord_core::stop(ticket); }
+    pub fn is_core_alive() -> bool { concord_core::alive() }
+    pub fn core_version() -> String { concord_core::core_version() }
+    pub fn last_error() -> String { concord_core::last_error() }
 
     type GetNativeMemInfoFn = unsafe extern "C" fn(*mut HiDebug_NativeMemInfo);
 
@@ -168,7 +169,7 @@ pub mod ohos {
     }
 
     pub fn execute_update_network(payload: &str, reset_flows: bool) -> bool {
-        meow_native::update_network(payload, reset_flows)
+        concord_core::update_network(payload, reset_flows)
     }
 
     pub fn execute_profile_symbol(symbol: &str, text: &str) -> String {
@@ -224,10 +225,10 @@ pub mod ohos {
     pub fn set_physical_net_id(net_id: i32, dns_json: &str) -> bool {
         let Ok(servers) = serde_json::from_str::<Vec<String>>(dns_json) else { return false };
         if net_id > 0 && !can_bind_physical_network(net_id) {
-            meow_native::set_physical_network(0, Vec::new());
+            concord_core::set_physical_network(0, Vec::new());
             return false;
         }
-        meow_native::set_physical_network(net_id, servers)
+        concord_core::set_physical_network(net_id, servers)
     }
 }
 

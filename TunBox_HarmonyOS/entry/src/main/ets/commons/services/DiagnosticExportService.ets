@@ -61,7 +61,7 @@ export class DiagnosticExportService {
       + `deviceType=${deviceInfo.deviceType}\nmodel=${deviceInfo.productModel}\nos=${deviceInfo.osFullName}\n`
       + `sdk=${deviceInfo.sdkApiVersion}\nstate=${state}\n`
       + 'Memory display: VPN process PSS+SwapPss in KiB, fresh within 15s. Core RSS and native allocator state are separate metrics.\n'
-      + 'Coverage: bounded app/VPN process logs (including Meow startup failure reasons), available native core log files, resource history and runtime markers.\n'
+      + 'Coverage: bounded app/VPN process logs (including Concord startup failure reasons), available native core log files, resource history and runtime markers.\n'
       + 'System-wide hilog and privileged crash dumps are not accessible to a normal application. Missing sources are listed.\n'
       + 'Privacy: no configuration YAML, subscription database or preferences; URLs/credentials/IPs are redacted.\n'
       + 'Please review this report before sharing; arbitrary log content may still identify your network.\n\n'

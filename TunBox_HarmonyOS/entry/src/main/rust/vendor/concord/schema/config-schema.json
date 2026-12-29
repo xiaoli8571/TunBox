@@ -1,0 +1,598 @@
+{
+  "version": 1,
+  "keys": {
+    "t0": [
+      "mixed-port",
+      "port",
+      "socks-port",
+      "allow-lan",
+      "authentication",
+      "skip-auth-prefixes",
+      "mode",
+      "log-level",
+      "ipv6",
+      "unified-delay",
+      "tcp-concurrent",
+      "find-process-mode",
+      "interface-name",
+      "routing-mark",
+      "keep-alive-idle",
+      "keep-alive-interval",
+      "disable-keep-alive",
+      "global-ua",
+      "etag-support",
+      "proxies",
+      "proxy-groups",
+      "proxy-providers",
+      "rule-providers",
+      "rules",
+      "dns",
+      "tun",
+      "sniffer",
+      "hosts",
+      "geox-url",
+      "geo-auto-update",
+      "geo-update-interval",
+      "profile",
+      "mitm"
+    ],
+    "t1": [
+      "redir-port",
+      "tproxy-port",
+      "sub-rules",
+      "ntp",
+      "mesh",
+      "tls",
+      "experimental",
+      "external-controller",
+      "secret",
+      "external-controller-cors",
+      "external-ui",
+      "external-ui-name",
+      "bind-address",
+      "lan-allowed-ips",
+      "lan-disallowed-ips",
+      "listeners",
+      "tunnels",
+      "ss-config",
+      "vmess-config",
+      "tuic-server",
+      "memory-watchdog",
+      "memory-limit",
+      "memory-safety-margin",
+      "memory-report-only"
+    ],
+    "t2": [
+      "iptables",
+      "clash-for-android",
+      "inbound-tfo",
+      "inbound-mptcp",
+      "external-controller-pipe",
+      "external-controller-unix",
+      "external-controller-tls",
+      "external-controller-routing-mark",
+      "external-ui-url",
+      "external-doh-server",
+      "global-client-fingerprint",
+      "lgbm-auto-update",
+      "lgbm-update-interval",
+      "lgbm-url"
+    ],
+    "inert": [
+      "geodata-mode",
+      "geodata-loader",
+      "geosite-matcher"
+    ],
+    "defaults": {
+      "port": 0,
+      "socks-port": 0,
+      "redir-port": 0,
+      "tproxy-port": 0,
+      "mixed-port": 0,
+      "authentication": [],
+      "skip-auth-prefixes": null,
+      "allow-lan": false,
+      "bind-address": "*",
+      "lan-allowed-ips": [
+        "0.0.0.0/0",
+        "::/0"
+      ],
+      "lan-disallowed-ips": null,
+      "mode": "rule",
+      "unified-delay": false,
+      "log-level": "info",
+      "ipv6": true,
+      "external-controller": "",
+      "secret": "",
+      "interface-name": "",
+      "routing-mark": 0,
+      "geo-auto-update": false,
+      "geo-update-interval": 24,
+      "tcp-concurrent": false,
+      "find-process-mode": "strict",
+      "global-ua": "clash.meta/1.10.0",
+      "etag-support": true,
+      "keep-alive-idle": 0,
+      "keep-alive-interval": 0,
+      "disable-keep-alive": false,
+      "memory-watchdog": false,
+      "memory-limit": 0,
+      "memory-safety-margin": 0,
+      "memory-report-only": false,
+      "proxy-providers": null,
+      "rule-providers": null,
+      "sub-rules": null
+    },
+    "values": {
+      "mode": [
+        "rule",
+        "global",
+        "direct"
+      ],
+      "log-level": [
+        "debug",
+        "info",
+        "warning",
+        "error",
+        "silent"
+      ],
+      "find-process-mode": [
+        "always",
+        "strict",
+        "off"
+      ]
+    }
+  },
+  "dns": {
+    "t0": [
+      "enable",
+      "enhanced-mode",
+      "nameserver",
+      "default-nameserver",
+      "nameserver-policy",
+      "proxy-server-nameserver",
+      "direct-nameserver",
+      "direct-nameserver-follow-policy",
+      "use-hosts",
+      "use-system-hosts",
+      "respect-rules",
+      "fake-ip-range",
+      "fake-ip-filter",
+      "fake-ip-filter-mode",
+      "fake-ip-ttl",
+      "ipv6"
+    ],
+    "t1": [
+      "fallback",
+      "fallback-lazy-query",
+      "fallback-filter",
+      "ipv6-timeout",
+      "prefer-h3",
+      "cache-algorithm",
+      "cache-max-size",
+      "fake-ip-range6",
+      "proxy-server-nameserver-policy",
+      "listen",
+      "listen-routing-mark"
+    ],
+    "t2": [],
+    "inert": [],
+    "defaults": {
+      "enable": false,
+      "prefer-h3": false,
+      "ipv6": false,
+      "ipv6-timeout": 100,
+      "use-hosts": true,
+      "use-system-hosts": true,
+      "respect-rules": false,
+      "nameserver": [
+        "https://doh.pub/dns-query",
+        "tls://223.5.5.5:853"
+      ],
+      "fallback": null,
+      "fallback-filter": {
+        "geoip": false,
+        "geoip-code": "",
+        "ipcidr": [],
+        "domain": null,
+        "geosite": []
+      },
+      "fallback-lazy-query": false,
+      "listen": "",
+      "listen-routing-mark": 0,
+      "enhanced-mode": "redir-host",
+      "fake-ip-range": "198.18.0.1/16",
+      "fake-ip-range6": "",
+      "fake-ip-filter": [
+        "dns.msftncsi.com",
+        "www.msftncsi.com",
+        "www.msftconnecttest.com"
+      ],
+      "fake-ip-filter-mode": "blacklist",
+      "fake-ip-ttl": 1,
+      "default-nameserver": [
+        "114.114.114.114",
+        "223.5.5.5",
+        "8.8.8.8",
+        "1.0.0.1"
+      ],
+      "cache-algorithm": "",
+      "cache-max-size": 0,
+      "nameserver-policy": null,
+      "proxy-server-nameserver": null,
+      "proxy-server-nameserver-policy": null,
+      "direct-nameserver": null,
+      "direct-nameserver-follow-policy": false
+    },
+    "values": {
+      "enhanced-mode": [
+        "normal",
+        "fake-ip",
+        "redir-host"
+      ],
+      "fake-ip-filter-mode": [
+        "blacklist",
+        "whitelist",
+        "rule"
+      ],
+      "cache-algorithm": [
+        "lru",
+        "arc"
+      ]
+    }
+  },
+  "dns.fallback-filter": {
+    "t0": [
+      "geoip",
+      "geoip-code",
+      "geosite",
+      "ipcidr",
+      "domain"
+    ],
+    "t1": [],
+    "t2": [],
+    "inert": [],
+    "defaults": {
+      "geoip": false,
+      "geoip-code": "",
+      "ipcidr": [],
+      "domain": null,
+      "geosite": []
+    }
+  },
+  "tun": {
+    "t0": [
+      "enable",
+      "device",
+      "auto-route",
+      "auto-detect-interface",
+      "dns-hijack",
+      "route-address",
+      "route-exclude-address",
+      "strict-route",
+      "mtu"
+    ],
+    "t1": [
+      "congestion-controller",
+      "udp-timeout",
+      "disable-icmp-forwarding",
+      "gso",
+      "include-interface",
+      "exclude-interface",
+      "include-mac-address",
+      "exclude-mac-address",
+      "include-uid",
+      "exclude-uid",
+      "exclude-src-port",
+      "exclude-dst-port",
+      "inet4-route-address",
+      "inet6-route-address",
+      "inet4-route-exclude-address",
+      "inet6-route-exclude-address",
+      "auto-redirect",
+      "auto-redirect-input-mark",
+      "auto-redirect-output-mark",
+      "auto-redirect-iproute2-fallback-rule-index",
+      "route-address-set",
+      "route-exclude-address-set"
+    ],
+    "t2": [
+      "dns-mode",
+      "inet6-address",
+      "iproute2-table-index",
+      "iproute2-rule-index",
+      "loopback-address",
+      "include-uid-range",
+      "exclude-uid-range",
+      "exclude-src-port-range",
+      "exclude-dst-port-range",
+      "include-android-user",
+      "include-package",
+      "exclude-package",
+      "endpoint-independent-nat",
+      "icmp-timeout",
+      "file-descriptor"
+    ],
+    "inert": [
+      "stack",
+      "gso-max-size",
+      "recvmsgx",
+      "sendmsgx",
+      "processors-per-channel"
+    ],
+    "defaults": {
+      "enable": false,
+      "device": "",
+      "dns-mode": "",
+      "dns-hijack": [
+        "0.0.0.0:53"
+      ],
+      "auto-route": true,
+      "auto-detect-interface": true
+    },
+    "values": {
+      "congestion-controller": [
+        "cubic",
+        "reno",
+        "bbr"
+      ]
+    }
+  },
+  "sniffer": {
+    "t0": [
+      "enable",
+      "sniff",
+      "override-destination",
+      "force-domain",
+      "skip-domain",
+      "sniffing",
+      "port-whitelist"
+    ],
+    "t1": [
+      "force-dns-mapping",
+      "parse-pure-ip",
+      "skip-src-address",
+      "skip-dst-address"
+    ],
+    "t2": [],
+    "inert": [],
+    "defaults": {
+      "enable": false,
+      "override-destination": true,
+      "sniffing": null,
+      "force-domain": [],
+      "skip-src-address": null,
+      "skip-dst-address": null,
+      "skip-domain": [],
+      "port-whitelist": [],
+      "force-dns-mapping": true,
+      "parse-pure-ip": true,
+      "sniff": {}
+    }
+  },
+  "ntp": {
+    "t0": [
+      "enable",
+      "server",
+      "port",
+      "interval",
+      "dialer-proxy",
+      "write-to-system"
+    ],
+    "t1": [],
+    "t2": [],
+    "inert": [],
+    "defaults": {
+      "enable": false,
+      "server": "time.apple.com",
+      "port": 123,
+      "interval": 30,
+      "dialer-proxy": "",
+      "write-to-system": false
+    }
+  },
+  "mesh": {
+    "t0": [],
+    "t1": [
+      "tailscale"
+    ],
+    "t2": [],
+    "inert": [],
+    "defaults": {}
+  },
+  "mesh.tailscale": {
+    "t0": [],
+    "t1": [
+      "enable",
+      "hostname",
+      "auth-key",
+      "control-url",
+      "state-dir",
+      "ephemeral",
+      "accept-routes",
+      "exit-node",
+      "exit-node-allow-lan-access",
+      "dialer-proxy",
+      "interface-name",
+      "routing-mark",
+      "inbound"
+    ],
+    "t2": [],
+    "inert": [],
+    "defaults": {
+      "enable": false
+    }
+  },
+  "geox-url": {
+    "t0": [
+      "mmdb",
+      "asn",
+      "geosite"
+    ],
+    "t1": [],
+    "t2": [],
+    "inert": [
+      "geoip"
+    ],
+    "defaults": {
+      "mmdb": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
+      "asn": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb",
+      "geosite": "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
+    }
+  },
+  "profile": {
+    "t0": [
+      "store-fake-ip",
+      "store-selected"
+    ],
+    "t1": [],
+    "t2": [
+      "smart-collector-size"
+    ],
+    "inert": [],
+    "defaults": {
+      "store-selected": true,
+      "store-fake-ip": false
+    }
+  },
+  "proxy-values": {
+    "ip-stack.congestion-controller": [
+      "cubic",
+      "reno",
+      "bbr"
+    ]
+  },
+  "rule-types": {
+    "t0": [
+      "DOMAIN",
+      "DOMAIN-SUFFIX",
+      "DOMAIN-KEYWORD",
+      "DOMAIN-REGEX",
+      "GEOSITE",
+      "GEOIP",
+      "SRC-GEOIP",
+      "IP-CIDR",
+      "IP-CIDR6",
+      "SRC-IP-CIDR",
+      "IP-SUFFIX",
+      "SRC-IP-SUFFIX",
+      "SRC-PORT",
+      "DST-PORT",
+      "IN-PORT",
+      "PROCESS-NAME",
+      "PROCESS-PATH",
+      "PROCESS-NAME-REGEX",
+      "PROCESS-PATH-REGEX",
+      "PROCESS-NAME-WILDCARD",
+      "PROCESS-PATH-WILDCARD",
+      "NETWORK",
+      "UID",
+      "IN-TYPE",
+      "IN-USER",
+      "AND",
+      "OR",
+      "NOT",
+      "RULE-SET",
+      "MATCH"
+    ],
+    "t1": [
+      "SUB-RULE",
+      "IP-ASN",
+      "SRC-IP-ASN",
+      "DOMAIN-WILDCARD",
+      "DSCP",
+      "IN-NAME",
+      "REMATCH-NAME",
+      "URL-REGEX",
+      "USER-AGENT",
+      "SCRIPT"
+    ],
+    "t2": []
+  },
+  "proxy-types": {
+    "t0": [
+      "direct",
+      "reject",
+      "ss",
+      "vmess",
+      "vless",
+      "trojan",
+      "hysteria2",
+      "tuic",
+      "anytls",
+      "socks5",
+      "http"
+    ],
+    "t1": [
+      "wireguard",
+      "masque",
+      "openvpn",
+      "hysteria",
+      "ssr",
+      "snell",
+      "mieru",
+      "ssh",
+      "shadowquic",
+      "dns",
+      "rematch",
+      "gost-relay",
+      "naive",
+      "easytier"
+    ],
+    "t2": [
+      "tailscale",
+      "zerotier",
+      "sudoku",
+      "trusttunnel"
+    ]
+  },
+  "group-types": [
+    "select",
+    "url-test",
+    "fallback",
+    "load-balance",
+    "smart"
+  ],
+  "proxy-groups": {
+    "t0": [
+      "name",
+      "type",
+      "proxies",
+      "use",
+      "use-position",
+      "url",
+      "interval",
+      "timeout",
+      "max-failed-times",
+      "empty-fallback",
+      "lazy",
+      "disable-udp",
+      "filter",
+      "exclude-filter",
+      "exclude-type",
+      "expected-status",
+      "include-all",
+      "include-all-proxies",
+      "include-all-providers",
+      "hidden",
+      "icon",
+      "tolerance",
+      "policy-priority",
+      "default-selected",
+      "strategy",
+      "hash-key"
+    ],
+    "t1": [],
+    "t2": [
+      "routing-mark",
+      "interface-name",
+      "dialer-proxy",
+      "uselightgbm",
+      "collectdata",
+      "sample-rate",
+      "prefer-asn"
+    ],
+    "inert": [],
+    "defaults": {}
+  }
+}

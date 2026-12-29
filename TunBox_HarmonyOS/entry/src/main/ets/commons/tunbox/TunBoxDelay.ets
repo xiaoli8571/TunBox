@@ -136,8 +136,6 @@ export class DelayResult {
   value: number = TUNBOX_DELAY_FAILED;
   /** 内核返回的 HTTP 状态码（200 / 503 / 504 / 404 …） */
   httpCode: number = 0;
-  /** 可选诊断头 X-Meow-Probe-Error（如 unexpected_status:200 / dns / tls / dial） */
-  probeError: string = '';
   /** 客户端侧观测到的往返耗时（从请求发出到响应抵达，ms） */
   elapsedMs: number = 0;
 }
@@ -192,13 +190,10 @@ export class DelayHttpReply {
   responseCode: number = 0;
   /** 响应体原文 */
   body: string = '';
-  /** 可选诊断头 X-Meow-Probe-Error */
-  probeError: string = '';
 
-  constructor(responseCode: number = 0, body: string = '', probeError: string = '') {
+  constructor(responseCode: number = 0, body: string = '') {
     this.responseCode = responseCode;
     this.body = body;
-    this.probeError = probeError;
   }
 }
 
@@ -252,15 +247,7 @@ export class ArkDelayHttpTransport implements DelayHttpTransport {
       // 状态码原样交给 classifyDelayReply；响应体只处理字符串形态（mihomo 返回 JSON 文本）
       const raw = resp.result;
       const body: string = typeof raw === 'string' ? raw as string : '';
-      let probeError: string = '';
-      if (resp.header !== undefined && resp.header !== null) {
-        const hdr = resp.header as Record<string, Object>;
-        const rawErr = hdr['x-meow-probe-error'] ?? hdr['X-Meow-Probe-Error'];
-        if (typeof rawErr === 'string') {
-          probeError = (rawErr as string).trim();
-        }
-      }
-      return new DelayHttpReply(resp.responseCode, body, probeError);
+      return new DelayHttpReply(resp.responseCode, body);
     }).finally((): void => {
       // settle（成功或失败）后必须释放原生 http 句柄：不 destroy 的话每个请求泄一个，
       // 600 节点一批就漏 600 个，反复测速直接耗尽网络栈资源。abort 自带 destroyed 防重入。
@@ -475,9 +462,7 @@ export class ArkTcpDelayHttpTransport implements DelayHttpTransport {
     const status = /^HTTP\/1\.[01] (\d{3})(?: |$)/.exec(statusLine);
     if (status === null) { throw new Error('invalid delay HTTP status'); }
     const code = parseInt(status[1], 10);
-    const probeErrMatch = /(?:^|\r\n)x-meow-probe-error:[ \t]*([^\r\n]+)/i.exec(head);
-    const probeError: string = probeErrMatch !== null ? probeErrMatch[1].trim() : '';
-    if (code === 204 || code === 304) { return new DelayHttpReply(code, '', probeError); }
+    if (code === 204 || code === 304) { return new DelayHttpReply(code, ''); }
     const length = /(?:^|\r\n)content-length:[ \t]*(\d+)[ \t]*(?:\r\n|$)/i.exec(head);
     const transfer = /(?:^|\r\n)transfer-encoding:[ \t]*([^\r\n]+)/i.exec(head);
     if (transfer !== null) {
@@ -519,7 +504,7 @@ export class ArkTcpDelayHttpTransport implements DelayHttpTransport {
     }
     const bytes = new Uint8Array(body.length);
     for (let i = 0; i < body.length; i++) { bytes[i] = body.charCodeAt(i); }
-    return new DelayHttpReply(code, util.TextDecoder.create('utf-8').decodeWithStream(bytes), probeError);
+    return new DelayHttpReply(code, util.TextDecoder.create('utf-8').decodeWithStream(bytes));
   }
 }
 
@@ -836,7 +821,6 @@ export class TunBoxDelayRun {
     result.proxyName = target.proxyName;
     result.testUrl = target.testUrl;
     result.httpCode = reply.responseCode;
-    result.probeError = reply.probeError;
     result.elapsedMs = elapsedMs;
     if (reply.responseCode === 200) {
       const delay: number = TunBoxDelayRun.parseDelay(reply.body);

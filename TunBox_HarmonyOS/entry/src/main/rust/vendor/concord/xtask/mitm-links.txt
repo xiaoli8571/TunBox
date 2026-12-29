@@ -1,0 +1,5 @@
+# Links the module check lets through in tracked files and commit messages although they could point at a module or
+# script file: the official references of a client whose format Concord reads. `<URL prefix> # why`.
+https://raw.githubusercontent.com/crossutility/Quantumult-X/ # Quantumult X's official repository, where its rewrite and snippet formats are shown.
+https://github.com/crossutility/Quantumult-X/raw/ # The same repository, in GitHub's other raw-file form.
+https://manual.nssurge.com/ # Surge's official manual, the specification of module and script behaviour.

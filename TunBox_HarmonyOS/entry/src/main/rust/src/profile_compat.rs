@@ -1,26 +1,15 @@
 //! Subscription/profile validation, YAML/JSON projection, age decryption,
 //! and pre-launch static reference checks (replacing `libgojni.so` profile symbols).
 
+use crate::core_bridge::MAX_PROFILE_BYTES;
 use age::armor::ArmoredReader;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 
-const MAX_PROFILE_BYTES: usize = 8 * 1024 * 1024;
 const AGE_ARMOR_HEADER: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
 const ERR_AGE_SECRET_KEY_REQUIRED: &str = "AgeSecretKeyRequired";
-
-const BUILTIN_RULE_TARGETS: &[&str] = &[
-    "DIRECT",
-    "REJECT",
-    "REJECT-DROP",
-    "PASS",
-    "PASS-RULE",
-    "COMPATIBLE",
-    "GLOBAL",
-];
 
 fn err_json(msg: &str) -> String {
     json!({ "error": msg }).to_string()
@@ -40,74 +29,6 @@ pub fn strip_null_fields(value: &mut Value) {
             }
         }
         _ => {}
-    }
-}
-
-pub fn split_rule_fields(rule: &str) -> Vec<&str> {
-    let mut fields = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0usize;
-    for (idx, ch) in rule.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                fields.push(rule[start..idx].trim());
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    fields.push(rule[start..].trim());
-    fields
-}
-
-/// Retag large integer or `0x`-prefixed hex `short-id:` YAML scalars as quoted
-/// strings so numeric short-ids are preserved losslessly.
-pub fn retag_short_id(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for (idx, line) in input.split_inclusive('\n').enumerate() {
-        let _ = idx;
-        if let Some(pos) = line.find("short-id:") {
-            let prefix = &line[..pos + "short-id:".len()];
-            let rest = &line[pos + "short-id:".len()..];
-            let (val_part, comment_part, line_end) = split_yaml_line_tail(rest);
-            let trimmed = val_part.trim();
-            if !trimmed.is_empty()
-                && !trimmed.starts_with('"')
-                && !trimmed.starts_with('\'')
-                && (trimmed.starts_with("0x")
-                    || trimmed.starts_with("0X")
-                    || trimmed.bytes().all(|b| b.is_ascii_digit()))
-            {
-                let leading_ws = &val_part[..val_part.len() - val_part.trim_start().len()];
-                out.push_str(prefix);
-                out.push_str(leading_ws);
-                out.push('"');
-                out.push_str(trimmed);
-                out.push('"');
-                out.push_str(comment_part);
-                out.push_str(line_end);
-                continue;
-            }
-        }
-        out.push_str(line);
-    }
-    out
-}
-
-fn split_yaml_line_tail(rest: &str) -> (&str, &str, &str) {
-    let (body, line_end) = if let Some(s) = rest.strip_suffix("\r\n") {
-        (s, "\r\n")
-    } else if let Some(s) = rest.strip_suffix('\n') {
-        (s, "\n")
-    } else {
-        (rest, "")
-    };
-    if let Some(hash_idx) = body.find(" #") {
-        (&body[..hash_idx], &body[hash_idx..], line_end)
-    } else {
-        (body, "", line_end)
     }
 }
 
@@ -146,302 +67,68 @@ pub fn decrypt_age_bytes(ciphertext: &[u8], secret_key_text: &str) -> Result<Vec
     Ok(plaintext)
 }
 
-pub fn check_static_rules(
-    rules: &[String],
-    outbounds: &HashSet<String>,
-    sub_rules: &HashSet<String>,
-    rule_providers: &HashSet<String>,
-) -> Result<(), String> {
-    for raw_rule in rules {
-        let rule = raw_rule.trim();
-        if rule.is_empty() {
-            continue;
-        }
-        let fields = split_rule_fields(rule);
-        let kind = fields[0].to_ascii_uppercase();
-        if kind.is_empty() {
-            return Err(format!("invalid rule: {rule}"));
-        }
-        let target = if matches!(kind.as_str(), "MATCH" | "FINAL") {
-            if fields.len() < 2 {
-                return Err(format!("invalid rule: {rule}"));
-            }
-            fields[1]
-        } else if matches!(kind.as_str(), "AND" | "OR" | "NOT") {
-            if fields.len() < 3 {
-                return Err(format!("invalid rule: {rule}"));
-            }
-            check_logic_rule_set_providers(fields[1], rule_providers)?;
-            let mut target_idx = fields.len() - 1;
-            while target_idx > 2
-                && matches!(
-                    fields[target_idx].to_ascii_lowercase().as_str(),
-                    "no-resolve" | "src"
-                )
-            {
-                target_idx -= 1;
-            }
-            fields[target_idx]
-        } else {
-            if fields.len() < 3 {
-                return Err(format!("invalid rule: {rule}"));
-            }
-            let payload = fields[1];
-            if kind == "RULE-SET" {
-                if payload.is_empty() {
-                    return Err(format!("invalid rule: {rule}"));
-                }
-                if !rule_providers.contains(payload) {
-                    return Err(format!("rule provider {payload} not found"));
-                }
-            } else if matches!(kind.as_str(), "GEOIP" | "GEOSITE" | "IP-ASN") && payload.is_empty() {
-                return Err("missing geo rule payload".to_string());
-            }
-            fields[2]
-        };
-
-        if target.is_empty() {
-            return Err(format!("invalid rule: {rule}"));
-        }
-        if kind == "SUB-RULE" {
-            if !sub_rules.contains(target) {
-                return Err(format!("sub-rule {target} not found"));
-            }
-        } else if !outbounds.contains(target) {
-            return Err(format!("rule proxy {target} not found"));
-        }
+pub(crate) fn parse_yaml_map(text: &str) -> Result<Map<String, Value>, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut doc = concord_config::yaml::parse_document(text).map_err(|e| e.to_string())?;
+    if let Some(rules) = doc.rules.take() {
+        doc.root.insert("rules".into(), Value::Array(rules.iter().map(Value::from).collect()));
     }
-    Ok(())
-}
-
-fn validate_json_config_references(val: &Value) -> Result<(), String> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "configuration root must be a YAML mapping".to_string())?;
-    let mut outbounds: HashSet<String> =
-        BUILTIN_RULE_TARGETS.iter().map(|s| (*s).to_string()).collect();
-
-    if let Some(proxies) = obj.get("proxies").and_then(Value::as_array) {
-        for p in proxies {
-            if let Some(name) = p.get("name").and_then(Value::as_str) {
-                if !name.is_empty() {
-                    outbounds.insert(name.to_string());
-                }
-            }
-        }
-    }
-    if let Some(groups) = obj.get("proxy-groups").and_then(Value::as_array) {
-        for g in groups {
-            if let Some(name) = g.get("name").and_then(Value::as_str) {
-                if !name.is_empty() {
-                    outbounds.insert(name.to_string());
-                }
-            }
-        }
-    }
-
-    let rule_providers: HashSet<String> = obj
-        .get("rule-providers")
-        .and_then(Value::as_object)
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_default();
-
-    let sub_rule_names: HashSet<String> = obj
-        .get("sub-rules")
-        .and_then(Value::as_object)
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_default();
-
-    if let Some(rules) = obj.get("rules").and_then(Value::as_array) {
-        let list: Vec<String> = rules
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect();
-        check_static_rules(&list, &outbounds, &sub_rule_names, &rule_providers)?;
-    }
-    if let Some(sub_map) = obj.get("sub-rules").and_then(Value::as_object) {
-        for rules_val in sub_map.values() {
-            if let Some(rules) = rules_val.as_array() {
-                let list: Vec<String> = rules
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect();
-                check_static_rules(&list, &outbounds, &sub_rule_names, &rule_providers)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(target_env = "ohos")]
-fn parse_yaml_value_platform(text: &str) -> Result<Value, String> {
-    meow_config::parse_yaml_value(text).map_err(|e| format!("{e:#}"))
-}
-
-#[cfg(not(target_env = "ohos"))]
-fn parse_yaml_value_platform(text: &str) -> Result<Value, String> {
-    serde_saphyr::from_str::<Value>(text).map_err(|e| format!("{e}"))
-}
-
-#[cfg(target_env = "ohos")]
-fn serialize_yaml_value_platform(val: &Value) -> Result<String, String> {
-    meow_config::serialize_yaml_value(val).map_err(|e| format!("{e:#}"))
-}
-
-#[cfg(not(target_env = "ohos"))]
-fn serialize_yaml_value_platform(val: &Value) -> Result<String, String> {
-    serde_saphyr::to_string(val).map_err(|e| format!("{e}"))
-}
-
-#[cfg(target_env = "ohos")]
-fn validate_static_raw_references(raw: &meow_config::raw::RawConfig) -> Result<(), String> {
-    let mut outbounds: HashSet<String> =
-        BUILTIN_RULE_TARGETS.iter().map(|s| (*s).to_string()).collect();
-
-    if let Some(proxies) = &raw.proxies {
-        for p in proxies {
-            if let Some(name) = p.get("name").and_then(Value::as_str) {
-                if !name.is_empty() {
-                    outbounds.insert(name.to_string());
-                }
-            }
-        }
-    }
-    if let Some(groups) = &raw.proxy_groups {
-        for g in groups {
-            if !g.name.is_empty() {
-                outbounds.insert(g.name.clone());
-            }
-        }
-    }
-
-    let rule_providers: HashSet<String> = raw
-        .rule_providers
-        .as_ref()
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_default();
-    let sub_rule_names: HashSet<String> = raw
-        .sub_rules
-        .as_ref()
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_default();
-
-    if let Some(rules) = &raw.rules {
-        check_static_rules(rules, &outbounds, &sub_rule_names, &rule_providers)?;
-    }
-    if let Some(sub_map) = &raw.sub_rules {
-        for rules in sub_map.values() {
-            check_static_rules(rules, &outbounds, &sub_rule_names, &rule_providers)?;
-        }
-    }
-    Ok(())
+    Ok(doc.root)
 }
 
 pub fn decode_yaml(text: &str) -> String {
-    if text.as_bytes().len() > MAX_PROFILE_BYTES {
+    if text.len() > MAX_PROFILE_BYTES {
         return err_json("YAML input exceeds 8 MiB limit");
     }
-    let mut val = match parse_yaml_value_platform(text) {
-        Ok(v) => v,
+    let mut val = match parse_yaml_map(text) {
+        Ok(v) => Value::Object(v),
         Err(e) => return err_json(&format!("YAML parse failed: {e}")),
     };
-    if val.is_null() {
-        return json!({ "map": Map::<String, Value>::new() }).to_string();
-    }
-    if !val.is_object() {
-        return err_json("YAML root must be a mapping");
-    }
     strip_null_fields(&mut val);
-    json!({ "map": val }).to_string()
+    let mut reply = Map::new();
+    reply.insert("map".into(), val);
+    Value::Object(reply).to_string()
 }
 
 pub fn prepare_profile(text: &str, runtime_document: bool) -> String {
-    if text.is_empty() || text.as_bytes().len() > MAX_PROFILE_BYTES {
+    if text.is_empty() || text.len() > MAX_PROFILE_BYTES {
         return err_json("profile size out of range");
     }
-
-    #[cfg(target_env = "ohos")]
-    {
-        let raw = match meow_config::parse_raw_yaml(text) {
-            Ok(r) => r,
-            Err(err) => {
-                let msg = if runtime_document {
-                    crate::meow_start_diagnostics::describe(
-                        crate::meow_start_diagnostics::LOAD_CONFIG,
-                        &format!("{err:#}"),
-                    )
-                } else {
-                    format!("{err:#}")
-                };
-                return err_json(&msg);
-            }
-        };
-        // Match Meow's `effective_rule_strict(raw.strict)` (omitted/true = strict;
-        // explicit `strict: false` = lenient). In runtime lenient mode, Meow warns
-        // and skips dangling rule targets/providers (and supports dynamic rules
-        // targeting proxy-provider nodes) instead of rejecting the entire profile.
-        if !runtime_document || raw.strict != Some(false) {
-            if let Err(err) = validate_static_raw_references(&raw) {
-                return err_json(&err);
-            }
-        }
-        if runtime_document {
-            return json!({ "yaml": text }).to_string();
-        }
-        let val = match parse_yaml_value_platform(text) {
-            Ok(v) => v,
-            Err(e) => return err_json(&e),
-        };
-        if !val.is_object() {
-            return err_json("profile root must be a YAML mapping");
-        }
-        match serialize_yaml_value_platform(&val) {
-            Ok(out) => json!({ "yaml": out }).to_string(),
-            Err(e) => err_json(&e),
-        }
+    if let Err(e) = validate_yaml_document(text) {
+        return err_json(&e);
     }
-
-    #[cfg(not(target_env = "ohos"))]
-    {
-        let val = match parse_yaml_value_platform(text) {
-            Ok(v) => v,
-            Err(e) => return err_json(&e),
-        };
-        let lenient_runtime = runtime_document
-            && val.get("strict").and_then(Value::as_bool) == Some(false);
-        if !lenient_runtime {
-            if let Err(e) = validate_json_config_references(&val) {
-                return err_json(&e);
-            }
+    if runtime_document {
+        return json!({ "yaml": text }).to_string();
+    }
+    match parse_yaml_map(text) {
+        Ok(map) => {
+            let mut output = String::new();
+            concord_config::yaml::write_map(&mut output, &map);
+            json!({ "yaml": output }).to_string()
         }
-        if runtime_document {
-            return json!({ "yaml": text }).to_string();
-        }
-        match serialize_yaml_value_platform(&val) {
-            Ok(out) => json!({ "yaml": out }).to_string(),
-            Err(e) => err_json(&e),
-        }
+        Err(e) => err_json(&e),
     }
 }
 
-fn validate_yaml_document(text: &str) -> Result<(), String> {
-    let retagged = retag_short_id(text);
-    let val = parse_yaml_value_platform(&retagged)?;
-    if !val.is_object() {
-        return Err("profile is not a YAML mapping".to_string());
-    }
-    #[cfg(target_env = "ohos")]
-    {
-        meow_config::parse_raw_yaml(&retagged).map_err(|e| format!("{e:#}"))?;
-    }
-    Ok(())
+fn validate_yaml_document(text: &str) -> Result<usize, String> {
+    let mut raw = concord_config::parse_raw_str(text).map_err(|e| e.to_string())?;
+    // Same static count as getProfileBase, before providers are loaded.
+    let count = raw.proxies.len();
+    // Do not import interception directives from subscriptions.
+    raw.mitm.clear();
+    let opts = concord_config::LoadOptions {
+        platform: concord_config::Platform::Ohos,
+        ..Default::default()
+    };
+    concord_config::load_raw(raw, &opts).map_err(|e| e.to_string())?;
+    Ok(count)
 }
 
 pub fn validate_profile(text: &str, age_secret_key: &str, profile_path: &str) -> String {
     if profile_path.trim().is_empty() || text.is_empty() {
         return err_json("profile path or content is empty");
     }
-    if text.as_bytes().len() > MAX_PROFILE_BYTES {
+    if text.len() > MAX_PROFILE_BYTES {
         return err_json("profile size out of range");
     }
 
@@ -463,66 +150,29 @@ pub fn validate_profile(text: &str, age_secret_key: &str, profile_path: &str) ->
     };
 
     let converted_yaml: String;
-    let final_bytes: &[u8] = match validate_yaml_document(candidate_str) {
-        Ok(()) => candidate_bytes,
+    let (final_bytes, count) = match validate_yaml_document(candidate_str) {
+        Ok(count) => (candidate_bytes, count),
         Err(first_issue) => {
             let outcome = crate::sub_converter::convert(candidate_str);
             if outcome.count == 0 || outcome.yaml.trim().is_empty() {
                 return err_json(&first_issue);
             }
-            if validate_yaml_document(&outcome.yaml).is_err() {
-                return err_json(&first_issue);
+            // Never replace a usable profile with one that cannot be reopened.
+            if outcome.yaml.len() > MAX_PROFILE_BYTES {
+                return err_json("converted profile exceeds 8 MiB limit");
             }
+            let Ok(count) = validate_yaml_document(&outcome.yaml) else {
+                return err_json(&first_issue);
+            };
             converted_yaml = outcome.yaml;
-            converted_yaml.as_bytes()
+            (converted_yaml.as_bytes(), count)
         }
     };
 
-        let err = match write_file_atomic(Path::new(profile_path), final_bytes) {
-            Ok(()) => None,
-            Err(e) => Some(e),
-        };
-        if let Some(e) = err {
-            return err_json(&e);
-        }
-        "{}".to_string()
-}
-
-fn check_logic_rule_set_providers(expr: &str, rule_providers: &HashSet<String>) -> Result<(), String> {
-    let bytes = expr.as_bytes();
-    let needle = b"(RULE-SET,";
-    let mut pos = 0usize;
-    while pos + needle.len() <= bytes.len() {
-        let mut matched = true;
-        for (i, &nb) in needle.iter().enumerate() {
-            let b = bytes[pos + i];
-            let eq = if nb == b'(' || nb == b',' || nb == b'-' {
-                b == nb
-            } else {
-                b.to_ascii_uppercase() == nb
-            };
-            if !eq {
-                matched = false;
-                break;
-            }
-        }
-        if matched {
-            let rest = &expr[pos + needle.len()..];
-            let end = rest.find(')').unwrap_or(rest.len());
-            let inner = rest[..end].trim();
-            let provider = inner.split(',').next().unwrap_or("").trim();
-            if provider.is_empty() {
-                return Err("rule provider  not found".to_string());
-            }
-            if !rule_providers.contains(provider) {
-                return Err(format!("rule provider {provider} not found"));
-            }
-            pos += needle.len() + end;
-        } else {
-            pos += 1;
-        }
+    match write_file_atomic(Path::new(profile_path), final_bytes) {
+        Ok(()) => json!({ "nodeCount": count }).to_string(),
+        Err(e) => err_json(&e),
     }
-    Ok(())
 }
 
 fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -540,7 +190,10 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
         std::process::id(),
         nanos
     ));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write profile temp failed: {e}"))?;
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write profile temp failed: {e}"));
+    }
     if let Err(e) = std::fs::rename(&tmp, target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("rename profile temp failed: {e}"));
@@ -549,198 +202,159 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub fn get_profile_base(profile_path: &str) -> String {
-    let bytes = match std::fs::read(profile_path) {
-        Ok(b) => b,
-        Err(e) => return err_json(&format!("read profile failed: {e}")),
-    };
-    if bytes.is_empty() || bytes.len() > MAX_PROFILE_BYTES {
-        return err_json("profile size out of range");
+    get_profile_with_overrides(profile_path, "")
+}
+
+// Top-level overrides replace one key at a time. The host applies the four sections
+// with OHOS-specific precedence after choosing the physical network and DNS policy.
+fn apply_overrides(config: &mut Value, text: &str) -> Result<Value, String> {
+    use concord_config::compose::{Edit, PatchEntry, Pointer, Report, apply_patch, text_of};
+    if text.trim().is_empty() { return Ok(Value::Null); }
+    if text.len() > MAX_PROFILE_BYTES { return Err("override size out of range".into()); }
+    let mut input = Value::Object(parse_yaml_map(text)?);
+    strip_null_fields(&mut input);
+    let Value::Object(mut fields) = input else { return Err("expected override mapping".into()); };
+    let mut platform = Map::new();
+    for key in ["dns", "sniffer", "tun", "ntp"] {
+        if let Some(value) = fields.shift_remove(key) { platform.insert(key.to_string(), value); }
     }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return err_json("profile is not valid UTF-8");
+    if !fields.is_empty() {
+        let mut entries = Vec::with_capacity(fields.len());
+        for (key, value) in fields {
+            let path = Pointer::parse(&text_of(&[key])).map_err(|e| e.to_string())?;
+            entries.push(PatchEntry { path, edit: Edit::Replace(value), condition: None });
+        }
+        let Value::Object(root) = config else { return Err("expected profile mapping".into()); };
+        let mut doc = concord_config::yaml::ParsedDocument {root: std::mem::take(root), ..Default::default()};
+        let mut report = Report::default();
+        apply_patch(&mut doc, &entries, Vec::new(), &mut report).map_err(|e| e.to_string())?;
+        if !report.unresolved.is_empty() { return Err("unresolved outbound in profile override".into()); }
+        if let Some(rules) = doc.rules {
+            doc.root.insert("rules".into(), Value::Array(rules.iter().map(Value::from).collect()));
+        }
+        *root = doc.root;
+    }
+    Ok(Value::Object(platform))
+}
+
+fn read_profile(profile_path: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(profile_path)
+        .and_then(|file| file.take((MAX_PROFILE_BYTES + 1) as u64).read_to_end(&mut bytes))
+        .map_err(|e| format!("read profile failed: {e}"))?;
+    if bytes.is_empty() || bytes.len() > MAX_PROFILE_BYTES {
+        return Err("profile size out of range".into());
+    }
+    Ok(bytes)
+}
+
+pub fn get_profile_with_overrides(profile_path: &str, overrides: &str) -> String {
+    let bytes = match read_profile(profile_path) {
+        Ok(b) => b,
+        Err(e) => return err_json(&e),
     };
     let digest = format!("{:x}", Sha256::digest(&bytes));
-    let retagged = retag_short_id(text);
-
-    #[cfg(target_env = "ohos")]
-    {
-        let raw = match meow_config::parse_raw_yaml(&retagged) {
-            Ok(r) => r,
-            Err(e) => return err_json(&format!("parse profile failed: {e:#}")),
-        };
-        let proxies = raw.proxies.as_ref().map_or(0, Vec::len);
-        let proxy_groups = raw.proxy_groups.as_ref().map_or(0, Vec::len);
-        let rules = raw.rules.as_ref().map_or(0, Vec::len);
-        let match_rules = raw
-            .rules
-            .as_deref()
-            .map(collect_match_rules)
-            .unwrap_or_default();
-        let mut config_val = match serde_json::to_value(&raw) {
-            Ok(v) => v,
-            Err(e) => return err_json(&format!("serialize profile failed: {e}")),
-        };
-        strip_null_fields(&mut config_val);
-        json!({
-            "config": config_val,
-            "digest": digest,
-            "proxies": proxies,
-            "proxyGroups": proxy_groups,
-            "rules": rules,
-            "matchRules": match_rules,
-        })
-        .to_string()
-    }
-
-    #[cfg(not(target_env = "ohos"))]
-    {
-        let mut config_val = match parse_yaml_value_platform(&retagged) {
-            Ok(v) => v,
-            Err(e) => return err_json(&format!("parse profile failed: {e}")),
-        };
-        if !config_val.is_object() {
-            return err_json("profile root must be a YAML mapping");
+    match concord_config::parse_raw(&bytes) {
+        Ok(raw) => {
+            // Concord's profile_base() is a summary that intentionally omits
+            // proxies, groups and rule bodies. TunBox patches a runnable profile.
+            let mut config_val = raw.to_json();
+            if let Some(config) = config_val.as_object_mut() {
+                if let Some(rules) = config.remove("rule") {
+                    // RawConfig uses the legacy API key; the builder and YAML use "rules".
+                    config.insert("rules".into(), rules);
+                }
+            }
+            strip_null_fields(&mut config_val);
+            let platform_overrides = match apply_overrides(&mut config_val, overrides) {
+                Ok(v) => v,
+                Err(e) => return err_json(&format!("profile override failed: {e}")),
+            };
+            let match_rules: Vec<_> = raw
+                .rules
+                .iter()
+                .filter(|line| concord_config::is_match_rule(line))
+                .collect();
+            // Move the large sections rather than cloning them through json!.
+            let mut reply = Map::new();
+            reply.insert("config".into(), config_val);
+            reply.insert("platformOverrides".into(), platform_overrides);
+            reply.insert("digest".into(), digest.into());
+            reply.insert("proxies".into(), raw.proxies.len().into());
+            reply.insert("proxyGroups".into(), raw.proxy_groups.len().into());
+            reply.insert("rules".into(), raw.rules.len().into());
+            reply.insert("matchRules".into(), json!(match_rules));
+            drop(raw);
+            Value::Object(reply).to_string()
         }
-        strip_null_fields(&mut config_val);
-        let proxies = config_val
-            .get("proxies")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        let proxy_groups = config_val
-            .get("proxy-groups")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        let rules_vec: Vec<String> = config_val
-            .get("rules")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let rules = rules_vec.len();
-        let match_rules = collect_match_rules(&rules_vec);
-        json!({
-            "config": config_val,
-            "digest": digest,
-            "proxies": proxies,
-            "proxyGroups": proxy_groups,
-            "rules": rules,
-            "matchRules": match_rules,
-        })
-        .to_string()
+        Err(e) => err_json(&format!("parse profile failed: {e}")),
     }
 }
 
 pub fn get_profile_outbounds(profile_path: &str) -> String {
-    let text = match std::fs::read_to_string(profile_path) {
-        Ok(s) => s,
-        Err(e) => return err_json(&format!("read profile failed: {e}")),
+    let bytes = match read_profile(profile_path) {
+        Ok(b) => b,
+        Err(e) => return err_json(&e),
     };
-    if text.is_empty() || text.as_bytes().len() > MAX_PROFILE_BYTES {
-        return err_json("profile size out of range");
-    }
-    let retagged = retag_short_id(&text);
-
-    #[cfg(target_env = "ohos")]
-    {
-        let raw = match meow_config::parse_raw_yaml(&retagged) {
-            Ok(r) => r,
-            Err(e) => return err_json(&format!("parse profile failed: {e:#}")),
-        };
-        let proxies: Vec<Value> = raw
-            .proxies
-            .as_ref()
-            .map(|list| {
-                list.iter()
-                    .filter_map(|p| {
-                        let name = p.get("name").and_then(Value::as_str)?;
-                        if name.is_empty() {
-                            return None;
-                        }
-                        let ty = p.get("type").and_then(Value::as_str).unwrap_or("");
-                        Some(json!({ "name": name, "type": ty }))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let groups: Vec<Value> = raw
-            .proxy_groups
-            .as_ref()
-            .map(|list| {
-                list.iter()
-                    .filter(|g| !g.name.is_empty())
-                    .map(|g| json!({ "name": g.name, "type": g.group_type }))
-                    .collect()
-            })
-            .unwrap_or_default();
-        json!({ "proxies": proxies, "proxy-groups": groups }).to_string()
-    }
-
-    #[cfg(not(target_env = "ohos"))]
-    {
-        let val = match parse_yaml_value_platform(&retagged) {
-            Ok(v) => v,
-            Err(e) => return err_json(&format!("parse profile failed: {e}")),
-        };
-        let proxies: Vec<Value> = val
-            .get("proxies")
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return err_json("profile content is not valid UTF-8");
+    };
+    // Only name/type are projected. Don't materialize the detached rule list.
+    let val = match concord_config::yaml::parse_document(text.strip_prefix('\u{feff}').unwrap_or(text)) {
+        Ok(doc) => doc.root,
+        Err(e) => return err_json(&format!("parse profile failed: {e}")),
+    };
+    let project = |key: &str| -> Vec<Value> {
+        val.get(key)
             .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(|p| {
-                        let name = p.get("name").and_then(Value::as_str)?;
-                        if name.is_empty() {
-                            return None;
-                        }
-                        let ty = p.get("type").and_then(Value::as_str).unwrap_or("");
-                        Some(json!({ "name": name, "type": ty }))
-                    })
-                    .collect()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let name = item.get("name")?.as_str().filter(|name| !name.is_empty())?;
+                let ty = item.get("type").and_then(Value::as_str).unwrap_or_default();
+                Some(json!({ "name": name, "type": ty }))
             })
-            .unwrap_or_default();
-        let groups: Vec<Value> = val
-            .get("proxy-groups")
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(|g| {
-                        let name = g.get("name").and_then(Value::as_str)?;
-                        if name.is_empty() {
-                            return None;
-                        }
-                        let ty = g.get("type").and_then(Value::as_str).unwrap_or("");
-                        Some(json!({ "name": name, "type": ty }))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        json!({ "proxies": proxies, "proxy-groups": groups }).to_string()
-    }
-}
-
-fn collect_match_rules(rules: &[String]) -> Vec<String> {
-    rules
-        .iter()
-        .filter_map(|r| {
-            let trimmed = r.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let head = trimmed.split(',').next().unwrap_or("").trim();
-            if head.eq_ignore_ascii_case("MATCH") {
-                Some(r.clone())
-            } else {
-                None
-            }
-        })
-        .collect()
+            .collect()
+    };
+    let proxies = project("proxies");
+    let groups = project("proxy-groups");
+    let mut reply = Map::new();
+    reply.insert("proxies".into(), Value::Array(proxies));
+    reply.insert("proxy-groups".into(), Value::Array(groups));
+    Value::Object(reply).to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validated_count_matches_stored_profile_and_failures_preserve_it() {
+        let path = std::env::temp_dir().join(format!("tunbox-count-{}.yaml", std::process::id()));
+        let file = path.to_str().unwrap();
+        let check = |input: &str, count: usize| {
+            let saved: Value = serde_json::from_str(&validate_profile(input, "", file)).unwrap();
+            let previous: Value = serde_json::from_str(&get_profile_base(file)).unwrap();
+            let names: Value = serde_json::from_str(&get_profile_outbounds(file)).unwrap();
+            assert_eq!(saved["nodeCount"], count, "{saved}");
+            assert_eq!(saved["nodeCount"], previous["proxies"]);
+            assert_eq!(names["proxies"].as_array().unwrap().len(), count);
+        };
+        check("proxy-providers: {p: {type: inline, payload: [{name: web, type: socks5, server: 127.0.0.1, port: 1080}]}}", 0);
+        check("trojan://fixture@localhost:443#A\ntrojan://fixture@localhost:444#B", 2);
+        let anchored = "\u{feff}x-node: &n {type: socks5, server: 127.0.0.1, port: 1080}\nproxies: [{<<: *n, name: 香港}]\nrules: ['MATCH,香港']\n";
+        check(anchored, 1);
+        for bad in ["rules: ['MATCH,Missing']", AGE_ARMOR_HEADER] {
+            let reply: Value = serde_json::from_str(&validate_profile(bad, "", file)).unwrap();
+            assert!(reply["error"].is_string());
+            assert!(reply.get("nodeCount").is_none());
+            assert_eq!(std::fs::read_to_string(file).unwrap(), anchored);
+        }
+        std::fs::File::create(&path).unwrap().set_len((MAX_PROFILE_BYTES + 1) as u64).unwrap();
+        assert!(get_profile_base(file).contains("size out of range"));
+        assert!(get_profile_outbounds(file).contains("size out of range"));
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn strip_null_fields_removes_nulls_recursively() {
@@ -762,75 +376,30 @@ mod tests {
     }
 
     #[test]
-    fn split_rule_fields_handles_logic_parens() {
-        assert_eq!(
-            split_rule_fields("AND,((DOMAIN,a.com),(NETWORK,tcp)),Proxy"),
-            vec!["AND", "((DOMAIN,a.com),(NETWORK,tcp))", "Proxy"]
-        );
-        assert_eq!(split_rule_fields("MATCH,Proxy"), vec!["MATCH", "Proxy"]);
+    fn concord_validation_rejects_broken_refs_and_removed_relay_group() {
+        for input in [
+            "rules:\n  - MATCH,Missing\n",
+            "strict: false\nrules:\n  - MATCH,Missing\n",
+            "rules:\n  - RULE-SET,nope,DIRECT\n",
+            "proxy-groups: [{name: old, type: relay, proxies: [DIRECT]}]\n",
+        ] {
+            let response: Value = serde_json::from_str(&prepare_profile(input, true)).unwrap();
+            assert!(response["error"].is_string(), "{input}: {response}");
+        }
     }
 
     #[test]
-    fn static_rule_validation_rejects_dangling_targets_and_providers() {
-        let mut outbounds = HashSet::from(["DIRECT".to_string(), "Proxy".to_string()]);
-        let sub_rules = HashSet::from(["SubA".to_string()]);
-        let providers = HashSet::from(["ad".to_string()]);
-
-        assert!(check_static_rules(
-            &[
-                "DOMAIN-SUFFIX,example.com,Proxy".to_string(),
-                "RULE-SET,ad,DIRECT".to_string(),
-                "SUB-RULE,(DOMAIN,foo.com),SubA".to_string(),
-                "AND,((IP-CIDR,1.1.1.1/32),(NETWORK,UDP)),DIRECT,no-resolve".to_string(),
-                "OR,((DOMAIN,a.com),(DST-PORT,443)),Proxy,src,no-resolve".to_string(),
-                "MATCH,Proxy".to_string(),
-            ],
-            &outbounds,
-            &sub_rules,
-            &providers
-        )
-        .is_ok());
-
-        // Lenient runtime (`strict: false`) defers dangling rules to Meow's own
-        // warn-and-skip admission, whereas omitted/true strict still rejects.
-        let dangling_strict = prepare_profile("rules:\n  - DOMAIN,a.com,MissingGroup\n  - MATCH,DIRECT\n", true);
-        assert!(dangling_strict.contains("rule proxy MissingGroup not found"));
-        let dangling_lenient = prepare_profile("strict: false\nrules:\n  - DOMAIN,a.com,MissingGroup\n  - MATCH,DIRECT\n", true);
-        assert!(!dangling_lenient.contains("\"error\""), "lenient runtime should pass: {dangling_lenient}");
-
-        let err_missing_proxy = check_static_rules(
-            &["MATCH,Missing".to_string()],
-            &outbounds,
-            &sub_rules,
-            &providers,
-        )
-        .unwrap_err();
-        assert!(err_missing_proxy.contains("rule proxy Missing not found"));
-
-        let err_missing_rp = check_static_rules(
-            &["RULE-SET,nope,Proxy".to_string()],
-            &outbounds,
-            &sub_rules,
-            &providers,
-        )
-        .unwrap_err();
-        assert!(err_missing_rp.contains("rule provider nope not found"));
-
-        outbounds.insert("SubA".to_string());
-        let err_missing_sub = check_static_rules(
-            &["SUB-RULE,(DOMAIN,x.com),MissingSub".to_string()],
-            &outbounds,
-            &sub_rules,
-            &providers,
-        )
-        .unwrap_err();
-        assert!(err_missing_sub.contains("sub-rule MissingSub not found"));
+    fn native_mapping_keeps_short_id_and_rule_order() {
+        let source = r#"proxies: [{name: a, reality-opts: {short-id: 0003}}]
+rules: ["MATCH,DIRECT"]"#;
+        let raw = parse_yaml_map(source).unwrap();
+        assert_eq!(raw["proxies"][0]["reality-opts"]["short-id"], "0003");
+        assert_eq!(raw["rules"][0], "MATCH,DIRECT");
     }
 
     #[test]
-    #[allow(deprecated)]
     fn age_encrypt_armor_decrypt_roundtrip_and_missing_key() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let recipient = identity.to_public();
         let secret_key = {
             use age::secrecy::ExposeSecret;
@@ -861,7 +430,26 @@ mod tests {
     }
 
     #[test]
-    fn get_profile_base_returns_match_rules_string_array() {
+    fn concord_compose_replaces_only_selected_keys_and_preserves_rules() {
+        let mut base = json!({"mode":"rule", "hosts":{"old":"1.1.1.1"}, "rules":["DOMAIN,a.test,DIRECT","MATCH,Proxy"],
+            "proxy-groups":[{"name":"Proxy","type":"select","proxies":["DIRECT"]}],
+            "proxy-providers":{"p":{"type":"inline"}}, "dns":{"enable":true}});
+        let platform = apply_overrides(&mut base, "hosts: {new: 8.8.8.8}\nmode: global\ndns: {enable: false}\nmeta/~: true\ntun: {mtu: 1400}\n").unwrap();
+        assert_eq!(base["rules"], json!(["DOMAIN,a.test,DIRECT","MATCH,Proxy"]));
+        assert_eq!(base["proxy-providers"]["p"]["type"], "inline");
+        assert_eq!(base["hosts"], json!({"new":"8.8.8.8"}));
+        assert_eq!(base["mode"], "global");
+        assert_eq!(base["meta/~"], true);
+        assert_eq!(base["dns"]["enable"], true);
+        assert_eq!(platform["dns"]["enable"], false);
+        assert_eq!(platform["tun"]["mtu"], 1400);
+        apply_overrides(&mut base, "rules: ['DOMAIN,b.test,Proxy','MATCH,DIRECT']").unwrap();
+        assert_eq!(base["rules"], json!(["DOMAIN,b.test,Proxy","MATCH,DIRECT"]));
+        assert!(apply_overrides(&mut base, "rules: not-a-list").is_err());
+    }
+
+    #[test]
+    fn get_profile_base_keeps_bulk_sections_for_the_runtime_builder() {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -871,13 +459,40 @@ mod tests {
             std::process::id(),
             nanos
         ));
-        let yaml = "proxies:\n  - name: n1\n    type: ss\n    server: 1.1.1.1\n    port: 443\nrules:\n  - DOMAIN,a.com,n1\n  - MATCH,Proxy\n";
+        let yaml = r#"x-proxy: &node {type: socks5, server: 127.0.0.1, port: 1080}
+proxies:
+  - {<<: *node, name: '香港 | 测试'}
+proxy-providers:
+  local: {type: inline, payload: [{<<: *node, name: provider-node}]}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: ['香港 | 测试'], use: [local]}
+sub-rules:
+  nested: ['MATCH,Proxy']
+rules:
+  - DOMAIN,a.example,Proxy
+  - MATCH,Proxy
+"#;
         std::fs::write(&path, yaml).unwrap();
         let raw = get_profile_base(path.to_str().unwrap());
         let _ = std::fs::remove_file(&path);
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed["proxies"], 1);
+        assert_eq!(parsed["proxyGroups"], 1);
         assert_eq!(parsed["rules"], 2);
         assert_eq!(parsed["matchRules"], json!(["MATCH,Proxy"]));
+        let config = &parsed["config"];
+        assert_eq!(config["proxies"][0]["server"], "127.0.0.1");
+        assert_eq!(config["proxies"][0]["name"], "香港 | 测试");
+        assert_eq!(config["proxy-groups"][0]["proxies"], json!(["香港 | 测试"]));
+        assert_eq!(config["proxy-providers"]["local"]["payload"][0]["name"], "provider-node");
+        assert_eq!(config["sub-rules"]["nested"], json!(["MATCH,Proxy"]));
+        assert_eq!(config["rules"], json!(["DOMAIN,a.example,Proxy", "MATCH,Proxy"]));
+        assert!(config.get("rule").is_none(), "TunBox composes only the rules key");
+        let runtime = serde_json::to_string(config).unwrap();
+        let reparsed = concord_config::parse_raw_str(&runtime).unwrap();
+        assert_eq!(reparsed.proxies.len(), 1);
+        assert_eq!(reparsed.proxy_groups.len(), 1);
+        assert_eq!(reparsed.rules.iter().last(), Some("MATCH,Proxy"));
+        validate_yaml_document(&runtime).unwrap();
     }
 }

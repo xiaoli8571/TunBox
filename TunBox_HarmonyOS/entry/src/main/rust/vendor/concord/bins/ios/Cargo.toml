@@ -1,0 +1,39 @@
+[package]
+name = "concord-ios"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Concord as an iOS static library with a C ABI"
+repository.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+doctest = false
+
+[dependencies]
+concord-common = { workspace = true, features = ["io"] }
+concord-embed = { workspace = true }
+concord-engine = { workspace = true }
+concord-ffi = { workspace = true }
+concord-platform = { workspace = true }
+async-trait = { workspace = true }
+tracing = { workspace = true, features = ["release_max_level_debug"] }
+# Never called here: it caps the `log` records that dependencies such as rustls compile in.
+log = { workspace = true, features = ["release_max_level_debug"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+# Cargo unifies the features of one build, so enabled for every target this would put the listener
+# into the other hosts' libraries in a workspace build.
+[target.'cfg(target_os = "ios")'.dependencies]
+concord-ffi = { workspace = true, features = ["listen"] }
+
+[dev-dependencies]
+concord-common = { workspace = true, features = ["io", "testing"] }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

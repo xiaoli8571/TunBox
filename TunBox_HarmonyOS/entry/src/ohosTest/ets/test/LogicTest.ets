@@ -37,11 +37,6 @@ import {
   LinkHealthItem, LinkHealthProbes, LinkHealthReport, ProbeOutcome, RepairActions,
   repairForCheck, repairSteps, summarize
 } from '../../../main/ets/commons/services/LinkHealthChecker';
-import {
-  LATENCY_FAILED, LATENCY_UNTESTED, MAX_SELECT_CONCURRENCY, NodeCandidate, RankedNode, SelectorOptions,
-  failoverAllowed, isEligible, isInCooldown, markFailure, markSuccess, nextBestNode,
-  normalizeOptions, orderedNames, rankNodes, scoreOf, selectConcurrency
-} from '../../../main/ets/commons/services/SmartSelector';
 
 /**
  * 测试用网络监听者。ArkTS 严格模式禁止用对象字面量实现接口（arkts-no-untyped-obj-literals，
@@ -942,7 +937,7 @@ export default function logicTest() {
   });
 
   // ══════════════════════════════════════════════════════════════════
-  // 第二阶段纯逻辑：NetworkStateWatcher / LinkHealthChecker / SmartSelector
+  // 第二阶段纯逻辑：NetworkStateWatcher / LinkHealthChecker
   // ══════════════════════════════════════════════════════════════════
   describe('tunboxPhase2PureLogic', () => {
     // ── NetworkStateWatcher：normalizeNetType 全分支 ────────────────
@@ -1166,12 +1161,12 @@ export default function logicTest() {
       report.items.push(failItem(CheckIds.DNS));
       const steps = repairSteps(report);
       expect(steps.length).assertEqual(3);
-      expect(steps[0]).assertEqual(RepairActions.RESELECT_NODE);
-      expect(steps[1]).assertEqual(RepairActions.RESTART_CORE);
-      expect(steps[2]).assertEqual(RepairActions.RESTART_CLASH_API);
+      expect(steps[0]).assertEqual(RepairActions.RESTART_CORE);
+      expect(steps[1]).assertEqual(RepairActions.RESTART_CLASH_API);
+      expect(steps[2]).assertEqual(RepairActions.FIX_DNS);
       // 上限可调：1 步 / 5 步 / 0 步（禁用）
       expect(repairSteps(report, 1).length).assertEqual(1);
-      expect(repairSteps(report, 5).length).assertEqual(4);
+      expect(repairSteps(report, 5).length).assertEqual(3);
       expect(repairSteps(report, 0).length).assertEqual(0);
       expect(repairSteps(report, -3).length).assertEqual(0);
 
@@ -1185,7 +1180,7 @@ export default function logicTest() {
 
       // 修复动作全部来自枚举（有限集合，禁止无限重试/重连风暴）
       const allowed: string[] = [
-        RepairActions.REFRESH_SUBSCRIPTION, RepairActions.RESELECT_NODE,
+        RepairActions.REFRESH_SUBSCRIPTION,
         RepairActions.GRANT_VPN_PERMISSION, RepairActions.REBUILD_TUN,
         RepairActions.RESTART_CORE, RepairActions.RESTART_CLASH_API,
         RepairActions.FIX_DNS, RepairActions.CHECK_UPLINK,
@@ -1196,7 +1191,7 @@ export default function logicTest() {
       }
       // 兜底映射表覆盖全部 9 个可失败检查项
       expect(repairForCheck(CheckIds.SUBSCRIPTION)).assertEqual(RepairActions.REFRESH_SUBSCRIPTION);
-      expect(repairForCheck(CheckIds.NODE)).assertEqual(RepairActions.RESELECT_NODE);
+      expect(repairForCheck(CheckIds.NODE)).assertEqual('');
       expect(repairForCheck(CheckIds.VPN_AUTH)).assertEqual(RepairActions.GRANT_VPN_PERMISSION);
       expect(repairForCheck(CheckIds.TUN)).assertEqual(RepairActions.REBUILD_TUN);
       expect(repairForCheck(CheckIds.CORE)).assertEqual(RepairActions.RESTART_CORE);
@@ -1248,9 +1243,9 @@ export default function logicTest() {
       expect(s.skipCount).assertEqual(1);
       // 修复动作：有序且有限
       const steps = repairSteps(report);
-      expect(steps[0]).assertEqual(RepairActions.RESELECT_NODE);
-      expect(steps[1]).assertEqual(RepairActions.RESTART_CORE);
-      expect(steps[2]).assertEqual(RepairActions.FIX_DNS);
+      expect(steps[0]).assertEqual(RepairActions.RESTART_CORE);
+      expect(steps[1]).assertEqual(RepairActions.FIX_DNS);
+      expect(steps[2]).assertEqual(RepairActions.CHECK_UPLINK);
       // 全部 10 项探针都被调用过（互不阻断）
       expect(stubs.calls.length).assertEqual(10);
     });
@@ -1277,232 +1272,11 @@ export default function logicTest() {
       expect(repairSteps(report).length).assertEqual(0);
     });
 
-    // ── SmartSelector：评分 / 排序 / 确定性 ────────────────────────
-    it('smart_selector_scoring_and_ranking', 0, () => {
-      const nowMs = 2000;
-      const candidates: NodeCandidate[] = [
-        NodeCandidate.of('fast-lowrate', 50, 0, 0.5, 1000, 0),
-        NodeCandidate.of('slow-highrate', 120, 0, 1.0, 1000, 0),
-        NodeCandidate.of('untested', LATENCY_UNTESTED, 0, -1, 0, 0),
-        NodeCandidate.of('dead', LATENCY_FAILED, 3, 0, 0, 0)
-      ];
-      // 评分 = 延迟基值 + (1-成功率)*300 + 连续失败*400 + 冷却 + 陈旧
-      expect(scoreOf(candidates[0], nowMs)).assertEqual(200);   // 50 + 150
-      expect(scoreOf(candidates[1], nowMs)).assertEqual(120);   // 120 + 0
-      expect(scoreOf(candidates[2], nowMs)).assertEqual(650);   // 500(未测) + 150(中性 0.5)
-      expect(scoreOf(candidates[3], nowMs)).assertEqual(3500);  // 2000(失败) + 300 + 3*400
-      // 排序：评分升序
-      const names = orderedNames(candidates, nowMs);
-      expect(names[0]).assertEqual('slow-highrate');
-      expect(names[1]).assertEqual('fast-lowrate');
-      expect(names[2]).assertEqual('untested');
-      expect(names[3]).assertEqual('dead');
-      // rank 结果带回下标与可用性
-      const ranked: RankedNode[] = rankNodes(candidates, nowMs);
-      expect(ranked[0].index).assertEqual(1);
-      expect(ranked[0].score).assertEqual(120);
-      expect(ranked[3].eligible).assertFalse();
-
-      // 确定性：同分按原始下标稳定排序
-      const a = NodeCandidate.of('a', 100, 0, 1, 1000, 0);
-      const b = NodeCandidate.of('b', 100, 0, 1, 1000, 0);
-      expect(orderedNames([a, b], nowMs)[0]).assertEqual('a');
-      expect(orderedNames([b, a], nowMs)[0]).assertEqual('b');
-      // 陈旧节点被追加惩罚（距上次成功超过 30 分钟）
-      const staleNow = 1901000;
-      const stale = NodeCandidate.of('stale', 100, 0, 1, 1000, 0);
-      const fresh = NodeCandidate.of('fresh', 100, 0, 1, staleNow, 0);
-      expect(scoreOf(stale, staleNow) > scoreOf(fresh, staleNow)).assertTrue();
-      expect(scoreOf(stale, staleNow)).assertEqual(300);   // 100 + 200(陈旧)
-      // 从未成功过（lastSuccessAt=0）不算陈旧，不加罚
-      expect(scoreOf(NodeCandidate.of('never', 100, 0, 1, 0, 0), staleNow)).assertEqual(100);
-      // 参数可配置：惩罚权重变化立即反映到评分
-      const lenient = new SelectorOptions();
-      lenient.failPenalty = 0;
-      lenient.successWeight = 0;
-      expect(scoreOf(candidates[3], nowMs, lenient)).assertEqual(2000);
-    });
-
-    it('smart_selector_cooldown_penalty_and_eligibility', 0, () => {
-      const nowMs = 100000;
-      const hot = NodeCandidate.of('hot', 30, 0, 1, nowMs, nowMs + 5000);
-      const cold = NodeCandidate.of('cold', 300, 0, 1, nowMs, 0);
-      const risky = NodeCandidate.of('risky', 20, 3, 1, nowMs, 0);
-      // 冷却判定
-      expect(isInCooldown(hot, nowMs)).assertTrue();
-      expect(isInCooldown(hot, nowMs + 5000)).assertFalse();
-      // 冷却/达阈值 → 不可参与选点
-      expect(isEligible(hot, nowMs)).assertFalse();
-      expect(isEligible(risky, nowMs)).assertFalse();
-      expect(isEligible(cold, nowMs)).assertTrue();
-      const relaxed = new SelectorOptions();
-      relaxed.failThreshold = 5;
-      expect(isEligible(risky, nowMs, relaxed)).assertTrue();
-      // 冷却惩罚让「低延迟但刚失败过」的节点排到「高延迟但健康」之后
-      expect(scoreOf(hot, nowMs) > scoreOf(cold, nowMs)).assertTrue();
-      expect(orderedNames([hot, cold], nowMs)[0]).assertEqual('cold');
-    });
-
-    // ── SmartSelector：failoverAllowed（阈值 + 冷却 + 防抖）──────────
-    it('smart_selector_failover_allowed_threshold_and_cooldown', 0, () => {
-      const nowMs = 100000;
-      const cool = NodeCandidate.of('cool', 50, 3, 0, nowMs, nowMs + 60000);
-      const free = NodeCandidate.of('free', 50, 3, 0, nowMs, 0);
-      // 未达阈值 → 不允许切换
-      expect(failoverAllowed(null, 0, nowMs)).assertFalse();
-      expect(failoverAllowed(null, 2, nowMs)).assertFalse();
-      // 达阈值 → 允许
-      expect(failoverAllowed(null, 3, nowMs)).assertTrue();
-      expect(failoverAllowed(null, 9, nowMs)).assertTrue();
-      // 当前节点冷却中 → 再切被拒（防抖核心）
-      expect(failoverAllowed(cool, 3, nowMs)).assertFalse();
-      expect(failoverAllowed(cool, 3, nowMs + 60000)).assertTrue();
-      expect(failoverAllowed(free, 3, nowMs)).assertTrue();
-      // 关闭自动切换 → 恒不允许
-      const locked = new SelectorOptions();
-      locked.autoSwitch = false;
-      expect(failoverAllowed(null, 9, nowMs, locked)).assertFalse();
-      // 阈值可配置
-      const eager = new SelectorOptions();
-      eager.failThreshold = 1;
-      expect(failoverAllowed(null, 1, nowMs, eager)).assertTrue();
-      const patient = new SelectorOptions();
-      patient.failThreshold = 10;
-      expect(failoverAllowed(null, 9, nowMs, patient)).assertFalse();
-      // 非法参数被夹到安全值（failThreshold < 1 → 1）
-      const bad = new SelectorOptions();
-      bad.failThreshold = 0;
-      expect(normalizeOptions(bad).failThreshold).assertEqual(1);
-      expect(failoverAllowed(null, 1, nowMs, bad)).assertTrue();
-    });
-
-    // ── SmartSelector：nextBestNode（迟滞切换 / 首次选择 / 禁用）────
-    it('smart_selector_next_best_node', 0, () => {
-      const nowMs = 100000;
-      const cur = NodeCandidate.of('cur', 200, 0, 1, nowMs, 0);
-      const better = NodeCandidate.of('better', 50, 0, 1, nowMs, 0);
-      const slight = NodeCandidate.of('slight', 190, 0, 1, nowMs, 0);
-      // cur=null → 返回最优可用节点（首次选择）
-      expect(nextBestNode(null, [cur, better], nowMs)!.name).assertEqual('better');
-      // 明显更优 → 切换（50+30 <= 200）
-      expect(nextBestNode(cur, [cur, better], nowMs)!.name).assertEqual('better');
-      // 只是略优（190+30 > 200）→ 迟滞，不切
-      expect(nextBestNode(cur, [cur, slight], nowMs)).assertNull();
-      // 自身已是最优 → 不切
-      expect(nextBestNode(better, [cur, better], nowMs)).assertNull();
-      // 关闭自动切换 → 永不返回新节点
-      const locked = new SelectorOptions();
-      locked.autoSwitch = false;
-      expect(nextBestNode(cur, [cur, better], nowMs, locked)).assertNull();
-      // cur 已达失败阈值 → 立即切换，无视迟滞
-      const deadCur = NodeCandidate.of('cur', LATENCY_FAILED, 3, 0, nowMs, 0);
-      expect(nextBestNode(deadCur, [deadCur, slight], nowMs)!.name).assertEqual('slight');
-      // 无可用候选 / 空列表 → null（宁可不动也不乱切）
-      const allDead: NodeCandidate[] = [
-        NodeCandidate.of('x', LATENCY_FAILED, 5, 0, nowMs, 0),
-        NodeCandidate.of('y', LATENCY_FAILED, 4, 0, nowMs, 0)
-      ];
-      expect(nextBestNode(cur, allDead, nowMs)).assertNull();
-      expect(nextBestNode(cur, [], nowMs)).assertNull();
-      // 迟滞可配置：switchMargin=0 → 略优也切
-      const noHysteresis = new SelectorOptions();
-      noHysteresis.switchMargin = 0;
-      expect(nextBestNode(cur, [cur, slight], nowMs, noHysteresis)!.name).assertEqual('slight');
-    });
-
-    // ── SmartSelector：markSuccess / markFailure 纯状态迁移 ─────────
-    it('smart_selector_mark_success_failure_transitions', 0, () => {
-      const nowMs = 500000;
-      // 成功率派生规则与 NodeSortPersistence 一致：未测=-1，上次失败=0，否则 1/(1+failCount)
-      expect(NodeCandidate.deriveSuccessRate(LATENCY_UNTESTED, 0, false)).assertEqual(-1);
-      expect(NodeCandidate.deriveSuccessRate(100, 0, false)).assertEqual(0);
-      expect(NodeCandidate.deriveSuccessRate(100, 0, true)).assertEqual(1);
-      expect(NodeCandidate.deriveSuccessRate(100, 1, true)).assertEqual(0.5);
-      expect(NodeCandidate.deriveSuccessRate(100, 3, true)).assertEqual(0.25);
-      expect(NodeCandidate.fromStats('n', 100, 1, true, 1, 0).recentSuccessRate).assertEqual(0.5);
-
-      // markSuccess：清零失败、上调成功率、刷新上次成功时间、清冷却、失败延迟回退未测
-      const failed = NodeCandidate.of('n', LATENCY_FAILED, 2, 0, 0, nowMs + 9999);
-      const afterOk = markSuccess(failed, nowMs);
-      expect(failed.consecutiveFailures).assertEqual(2);        // 入参绝不被修改
-      expect(failed.cooldownUntil).assertEqual(nowMs + 9999);
-      expect(failed.latency).assertEqual(LATENCY_FAILED);
-      expect(afterOk.consecutiveFailures).assertEqual(0);
-      expect(afterOk.recentSuccessRate).assertEqual(0.5);       // 0 + (1-0)*0.5
-      expect(afterOk.lastSuccessAt).assertEqual(nowMs);
-      expect(afterOk.cooldownUntil).assertEqual(0);
-      expect(afterOk.latency).assertEqual(LATENCY_UNTESTED);
-      // 成功率 EWMA：未知→1；0.5→0.75；1→1（封顶）
-      expect(markSuccess(NodeCandidate.of('u', 100, 0, -1, 0, 0), nowMs).recentSuccessRate).assertEqual(1);
-      expect(markSuccess(NodeCandidate.of('h', 100, 0, 0.5, 0, 0), nowMs).recentSuccessRate).assertEqual(0.75);
-      expect(markSuccess(NodeCandidate.of('f', 100, 0, 1, 0, 0), nowMs).recentSuccessRate).assertEqual(1);
-
-      // markFailure：连续失败 +1、延迟记失败、成功率衰减、达阈值才进冷却
-      const healthy = NodeCandidate.of('h2', 80, 0, 1, nowMs - 1000, 0);
-      const f1 = markFailure(healthy, nowMs);
-      expect(healthy.consecutiveFailures).assertEqual(0);       // 无副作用
-      expect(healthy.latency).assertEqual(80);
-      expect(f1.consecutiveFailures).assertEqual(1);
-      expect(f1.latency).assertEqual(LATENCY_FAILED);
-      expect(f1.recentSuccessRate).assertEqual(0.5);            // 1 * 0.5
-      expect(f1.cooldownUntil).assertEqual(0);                  // 未达阈值不冷却
-      expect(f1.lastSuccessAt).assertEqual(nowMs - 1000);       // 上次成功时间保留
-      const f2 = markFailure(f1, nowMs);
-      expect(f2.consecutiveFailures).assertEqual(2);
-      expect(f2.recentSuccessRate).assertEqual(0.25);
-      expect(f2.cooldownUntil).assertEqual(0);
-      const f3 = markFailure(f2, nowMs);
-      expect(f3.consecutiveFailures).assertEqual(3);
-      expect(f3.cooldownUntil).assertEqual(nowMs + 60000);      // 达阈值 → 进入冷却
-      // 冷却期内不允许再切，冷却过期后恢复
-      expect(failoverAllowed(f3, 3, nowMs)).assertFalse();
-      expect(failoverAllowed(f3, 3, nowMs + 60000)).assertTrue();
-      // 失败时成功率未知 → 直接归零
-      expect(markFailure(NodeCandidate.of('u2', 100, 0, -1, 0, 0), nowMs).recentSuccessRate).assertEqual(0);
-      // 冷却时长可配置
-      const tight = new SelectorOptions();
-      tight.cooldownMs = 1000;
-      tight.failThreshold = 2;
-      const g1 = markFailure(healthy, nowMs, tight);
-      expect(g1.cooldownUntil).assertEqual(0);
-      const g2 = markFailure(g1, nowMs, tight);
-      expect(g2.cooldownUntil).assertEqual(nowMs + 1000);
-    });
-
-    it('smart_selector_options_clamped_and_concurrency_constant', 0, () => {
-      // 默认值与常量
-      expect(MAX_SELECT_CONCURRENCY).assertEqual(4);
-      const d = normalizeOptions();
-      expect(d.failThreshold).assertEqual(3);
-      expect(d.cooldownMs).assertEqual(60000);
-      expect(d.autoSwitch).assertTrue();
-      expect(d.maxConcurrency).assertEqual(MAX_SELECT_CONCURRENCY);
-      // 非法输入夹到安全范围
-      const bad = new SelectorOptions();
-      bad.failThreshold = 0;
-      bad.cooldownMs = -1;
-      bad.switchMargin = -5;
-      bad.failPenalty = -1;
-      bad.maxConcurrency = 0;
-      const fixed = normalizeOptions(bad);
-      expect(fixed.failThreshold).assertEqual(1);
-      expect(fixed.cooldownMs).assertEqual(0);
-      expect(fixed.switchMargin).assertEqual(0);
-      expect(fixed.failPenalty).assertEqual(0);
-      expect(fixed.maxConcurrency).assertEqual(1);
-      // 并发上限：与常量取小，恒 >= 1
-      expect(selectConcurrency()).assertEqual(MAX_SELECT_CONCURRENCY);
-      const big = new SelectorOptions();
-      big.maxConcurrency = 100;
-      expect(selectConcurrency(big)).assertEqual(MAX_SELECT_CONCURRENCY);
-      const small = new SelectorOptions();
-      small.maxConcurrency = 2;
-      expect(selectConcurrency(small)).assertEqual(2);
-      // 传入的 options 不被原地修改（纯函数）
-      const keep = new SelectorOptions();
-      keep.failThreshold = 7;
-      normalizeOptions(keep);
-      expect(keep.failThreshold).assertEqual(7);
+    it('node_failure_does_not_override_concord_or_manual_selection', 0, () => {
+      const report = new LinkHealthReport();
+      report.items.push(LinkHealthItem.make(CheckIds.NODE, 'node', ProbeOutcome.fail('offline', 'retry'), 1));
+      expect(summarize(report).firstFailId).assertEqual(CheckIds.NODE);
+      expect(repairSteps(report).length).assertEqual(0);
     });
   });
 }

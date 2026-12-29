@@ -1,0 +1,73 @@
+[package]
+name = "concord-mitm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "HTTPS interception, scripts and capture for Concord"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+default = ["script"]
+script = ["dep:rquickjs"]
+testing = []
+
+[dependencies]
+concord-common = { workspace = true, features = ["io", "hyper"] }
+concord-config = { workspace = true }
+concord-platform = { workspace = true }
+concord-proto = { workspace = true }
+concord-tls = { workspace = true }
+tokio = { workspace = true, features = ["fs", "net", "time", "io-util", "macros", "rt", "sync"] }
+tokio-util = { workspace = true, features = ["io"] }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+async-trait = { workspace = true }
+arc-swap = { workspace = true }
+bytes = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+futures-util = { workspace = true }
+fancy-regex = { workspace = true }
+regex = { workspace = true }
+aho-corasick = { workspace = true }
+regex-syntax = { workspace = true }
+jaq-core = { workspace = true }
+jaq-std = { workspace = true }
+jaq-json = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rcgen = { workspace = true, features = ["x509-parser"] }
+x509-parser = { workspace = true }
+sha2 = { workspace = true }
+simdutf8 = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+flate2 = { workspace = true }
+brotli-decompressor = { workspace = true }
+ruzstd = { workspace = true }
+time = { workspace = true }
+url = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+rquickjs = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os = "android", target_env = "ohos"))'.dependencies]
+rquickjs = { workspace = true, optional = true, features = ["bindgen"] }
+
+[dev-dependencies]
+concord-test-support = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
+tempfile = { workspace = true }
+rcgen = { workspace = true }
+
+[lints]
+workspace = true

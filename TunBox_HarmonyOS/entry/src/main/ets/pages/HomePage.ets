@@ -48,10 +48,11 @@ export struct HomePage {
 
   @State isConnected: boolean = false;
   @State isConnecting: boolean = false;
+  /** 回到前台时先核验扩展和本地控制接口。 */
+  @State connectionVerificationPending: boolean = false;
+  @State recovering: boolean = false;
   /** 真实启动事务仍在准备或建连；不作为代理已就绪的依据。 */
   @State pendingStart: boolean = false;
-  /** 用户要求点击即显示已连接；只传给首页按钮，网络/守护/卡片仍消费真实连接态。 */
-  @State optimisticConnected: boolean = false;
   @State pendingStop: boolean = false;
   /** 页面准备阶段也必须可取消，避免订阅/节点查询晚到后重新启动。 */
   private startRequestSeq: number = 0;
@@ -61,7 +62,7 @@ export struct HomePage {
    */
   @State nodesLoading: boolean = false;
   /** 用户已在加载中点了启动：节点就绪后自动补一次连接（再点一次取消） */
-  private pendingConnectAfterNodes: boolean = false;
+  @State pendingConnectAfterNodes: boolean = false;
   private nodeWatchTimer: number = -1;
   @State errorMessage: string = '';
   /**
@@ -125,6 +126,7 @@ export struct HomePage {
   private readonly onConnEvent: ConnListener = (e: ConnEvent): void => {
     if (!this.pageMounted) { return; }
     if (e.kind === ConnEventKind.TRAFFIC) {
+      if (!this.isConnected) { return; }
       AppStorage.setOrCreate('mini_conn_up', e.upSpeed);
       AppStorage.setOrCreate('mini_conn_down', e.downSpeed);
       this.upSpeed = e.upSpeed;
@@ -142,7 +144,7 @@ export struct HomePage {
       return;
     }
     // STATE：对齐整屏状态（含守护注册、miniBar、按钮态、会话起始时间）
-    this.sessionStartedAt = e.startedAt > 0 ? e.startedAt : (this.orchestrator.startedAt > 0 ? this.orchestrator.startedAt : 0);
+    this.sessionStartedAt = e.state === ConnState.CONNECTED ? e.startedAt : 0;
     this.uptimeText = this.sessionStartedAt > 0 ? this.formatUptime(this.sessionStartedAt) : '';
     this.applyOrchestratorState();
   };
@@ -198,7 +200,8 @@ export struct HomePage {
     if (this.pendingConnectAfterNodes) {
       this.pendingConnectAfterNodes = false;
       this.startRequestSeq++;
-      this.optimisticConnected = false;
+      UiGuardian.releaseIfOwned(getContext(this) as Context).catch((): void => {});
+      AppStorage.setOrCreate('tb_ui_home_connect_pending', false);
       this.syncMiniConnectionState();
     }
     this.stopPublicIpRecover();
@@ -228,32 +231,43 @@ export struct HomePage {
   private applyOrchestratorState(): void {
     // 卡片/快捷方式在页面准备期间发来停止，也必须作废尚未调用 connect 的启动。
     if (this.orchestrator.state === ConnState.DISCONNECTING
-      && (this.optimisticConnected || this.pendingConnectAfterNodes || this.pendingStart)) {
+      && (this.pendingConnectAfterNodes || this.pendingStart)) {
       this.startRequestSeq++;
-      this.optimisticConnected = false;
       this.pendingConnectAfterNodes = false;
       this.pendingStart = false;
+      AppStorage.setOrCreate('tb_ui_home_connect_pending', false);
       this.stopNodeReadinessWatch();
       this.syncMiniConnectionState();
     }
     const wasConnected: boolean = this.isConnected;
-    this.isConnected = this.orchestrator.state === ConnState.CONNECTED;
+    const wasVerifying = this.connectionVerificationPending;
+    const wasRecovering = this.recovering;
+    this.connectionVerificationPending = this.orchestrator.isConnectionVerificationPending();
+    this.recovering = this.orchestrator.state === ConnState.RECOVERING;
+    this.isConnected = this.orchestrator.state === ConnState.CONNECTED && !this.connectionVerificationPending;
     // 连接状态翻转时作废在飞的 IP 查询（2026-10-19 稳定性）：
     // 出口从「本机宽带」变成「代理」或反过来，旧查询的结论对新状态无意义；
     // 若让它晚到并写 UI，就会出现「刚连上显示的还是直连 IP / 刚断开显示代理 IP」。
     // 代次递增后，旧回调的结果会被 refreshPublicIp 直接丢弃。
-    if (wasConnected !== this.isConnected) {
+    // 核验期间隐藏旧出口。原会话核验通过可直接复用，避免每次切回前台都访问公网。
+    const sameSession = wasVerifying && this.isConnected && this.sessionStartedAt > 0
+      && this.sessionStartedAt === this.orchestrator.startedAt;
+    if (wasConnected !== this.isConnected || (wasVerifying && !this.connectionVerificationPending)) {
       this.invalidatePublicIpQueries();
-      this.publicIp = '';
-      this.publicIpCountryCode = '';
-      this.publicIpLocation = '';
+      if (!this.connectionVerificationPending && !sameSession) {
+        this.publicIp = '';
+        this.publicIpCountryCode = '';
+        this.publicIpLocation = '';
+      }
       this.publicIpError = '';
       this.stopPublicIpRecover();
       if (!this.isConnected) {
         this.upSpeed = 0;
         this.downSpeed = 0;
+        AppStorage.setOrCreate('mini_conn_up', 0);
+        AppStorage.setOrCreate('mini_conn_down', 0);
         this.uptimeText = '';
-        this.sessionStartedAt = 0;
+        if (!this.connectionVerificationPending) { this.sessionStartedAt = 0; }
       }
     }
     // 自动重连（切订阅/切节点）落到 CONNECTED 后补查一次出口 IP：
@@ -277,12 +291,13 @@ export struct HomePage {
     // 真机取证：原实现一旦进入非 CONNECTED 就 release，导致 VPN 进程被
     // LowMemoryKill 回收后守护立即撤销，后台彻底失去驻留凭证、再也拉不回来
     // （必须用户手动重进 App）。用户意图仍为连接时必须保持守护。
-    if (this.isConnected && !UiGuardian.isRegistered()) {
-      UiGuardian.engage(getContext(this) as Context, async (): Promise<boolean> => {
-        const authority = await this.orchestrator.authorityState();
-        return (authority.connected || authority.recovering) && authority.desiredConnected;
-      }).catch((): void => {});
-    } else if (!this.isConnected && (UiGuardian.isRegistered() || UiGuardian.isWatching() || UiGuardian.hasTask())
+    if ((this.isConnected || this.recovering) && !this.pendingStop
+      && (!UiGuardian.isRegistered() || (!wasConnected && !wasRecovering))) {
+      const orchestrator = this.orchestrator;
+      UiGuardian.engage(getContext(this) as Context,
+        (): Promise<boolean> => orchestrator.shouldKeepSessionGuard()).catch((): void => {});
+    } else if (!this.isConnected && !this.connectionVerificationPending && !this.pendingStart && !this.pendingConnectAfterNodes
+      && (UiGuardian.isRegistered() || UiGuardian.isWatching() || UiGuardian.hasTask())
       && this.orchestrator.state !== ConnState.CONNECTING
       && this.orchestrator.state !== ConnState.DISCONNECTING
       && this.orchestrator.state !== ConnState.RECOVERING) {
@@ -290,16 +305,17 @@ export struct HomePage {
     }
     this.isConnecting = this.orchestrator.state === ConnState.CONNECTING
       || this.orchestrator.state === ConnState.DISCONNECTING
-      || this.orchestrator.state === ConnState.RECOVERING;
+      || this.orchestrator.state === ConnState.RECOVERING
+      || this.connectionVerificationPending;
     this.syncMiniConnectionState();
     this.errorMessage = this.orchestrator.lastError;
     this.refreshDisplayNode();
   }
 
   private syncMiniConnectionState(): void {
-    const optimistic: boolean = this.optimisticConnected;
-    AppStorage.setOrCreate('mini_conn_connected', this.isConnected || optimistic);
-    AppStorage.setOrCreate('mini_conn_connecting', this.pendingStop || (this.isConnecting && !optimistic));
+    AppStorage.setOrCreate('mini_conn_connected', this.isConnected && !this.pendingStop);
+    AppStorage.setOrCreate('mini_conn_connecting', this.pendingStop || this.isConnecting
+      || (!this.isConnected && (this.pendingStart || this.pendingConnectAfterNodes)));
     AppStorage.setOrCreate('mini_conn_node', this.orchestrator.currentNodeName());
   }
 
@@ -553,7 +569,8 @@ export struct HomePage {
         if (this.pendingConnectAfterNodes) {
           this.pendingConnectAfterNodes = false;
           this.startRequestSeq++;
-          this.optimisticConnected = false;
+          UiGuardian.releaseIfOwned(getContext(this) as Context).catch((): void => {});
+          AppStorage.setOrCreate('tb_ui_home_connect_pending', false);
           this.syncMiniConnectionState();
           promptAction.showToast({ message: '节点加载超时，请到主页「订阅」里刷新后再连接' });
         }
@@ -588,8 +605,9 @@ export struct HomePage {
       return;
     }
     const request: number = ++this.startRequestSeq;
-    // 第一个 await 之前完成整颗按钮的连接态反馈；出口 IP 留空直到真实代理就绪。
-    this.optimisticConnected = true;
+    // 点击立即显示正在连接，内核就绪后再显示已连接。
+    this.pendingStart = true;
+    AppStorage.setOrCreate('tb_ui_home_connect_pending', true);
     this.syncMiniConnectionState();
     this.errorMessage = '';
     this.invalidatePublicIpQueries();
@@ -598,10 +616,19 @@ export struct HomePage {
     this.publicIpLocation = '';
     this.publicIpError = '';
     this.stopPublicIpRecover();
-    AppLogger.info(TAG, `start feedback: connected request=${request}`);
+    AppLogger.info(TAG, `start feedback: connecting request=${request}`);
+    const guardianContext = getContext(this) as Context;
+    const orchestrator = this.orchestrator;
+    UiGuardian.engage(guardianContext, async (): Promise<boolean> => {
+      if (request !== this.startRequestSeq || this.pendingStop) { return false; }
+      return this.pendingConnectAfterNodes || this.pendingStart || await orchestrator.shouldKeepSessionGuard();
+    }).catch((e: Object): void => {
+      AppLogger.warn(TAG, `early background task registration failed: ${AppLogger.errText(e)}`);
+    });
     // 冷启动快捷启动：节点未就绪时排队，就绪后由看门狗补连（不报节点未生效）。
     if (this.nodesLoading) {
       this.pendingConnectAfterNodes = true;
+      this.pendingStart = false;
       this.startNodeReadinessWatch();
       if (this.nodesLoading) { return; }
       this.pendingConnectAfterNodes = false;
@@ -630,10 +657,13 @@ export struct HomePage {
       if (request !== this.startRequestSeq) { return; }
       const ok = await this.orchestrator.connect(node, this.subs);
       if (request !== this.startRequestSeq) { return; }
-      await FormStateSync.publish(context,
-        ok ? FormStateSync.connected(node.name) : FormStateSync.failed(node.name));
+      const recovering = this.orchestrator.state === ConnState.RECOVERING
+        || this.orchestrator.isConnectionVerificationPending();
+      await FormStateSync.publish(context, recovering ? FormStateSync.recovering(node.name)
+        : (ok && this.isConnected ? FormStateSync.connected(node.name) : FormStateSync.failed(node.name)));
       if (request !== this.startRequestSeq) { return; }
-      if (ok) {
+      if (recovering) { return; }
+      if (ok && this.isConnected) {
         this.invalidatePublicIpQueries();
         this.refreshPublicIp('after-connect', true);
       } else if (this.orchestrator.lastError.length > 0) {
@@ -647,7 +677,10 @@ export struct HomePage {
     } finally {
       if (request === this.startRequestSeq) {
         this.pendingStart = false;
-        this.optimisticConnected = false;
+        if (this.orchestrator.state === ConnState.DISCONNECTED || this.orchestrator.state === ConnState.ERROR) {
+          UiGuardian.releaseIfOwned(getContext(this) as Context).catch((): void => {});
+        }
+        AppStorage.setOrCreate('tb_ui_home_connect_pending', false);
         this.syncMiniConnectionState();
       }
     }
@@ -712,7 +745,8 @@ export struct HomePage {
       this.publicIpLocation = '';
     }
     const state = this.orchestrator.state;
-    if (state !== ConnState.CONNECTED && state !== ConnState.DISCONNECTED && state !== ConnState.ERROR) {
+    if (this.orchestrator.isConnectionVerificationPending()
+      || (state !== ConnState.CONNECTED && state !== ConnState.DISCONNECTED && state !== ConnState.ERROR)) {
       this.publicIpRefreshing = false;
       this.publicIpError = '';
       return; // 拆建/恢复中不查询本机直连出口，CONNECTED 事件负责补查。
@@ -728,7 +762,14 @@ export struct HomePage {
         && (state !== ConnState.CONNECTED || this.orchestrator.confirmedExitIpv6Node() === node);
       const info: PublicIpInfo = await PublicIpService.query(trigger, state === ConnState.CONNECTED, current,
         node.length > 0 ? { key: `${config}:${revision}:${node}`,
-          query: (): Promise<string> => this.orchestrator.api.queryExitIpv6(node) } : undefined);
+          query: (): Promise<string> => this.orchestrator.api.queryExitIpv6(node) } : undefined,
+        (address: string): void => {
+          if (address !== this.publicIp) {
+            this.publicIp = address;
+            this.publicIpCountryCode = '';
+            this.publicIpLocation = '';
+          }
+        });
       if (!current()) { return; }
       if (seq !== this.ipQuerySeq) {
         // 已有更新的一次查询在跑：本结果作废，绝不覆盖（这就是旧版的核心 bug）
@@ -785,7 +826,7 @@ export struct HomePage {
     // 显式用户操作（电源按钮/卡片 toggle）：清除长时任务抑制态
     UiGuardian.clearExternalCancelSuppression();
     if (this.pendingStop || this.orchestrator.state === ConnState.DISCONNECTING) { return; }
-    if (this.isConnected || this.isConnecting || this.pendingStart || this.optimisticConnected
+    if (this.isConnected || this.isConnecting || this.pendingStart
       || this.pendingConnectAfterNodes || this.orchestrator.isRestarting()) {
       await this.stopConnectionFromUser();
       return;
@@ -797,7 +838,7 @@ export struct HomePage {
     const request: number = ++this.startRequestSeq;
     this.pendingConnectAfterNodes = false;
     this.pendingStart = false;
-    this.optimisticConnected = false;
+    AppStorage.setOrCreate('tb_ui_home_connect_pending', false);
     this.pendingStop = true;
     this.syncMiniConnectionState();
     this.stopNodeReadinessWatch();
@@ -1157,7 +1198,7 @@ export struct HomePage {
   MapAndPower() {
     Stack({ alignContent: Alignment.End }) {
       HeroWorldBackdrop({
-        isConnected: this.isConnected || this.optimisticConnected,
+        isConnected: this.isConnected,
         nodeName: this.currentNodeName,
         exitCountryCode: this.isConnected ? this.publicIpCountryCode : '',
         orbDiameter: this.compactOrbDiameter()
@@ -1165,8 +1206,11 @@ export struct HomePage {
         .width('100%').height('100%')
 
       CelestialPowerOrb({
-        isConnected: this.isConnected || this.optimisticConnected,
-        isConnecting: this.pendingStop || (this.isConnecting && !this.optimisticConnected),
+        isConnected: this.isConnected,
+        isConnecting: this.pendingStop || this.isConnecting || (!this.isConnected && (this.pendingStart || this.pendingConnectAfterNodes)),
+        verifying: this.connectionVerificationPending,
+        recovering: this.recovering,
+        stopping: this.pendingStop,
         compact: true,
         targetDiameter: this.compactOrbDiameter(),
         subText: this.isConnected ? this.uptimeText : '',

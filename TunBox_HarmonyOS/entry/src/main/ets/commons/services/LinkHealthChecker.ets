@@ -59,7 +59,6 @@ export class CheckIds {
  */
 export class RepairActions {
   static readonly REFRESH_SUBSCRIPTION: string = 'refresh-subscription';
-  static readonly RESELECT_NODE: string = 'reselect-node';
   static readonly GRANT_VPN_PERMISSION: string = 'grant-vpn-permission';
   static readonly REBUILD_TUN: string = 'rebuild-tun';
   static readonly RESTART_CORE: string = 'restart-core';
@@ -84,7 +83,8 @@ export function repairForCheck(checkId: string): string {
     case CheckIds.SUBSCRIPTION:
       return RepairActions.REFRESH_SUBSCRIPTION;
     case CheckIds.NODE:
-      return RepairActions.RESELECT_NODE;
+      // Concord owns Smart retries. Never change the user’s subscription or manual choice.
+      return '';
     case CheckIds.VPN_AUTH:
       return RepairActions.GRANT_VPN_PERMISSION;
     case CheckIds.TUN:

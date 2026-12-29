@@ -25,8 +25,6 @@ import { BusinessError, commonEventManager } from '@kit.BasicServicesKit';
 // FlClash 同构：订阅原文 = profile 文件（App 侧不再把节点当作权威来源）
 import { ProfileRepository } from '../tunbox/ProfileRepository';
 import lazy { coreBridge } from '../../core/CoreBridge';
-// convertProxies（mihomo convert.ConvertsV2Ray 的 ArkTS 移植）：base64 / URI 列表订阅
-import { SubConverter } from '../tunbox/SubConverter';
 import { CoreCatalogService } from '../tunbox/CoreCatalogService';
 import { CoreNodeBridge } from '../tunbox/CoreNodeBridge';
 import { CoreNode } from '../tunbox/CoreCatalog';
@@ -64,7 +62,7 @@ import { AppLogger } from '../utils/AppLogger';
 import {
   ConcurrentRefresh, RefreshBatchProgress, RefreshBatchSummary, RefreshItemOutcome, RefreshPrepOutcome
 } from './ConcurrentRefresh';
-import { BodyDispatch, BodyDispatchResult, BodyKind } from '../subscription/BodyDispatch';
+import { BodyDispatch, BodyKind } from '../subscription/BodyDispatch';
 import { YamlNodeAdapter } from '../subscription/YamlNodeAdapter';
 // 2026-10-20（B6 旧解析器退场）：直链导入/凭据回退走**规范解析层**，不再走 ProxyNode.fromUri
 import { parse as parseUriNode, ParseError, ParsedNode } from '../subscription/UriNodeParser';
@@ -487,8 +485,7 @@ export class SubscriptionService {
     // FlClash 同构：订阅原文落盘目录（filesDir/profiles/<id>.yaml）+ 当前 profile
     await ProfileRepository.init(context, reread);
     ProfileRepository.attachPreparer((text: string): Promise<string> => coreBridge.prepareProfile(text));
-    // convertProxies 已在原生 validateProfile 内完成（bridge/profile.go ConvertsV2Ray
-    // 回退，FlClash controller.validateProfile 同构）：App 侧不再注入转换器（§5.3）。
+    // 普通订阅交给 Concord，旧 localsub 伪链接单独保留。
     // 本地转换订阅（设置页「订阅转换」产出的伪链接由它渲染）：必须在任何 fetch 之前就绪，
     // 否则首次刷新会读到空仓 → 被当成「一条不存在」的订阅
     await LocalSubConverter.init(context, reread);
@@ -2430,15 +2427,14 @@ export class SubscriptionService {
       // 该订阅的不可用台账先清空（重新导入 ⇒ 台账反映最新一次结果）
       UnusableLedger.clearFor(sub.id);
       // 先解码再判是不是 YAML 文档（base64 包裹的 Clash YAML 不能掉进链接分支）
-      // validateAndStore 已由 native 展开整份 YAML 的锚点；UI 表也必须读同一份，
-      // 不能再次解析带 << 的原文，否则组成员/节点/provider 继承字段会丢失。
+      // 读校验后实际落盘的订阅；链接或 age 输入与落盘文本不同。
       const dispatch = BodyDispatch.classify(ProfileRepository.read(sub.id));
       const structuredYaml = dispatch.kind === BodyKind.YAML;
       const preferredRevision = preferred.oldName.length > 0 ? ProfileRepository.revisionOf(id) : '';
       const projection = new PreferredRefreshProjection();
       if (structuredYaml) {
         // FlClash 同构（§5.5）：YamlMerger.merge 已从主路径移除 —— 去重/改名/
-        // 协议判定不再影响节点。节点 = 落盘后 Go 出站投影的影子节点。
+        // 协议判定不再影响节点。节点 = 落盘后 Concord 出站投影的影子节点。
         parsed = await SubscriptionService.projectShadowNodes(sub.id, projection);
         parsedGroups = SubscriptionParser.parseProxyGroups(dispatch.body, sub.id);
         if (allowAutoName && SubscriptionService.isDefaultName(sub.name, sub.url)) {
@@ -2658,8 +2654,9 @@ export class SubscriptionService {
       diagnostics.configMissingCredentialCount = this.credentialMissingCount;
       return SubscriptionRefreshResult.ok(localCount, diagnostics);
     }
-    // 旧格式（JSON / CONF / 链接列表）的文件导入：保留现有节点，不再尝试重解析
-    if (!SubscriptionService.isClashBody(body)) {
+    // 旧格式文件走原有非 Clash 提示，当前 YAML 只分派一次。
+    const source = BodyDispatch.classify(body);
+    if (source.kind !== BodyKind.YAML) {
       // 对齐三家：直接拒，不写任何冻结标记
       const rejected = SubscriptionRefreshResult.fail(SubscriptionRefreshStatus.PARSE_ERROR,
         `不是 Clash 配置：${sub.name}`);
@@ -2673,7 +2670,8 @@ export class SubscriptionService {
       // 该订阅的不可用台账先清空（重新导入 ⇒ 台账反映最新一次结果）
       UnusableLedger.clearFor(id);
       // 先解码再判是不是 YAML 文档（base64 包裹的 Clash YAML 不能掉进链接分支）
-      const dispatch = BodyDispatch.classify(await ProfileRepository.prepare(BodyDispatch.classify(body).body));
+      const prepared = await ProfileRepository.prepare(source.body);
+      const dispatch = prepared === source.body ? source : BodyDispatch.classify(prepared);
       const structuredYaml = dispatch.kind === BodyKind.YAML;
       const beforePreferred = await this.readPreferredProfile(id, preferred.revision, preferred.digest);
       const preferredRevision = preferred.oldName.length > 0 ? ProfileRepository.revisionOf(id) : '';

@@ -1,4 +1,4 @@
-﻿cmake_minimum_required(VERSION 3.13)
+cmake_minimum_required(VERSION 3.13)
 project(tunbox_core_napi C CXX)
 
 set(NATIVERENDER_ROOT_PATH ${CMAKE_CURRENT_SOURCE_DIR})
@@ -40,7 +40,7 @@ if(RESOLVED_RUSTC STREQUAL "")
     endif()
 endif()
 
-# Rust and BoringSSL/lwIP use the same SDK compilers and sysroot as the HAP.
+# Rust and Concord’s C dependencies use the same SDK compilers and sysroot as the HAP.
 string(REPLACE "-" "_" RUST_ENV_TARGET "${RUST_TARGET}")
 string(TOUPPER "${RUST_ENV_TARGET}" RUST_ENV_TARGET_UPPER)
 get_filename_component(OHOS_LLVM_BIN "${CMAKE_C_COMPILER}" DIRECTORY)
@@ -90,15 +90,16 @@ add_custom_target(tunbox_rust_build ALL
         "RUSTC=${RESOLVED_RUSTC}"
         "CARGO_TARGET_DIR=${RUST_TARGET_DIR}"
         "CARGO_TARGET_${RUST_ENV_TARGET_UPPER}_LINKER=${CMAKE_C_COMPILER}"
-        # rustc does not forward --target to the gcc-flavor linker driver, so
-        # the cdylib link (meow-lwip) would fall back to the host mingw target
-        # and fail to exec "ld". Forward the OHOS target explicitly.
+        # Keep any Rust-side linking on the same OHOS target as the HAP.
         "CARGO_TARGET_${RUST_ENV_TARGET_UPPER}_RUSTFLAGS=-Clink-arg=--target=${RUST_TARGET}"
         "CC_${RUST_ENV_TARGET}=${CMAKE_C_COMPILER}"
         "CXX_${RUST_ENV_TARGET}=${CMAKE_CXX_COMPILER}"
         "AR_${RUST_ENV_TARGET}=${CMAKE_AR}"
         "CMAKE=${CMAKE_COMMAND}"
         "CMAKE_GENERATOR=Ninja"
+        "CC_SHELL_ESCAPED_FLAGS=1"
+        "CFLAGS_${RUST_ENV_TARGET}=--target=${RUST_TARGET} --sysroot='${CMAKE_SYSROOT}' -DNDEBUG"
+        "CXXFLAGS_${RUST_ENV_TARGET}=--target=${RUST_TARGET} --sysroot='${CMAKE_SYSROOT}' -DNDEBUG"
         # The nested cmake run only inherits environment variables, so the
         # HMS wrapper toolchain (which expects OHOS_SDK_NATIVE as a cache
         # variable) cannot resolve its include. Use the self-contained OHOS
@@ -111,7 +112,8 @@ add_custom_target(tunbox_rust_build ALL
         "TEMP=${RUST_TARGET_DIR}/tmp"
         "TMPDIR=${RUST_TARGET_DIR}/tmp"
         "OHOS_SDK_NATIVE=${OHOS_NATIVE_ROOT}"
-        "BORING_BSSL_RUST_CPPLIB_${RUST_ENV_TARGET}=c++"
+        "BORING_BSSL_RUST_CPPLIB_${RUST_ENV_TARGET}=c++_static"
+        "AWS_LC_SYS_NO_JITTER_ENTROPY=1"
         "LIBCLANG_PATH=${OHOS_LIBCLANG_PATH}"
         # bindgen drives libclang, whose resource dir is derived from the
         # invoking process rather than the SDK. Pass the OHOS target, sysroot
@@ -121,7 +123,7 @@ add_custom_target(tunbox_rust_build ALL
         "${CARGO_BIN}" build --locked --lib --release --target "${RUST_TARGET}" --manifest-path "${RUST_MANIFEST}"
     BYPRODUCTS "${RUST_STATICLIB}"
     WORKING_DIRECTORY "${RUST_CRATE_DIR}"
-    COMMENT "Building TunBox Meow/Paws for ${RUST_TARGET}"
+    COMMENT "Building TunBox Concord for ${RUST_TARGET}"
     VERBATIM
 )
 
@@ -134,7 +136,7 @@ add_dependencies(tunbox_core_rust tunbox_rust_build)
 add_library(tunbox_core_napi SHARED napi_module_register.c)
 add_dependencies(tunbox_core_napi tunbox_rust_build)
 
-# Pure Rust N-API module: Meow/Paws + native profile/age/subscription helpers (no libgojni.so).
+# Pure Rust N-API module: Concord + native profile/age/subscription helpers (no libgojni.so).
 set_property(TARGET tunbox_core_napi PROPERTY LINKER_LANGUAGE CXX)
 
 find_library(hilog-lib hilog_ndk.z)
@@ -149,5 +151,6 @@ target_link_libraries(tunbox_core_napi PUBLIC
     ${hilog-lib}
     ${libnapi-lib}
     libnet_connection.so
+    c++abi
     dl
     m)

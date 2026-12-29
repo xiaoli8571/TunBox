@@ -2,7 +2,9 @@
 //!
 //! Compiled only on `target_env = "ohos"` and registered via `napi_module_register.c`.
 
+#![allow(unsafe_code, reason = "HarmonyOS native ABI boundary")]
 #![cfg(target_env = "ohos")]
+#![allow(unsafe_op_in_unsafe_fn, reason = "legacy N-API helpers carry the callback safety contract")]
 
 use crate::backup_crypto;
 use crate::body_dispatch;
@@ -13,7 +15,6 @@ use crate::core_bridge::{
 };
 use crate::http_body_codec;
 use crate::napi_sys::*;
-use crate::smart_selector::{self, NodeCandidate, SelectorOptions};
 use crate::sub_converter;
 use crate::uri_node_parser;
 use crate::yaml_merger::{self, MergedProxy, YamlError};
@@ -82,15 +83,6 @@ unsafe fn read_utf8_string_strict(
 unsafe fn read_i32(env: napi_env, val: napi_value) -> Option<i32> {
     let mut out = 0i32;
     if napi_get_value_int32(env, val, &mut out) == NAPI_OK {
-        Some(out)
-    } else {
-        None
-    }
-}
-
-unsafe fn read_f64(env: napi_env, val: napi_value) -> Option<f64> {
-    let mut out = 0.0f64;
-    if napi_get_value_double(env, val, &mut out) == NAPI_OK {
         Some(out)
     } else {
         None
@@ -176,12 +168,6 @@ unsafe fn make_i32(env: napi_env, v: i32) -> napi_value {
 unsafe fn make_i64(env: napi_env, v: i64) -> napi_value {
     let mut out = ptr::null_mut();
     napi_create_int64(env, v, &mut out);
-    out
-}
-
-unsafe fn make_f64(env: napi_env, v: f64) -> napi_value {
-    let mut out = ptr::null_mut();
-    napi_create_double(env, v, &mut out);
     out
 }
 
@@ -426,7 +412,13 @@ unsafe fn profile_symbol_call(
             None => return throw_error(env, "Expected a runtime validation flag"),
         }
     } else { false };
-    let text = if argc == 1 || (argc == 2 && symbol == "TunBoxPrepareProfile") {
+    let overrides = if argc == 2 && symbol == "TunBoxGetProfileBase" {
+        let Some(value) = read_utf8_string(env, argv[1], core_bridge::MAX_PROFILE_BYTES) else {
+            return throw_error(env, "Invalid profile override");
+        };
+        Some(value)
+    } else { None };
+    let text = if argc == 1 || overrides.is_some() || (argc == 2 && symbol == "TunBoxPrepareProfile") {
         read_utf8_string_strict(env, argv[0], max_len)
     } else {
         None
@@ -440,6 +432,8 @@ unsafe fn profile_symbol_call(
         move || {
             if symbol == "TunBoxPrepareProfile" {
                 core_ohos::execute_prepare_profile(&text, runtime_document)
+            } else if let Some(yaml) = overrides {
+                crate::profile_compat::get_profile_with_overrides(&text, &yaml)
             } else {
                 core_ohos::execute_profile_symbol(symbol, &text)
             }
@@ -634,14 +628,6 @@ unsafe fn first_string(env: napi_env, info: napi_callback_info) -> String {
     arg_string(env, argc, &argv, 0)
 }
 
-unsafe fn arg_number(env: napi_env, argc: usize, argv: &[napi_value], idx: usize) -> f64 {
-    if argc > idx {
-        read_f64(env, argv[idx]).unwrap_or(0.0)
-    } else {
-        0.0
-    }
-}
-
 unsafe extern "C" fn napi_backup_encrypt(env: napi_env, info: napi_callback_info) -> napi_value {
     let (argc, argv) = get_args::<2>(env, info);
     let plain = arg_string(env, argc, &argv, 0);
@@ -768,10 +754,10 @@ unsafe extern "C" fn napi_body_dispatch_classify(
     env: napi_env,
     info: napi_callback_info,
 ) -> napi_value {
-    let body = first_string(env, info);
-    let res = body_dispatch::classify(&body);
-    let json = serde_json::to_string(&res).unwrap_or_default();
-    make_string(env, &json)
+    let (argc, argv) = get_args::<2>(env, info);
+    let body = arg_string(env, argc, &argv, 0);
+    let changes_only = argc >= 2 && read_bool(env, argv[1]) == Some(true);
+    make_string(env, &body_dispatch::classify_json(&body, changes_only))
 }
 
 unsafe extern "C" fn napi_uri_parse(env: napi_env, info: napi_callback_info) -> napi_value {
@@ -834,98 +820,6 @@ unsafe extern "C" fn napi_uri_split_port_hopping(
     let input = arg_string_limited(env, argc, &argv, 0, 4096);
     let (a, b) = uri_node_parser::split_port_hopping(&input);
     let json = serde_json::to_string(&[a, b]).unwrap_or_else(|_| "[\"\",\"\"]".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_smart_score_of(env: napi_env, info: napi_callback_info) -> napi_value {
-    let (argc, argv) = get_args::<3>(env, info);
-    let cand_json = arg_string_limited(env, argc, &argv, 0, 65536);
-    let now_ms = arg_number(env, argc, &argv, 1);
-    let opts_json = arg_string_limited(env, argc, &argv, 2, 65536);
-    let cand: NodeCandidate = serde_json::from_str(&cand_json).unwrap_or_default();
-    let opts: Option<SelectorOptions> = serde_json::from_str(&opts_json).ok();
-    make_f64(env, smart_selector::score_of(&cand, now_ms, opts.as_ref()))
-}
-
-unsafe extern "C" fn napi_smart_rank_nodes(env: napi_env, info: napi_callback_info) -> napi_value {
-    let (argc, argv) = get_args::<3>(env, info);
-    let list_json = arg_string(env, argc, &argv, 0);
-    let now_ms = arg_number(env, argc, &argv, 1);
-    let opts_json = arg_string_limited(env, argc, &argv, 2, 65536);
-    let list: Vec<NodeCandidate> = serde_json::from_str(&list_json).unwrap_or_default();
-    let opts: Option<SelectorOptions> = serde_json::from_str(&opts_json).ok();
-    let ranked = smart_selector::rank_nodes(&list, now_ms, opts.as_ref());
-    let json = serde_json::to_string(&ranked).unwrap_or_else(|_| "[]".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_smart_next_best_node(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<4>(env, info);
-    let cur_json = arg_string_limited(env, argc, &argv, 0, 65536);
-    let list_json = arg_string(env, argc, &argv, 1);
-    let now_ms = arg_number(env, argc, &argv, 2);
-    let opts_json = arg_string_limited(env, argc, &argv, 3, 65536);
-    let cur: Option<NodeCandidate> = if cur_json.is_empty() || cur_json == "null" {
-        None
-    } else {
-        serde_json::from_str(&cur_json).ok()
-    };
-    let list: Vec<NodeCandidate> = serde_json::from_str(&list_json).unwrap_or_default();
-    let opts: Option<SelectorOptions> = serde_json::from_str(&opts_json).ok();
-    let next = smart_selector::next_best_node(cur.as_ref(), &list, now_ms, opts.as_ref());
-    let json = serde_json::to_string(&next).unwrap_or_else(|_| "null".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_smart_failover_allowed(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<4>(env, info);
-    let cur_json = arg_string_limited(env, argc, &argv, 0, 65536);
-    let consec = arg_number(env, argc, &argv, 1);
-    let now_ms = arg_number(env, argc, &argv, 2);
-    let opts_json = arg_string_limited(env, argc, &argv, 3, 65536);
-    let cur: Option<NodeCandidate> = if cur_json.is_empty() || cur_json == "null" {
-        None
-    } else {
-        serde_json::from_str(&cur_json).ok()
-    };
-    let opts: Option<SelectorOptions> = serde_json::from_str(&opts_json).ok();
-    make_bool(
-        env,
-        smart_selector::failover_allowed(cur.as_ref(), consec, now_ms, opts.as_ref()),
-    )
-}
-
-unsafe extern "C" fn napi_smart_mark_success(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<2>(env, info);
-    let cand_json = arg_string_limited(env, argc, &argv, 0, 65536);
-    let now_ms = arg_number(env, argc, &argv, 1);
-    let cand: NodeCandidate = serde_json::from_str(&cand_json).unwrap_or_default();
-    let res = smart_selector::mark_success(&cand, now_ms);
-    let json = serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_string());
-    make_string(env, &json)
-}
-
-unsafe extern "C" fn napi_smart_mark_failure(
-    env: napi_env,
-    info: napi_callback_info,
-) -> napi_value {
-    let (argc, argv) = get_args::<3>(env, info);
-    let cand_json = arg_string_limited(env, argc, &argv, 0, 65536);
-    let now_ms = arg_number(env, argc, &argv, 1);
-    let opts_json = arg_string_limited(env, argc, &argv, 2, 65536);
-    let cand: NodeCandidate = serde_json::from_str(&cand_json).unwrap_or_default();
-    let opts: Option<SelectorOptions> = serde_json::from_str(&opts_json).ok();
-    let res = smart_selector::mark_failure(&cand, now_ms, opts.as_ref());
-    let json = serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_string());
     make_string(env, &json)
 }
 
@@ -1320,7 +1214,7 @@ fn prop(name: &'static [u8], method: unsafe extern "C" fn(napi_env, napi_callbac
 ///
 /// # Safety
 /// `env` and `exports` must be valid N-API handles supplied by the ArkTS runtime.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn tunbox_rust_napi_init(env: napi_env, exports: napi_value) -> napi_value {
     configure_low_memory_allocator();
     let desc = [
@@ -1357,12 +1251,6 @@ pub unsafe extern "C" fn tunbox_rust_napi_init(env: napi_env, exports: napi_valu
         prop(b"uriIsBase64Text\0", napi_uri_is_base64_text),
         prop(b"uriPercentDecode\0", napi_uri_percent_decode),
         prop(b"uriSplitPortHopping\0", napi_uri_split_port_hopping),
-        prop(b"smartScoreOf\0", napi_smart_score_of),
-        prop(b"smartRankNodes\0", napi_smart_rank_nodes),
-        prop(b"smartNextBestNode\0", napi_smart_next_best_node),
-        prop(b"smartFailoverAllowed\0", napi_smart_failover_allowed),
-        prop(b"smartMarkSuccess\0", napi_smart_mark_success),
-        prop(b"smartMarkFailure\0", napi_smart_mark_failure),
         // Phase 3: YamlMerger / SubConverter / ClashConfigGenerator exports
         prop(b"yamlSequenceItemNames\0", napi_yaml_sequence_item_names),
         prop(b"yamlExtractSection\0", napi_yaml_extract_section),

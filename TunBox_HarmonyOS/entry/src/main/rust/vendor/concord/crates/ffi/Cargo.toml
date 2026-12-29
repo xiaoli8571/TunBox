@@ -1,0 +1,38 @@
+[package]
+name = "concord-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "C ABI through which an in-process host reaches Concord"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+# Sessions on a Unix socket, for a host whose core runs in another process of its app.
+listen = ["dep:concord-inbound", "dep:concord-ipc", "dep:thiserror", "dep:tokio-util", "tokio/net"]
+
+[dependencies]
+concord-api = { workspace = true }
+concord-common = { workspace = true }
+concord-inbound = { workspace = true, optional = true }
+concord-ipc = { workspace = true, optional = true }
+concord-rpc = { workspace = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["sync", "rt"] }
+tokio-util = { workspace = true, optional = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+concord-ffi = { path = ".", features = ["listen"] }
+concord-engine = { workspace = true }
+concord-platform = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[lints]
+workspace = true

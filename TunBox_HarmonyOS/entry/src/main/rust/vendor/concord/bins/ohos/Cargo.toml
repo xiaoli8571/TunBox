@@ -1,0 +1,40 @@
+[package]
+name = "concord-ohos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Concord as a HarmonyOS library with a C ABI"
+repository.workspace = true
+
+[lib]
+# `concord-android` already puts a `libconcord` in the workspace's output directory. The
+# HarmonyOS build carries the soname `libconcord.so`, and a host packages it under that name.
+name = "concord_ohos"
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+concord-common = { workspace = true, features = ["io"] }
+concord-embed = { workspace = true }
+concord-engine = { workspace = true, features = ["script"] }
+concord-ffi = { workspace = true }
+concord-platform = { workspace = true }
+arc-swap = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tracing = { workspace = true, features = ["release_max_level_debug"] }
+# Never called here: it caps the `log` records that dependencies such as rustls compile in.
+log = { workspace = true, features = ["release_max_level_debug"] }
+
+# Cargo unifies the features of one build, so enabled for every target this would put the listener
+# into the other hosts' libraries in a workspace build.
+[target.'cfg(target_env = "ohos")'.dependencies]
+concord-ffi = { workspace = true, features = ["listen"] }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

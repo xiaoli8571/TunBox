@@ -459,20 +459,22 @@ function looksLikeShareLinkBody(body: string): boolean {
     return false;
   }
   const schemeRe = /^[a-z][a-z0-9+.-]*:\/\//i;
-  const lines: string[] = text.split(/\r?\n/).map((l: string): string => l.trim())
-    .filter((l: string): boolean => l.length > 0);
-  const schemeLines = lines.filter((l: string): boolean => schemeRe.test(l)).length;
-  if (lines.length > 0 && schemeLines === lines.length) {
-    return true;
+  // Ignore comment lines in a link list. Never extract individual URLs from a YAML document.
+  let foundLink = false;
+  for (const line of text.split(/\r?\n/)) {
+    const value = line.trim();
+    if (value.length === 0 || value.startsWith('#')) { continue; }
+    if (!schemeRe.test(value)) {
+      // Concord accepts both Base64 alphabets with or without final padding.
+      return /^[A-Za-z0-9+/_=\s-]+$/.test(text) && text.replace(/\s+/g, '').length >= 32;
+    }
+    foundLink = true;
   }
-  // 整体 base64（decode 后必然出现 scheme 链接）交给 BodyDispatch/SubConverter 判定
-  if (!/[：:{}]/.test(text) && /^[A-Za-z0-9+/=\s]+$/.test(text) && text.replace(/\s+/g, '').length >= 32) {
-    return true;
-  }
-  return false;
+  return foundLink;
 }
 
-function withExportSkeleton(profileYaml: string): string {  if (profileYaml.includes('proxy-groups:')
+function withExportSkeleton(profileYaml: string): string {
+  if (profileYaml.includes('proxy-groups:')
     || profileYaml.includes('proxy-providers:')
     || profileYaml.includes('rules')) {
     return profileYaml;

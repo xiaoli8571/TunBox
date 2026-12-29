@@ -3,7 +3,7 @@
  * 实现: entry/src/main/rust/ (libtunbox_core_napi.so)
  */
 
-// ── Meow 会话生命周期与订阅兼容接口 ───────────────────────────────────────
+// ── Concord 会话生命周期与订阅接口 ───────────────────────────────────────
 
 /** 异步启动 Core。返回 JSON {ok, diagnostic}；diagnostic 只含安全的启动失败明细。 */
 export const startCore: (configPath: string, tunFd: number) => Promise<string>;
@@ -11,7 +11,7 @@ export const stopCore: () => Promise<void>;
 /** Physical DNS refresh and optional stale-flow reset; never rebuilds the TUN. */
 export const updateNetwork: (dnsJson: string, resetFlows: boolean) => Promise<boolean>;
 export const prepareProfile: (text: string, runtimeDocument?: boolean) => Promise<string>;
-export const getProfileBase: (path: string) => Promise<string>;
+export const getProfileBase: (path: string, overrideYaml?: string) => Promise<string>;
 export const validateProfile: (text: string, ageSecretKey: string, profilePath: string) => Promise<string>;
 export const getProfileOutbounds: (path: string) => Promise<string>;
 export const decodeYaml: (text: string) => Promise<string>;
@@ -20,14 +20,14 @@ export const isCoreAlive: () => boolean;
 export const coreVersion: () => string;
 export const lastError: () => string;
 export const attachTunFd: (fd: number, mtu: number) => boolean;
-/** Bind Meow egress and bootstrap DNS to a physical network; a nonpositive ID retires it. */
+/** Bind Concord egress and bootstrap DNS to a physical network; a nonpositive ID retires it. */
 export const setPhysicalNetId: (netId: number, dnsJson: string) => boolean;
 /** Sample current process PSS+SwapPss (in KiB) on a native worker thread without spawning an ArkTS TaskPool EcmaVM. */
 export const sampleProcessPss: () => Promise<number>;
 /** Flush musl/jemalloc thread cache on the calling thread to return idle native pages to OS. */
 export const reclaimNativeMemory: () => boolean;
 
-// ── Phase 2: 加密备份 / 智能选路 / HTTP 压缩解码 / 订阅分派 / URI 解析 ───────
+// ── Phase 2: 加密备份 / HTTP 压缩解码 / 订阅分派 / URI 解析 ───────
 
 export const backupEncrypt: (plainJson: string, password: string) => string;
 export const backupEncryptAsync: (plainJson: string, password: string) => Promise<string>;
@@ -39,7 +39,7 @@ export const httpBodyLooksCompressed: (bytes: Uint8Array) => boolean;
 export const httpBodyDecompress: (bytes: Uint8Array) => Uint8Array;
 export const httpBodyDecompressAsync: (bytes: Uint8Array) => Promise<Uint8Array>;
 
-export const bodyDispatchClassify: (body: string) => string;
+export const bodyDispatchClassify: (body: string, changesOnly?: boolean) => string;
 
 export const uriParse: (uri: string, subscriptionId: string) => string;
 export const uriParseBatchAsync: (urisJson: string, subscriptionId: string) => Promise<string>;
@@ -48,12 +48,6 @@ export const uriIsBase64Text: (input: string) => boolean;
 export const uriPercentDecode: (input: string) => string;
 export const uriSplitPortHopping: (rawPortText: string) => string;
 
-export const smartScoreOf: (candidateJson: string, nowMs: number, optsJson: string) => number;
-export const smartRankNodes: (listJson: string, nowMs: number, optsJson: string) => string;
-export const smartNextBestNode: (curJson: string, listJson: string, nowMs: number, optsJson: string) => string;
-export const smartFailoverAllowed: (curJson: string, consecutiveFailures: number, nowMs: number, optsJson: string) => boolean;
-export const smartMarkSuccess: (candidateJson: string, nowMs: number) => string;
-export const smartMarkFailure: (candidateJson: string, nowMs: number, optsJson: string) => string;
 
 // ── Phase 3: YAML 合并 / 订阅转换 / Clash 配置生成 ──────────────────────────
 

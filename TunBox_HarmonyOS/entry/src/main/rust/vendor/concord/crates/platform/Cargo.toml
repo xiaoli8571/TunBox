@@ -1,0 +1,72 @@
+[package]
+name = "concord-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Operating-system integration for Concord behind a common interface"
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+jemalloc = ["dep:tikv-jemalloc-sys"]
+
+[dependencies]
+concord-common = { workspace = true, features = ["io"] }
+bytes = { workspace = true }
+http = { workspace = true }
+percent-encoding = { workspace = true }
+serde_json = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["fs", "net", "time", "rt", "sync", "io-util"] }
+async-trait = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+rustls-pki-types = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio = { workspace = true, features = ["process"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+tikv-jemalloc-sys = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os = "macos", all(target_os = "linux", not(target_env = "ohos")), target_os = "windows"))'.dependencies]
+rustls-native-certs = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+] }
+
+[dev-dependencies]
+concord-test-support = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["full", "test-util"] }
+tokio-util = { workspace = true }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dev-dependencies]
+mio = { workspace = true }
+
+[lints]
+workspace = true

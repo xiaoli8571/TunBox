@@ -553,7 +553,6 @@ export class ClashConfigGenerator {
     lines.push('tun:');
     // headless 测速模式: tun.enable=false, 内核只开 mixed/API 端口, 不建隧道不碰 VPN 权限
     lines.push('  enable: ' + (tunEnabled ? 'true' : 'false'));
-    lines.push('  stack: mips');  // mihomo v1.19.33 自研用户态栈(mipstack 已编入 libgojni.so), fd 注入路径与 gvisor 同构
     // DNS 恒接入 TUN。覆写开关只决定 DNS 配置来源；订阅禁用/缺失时回退默认块。
     lines.push('  dns-hijack:');
     lines.push('    - any:53');
@@ -563,25 +562,7 @@ export class ClashConfigGenerator {
     // 故不启用；Kill Switch 由 Extension 的默认路由（IPv4 0.0.0.0/0 + 可选 IPv6 ::/0）
     // 与内核存活监控保证。
     lines.push(`  mtu: ${BASE_MTU}`);   // Same value as platform TUN; no bearer-dependent rewrite.
-    // ── mips 栈 TCP 拥塞控制（2026-10-25 gVisor → mips 迁移后的栈级调优）──────
-    // 这是 mips 下**唯一**真正生效的栈级性能旋钮：内核把 tun.congestion-controller
-    // 透传为 sing-tun 的 StackOptions.TCPCongestionControl → mipstack 的
-    // TCPSocketDefaults，作用于每一条被 TUN 接管的 TCP 连接。
-    // 取值必须是 mipstack 已注册的算法，否则 NewMipstack 直接返回
-    // "invalid TCP congestion control" → TUN 起不来（不是静默忽略，写错会炸）。
-    // 已用本项目 go.mod 同一 pin（mipstack 20261019124225）运行时实测：
-    //   AvailableCongestionControls() = [bbr bbr3 cubic reno]
-    // 选 bbr3：模型驱动 + 有界丢包，弱网/高 RTT（移动网络、跨境线路）下的吞吐与
-    // 丢包恢复明显优于内核默认的 cubic（cubic 在丢包链路上会大幅退让）。
-    // 回退只需改这一行：cubic（内核默认）/ bbr（更激进）/ reno。
-    lines.push('  congestion-controller: bbr3');
-    // `udp-timeout` 的合法位置只有 tun 段（顶层那个键不存在，见上方注释）。
-    // ⚠ 口径务必记住：该键**只被 gVisor 栈消费**（sing-tun 只把 UDPTimeout 交给
-    // stack_gvisor.go），mips 栈完全不读它。mips 下真正给 UDP 会话收尸的是 mihomo
-    // 自己的 tunnel.udpTimeout（60s，见 tunnel/tunnel.go 与 connection.go 的
-    // SetReadDeadline），与 tun 栈无关。留在这里是为了将来回落 gVisor 时仍然正确；
-    // mips 下它是**无效项**，不要再指望靠调它改 UDP 老化。
-    lines.push('  udp-timeout: 300');
+    // Concord 原生 TUN 默认使用 CUBIC，鸿蒙不再选择 mips/gVisor 栈。
     lines.push('');
     // ── hosts: 代理服务器域名的防投毒固定解析(UI 进程 DoH 预解析结果) ──
     // 内核拨号代理服务器时直接命中这些真实 IP, 不再走运行期(可能被污染的)DNS。

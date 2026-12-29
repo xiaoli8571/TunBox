@@ -96,9 +96,12 @@ const ARC_IP_SPAN_MAX_DEG = 180;
 
 @Component
 export struct CelestialPowerOrb {
-  /** 仅用于按钮展示；父页面可提前点亮，不向真实连接状态反写。 */
+  /** 只在真实连接就绪后点亮。 */
   @Prop @Watch('onConnectionChanged') isConnected: boolean = false;
   @Prop isConnecting: boolean = false;
+  @Prop verifying: boolean = false;
+  @Prop recovering: boolean = false;
+  @Prop stopping: boolean = false;
   /** 当前节点名：显示在启动按钮内部（空则显示占位，同旧 StatusRing 行为） */
   @Prop nodeName: string = '';
   /** 出口公网 IP（标准模式沿底部半圆弧形显示；紧凑模式下由卡片顶部承载） */
@@ -314,6 +317,9 @@ export struct CelestialPowerOrb {
 
   // ── 文案状态机 ──
   private titleText(): string {
+    if (this.stopping) { return '正在断开'; }
+    if (this.verifying) { return '正在核验'; }
+    if (this.recovering) { return '正在恢复'; }
     if (this.isConnecting) {
       return this.isConnected ? '正在断开' : '正在连接';
     }
