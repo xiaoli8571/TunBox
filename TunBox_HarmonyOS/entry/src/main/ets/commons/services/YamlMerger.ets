@@ -2374,7 +2374,11 @@ export class YamlMerger {
       return depth === 0 ? raw : null;
     }
     try {
-      return YamlMerger.decodeScalar(raw);
+      const decoded = YamlMerger.decodeScalar(raw);
+      // 裸 null（`h2-opts: ~` / `sni: null`）归一化后为空串，等价于「未填写」：
+      // 不捕获进 extraOpts，否则回写时会变成 `h2-opts: ""`，mihomo 对 map 型
+      // 键报 `expected a map got string` 并拒载整份配置（issue #7）。
+      return decoded.length === 0 ? null : decoded;
     } catch (e) {
       return null;
     }
